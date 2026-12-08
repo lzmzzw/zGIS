@@ -6,6 +6,7 @@ import {
   categoryColor,
   defaultThematicFields,
   createCategorizedStyle,
+  createGraduatedStyle,
   normalizeCategorizedStyle,
   reconcileDisplayFieldChange,
 } from "./layerDisplay";
@@ -87,15 +88,18 @@ describe("categorized display", () => {
     expect(exportGeoJSON(layer.features)).not.toContain("categorizedStyle");
   });
   it("follows an explicit field rename and resets on deletion", () => {
-    const layer = make([1]);
+    const layer = make([1, 2, 3]);
     layer.categorizedStyle = createCategorizedStyle(layer, "kind");
-    expect(
-      reconcileDisplayFieldChange(layer, "kind", "类别").categorizedStyle
-        ?.field,
-    ).toBe("类别");
-    expect(
-      reconcileDisplayFieldChange(layer, "kind").categorizedStyle,
-    ).toBeUndefined();
+    layer.graduatedStyle = createGraduatedStyle(layer, "kind", "equal_interval", 3);
+    layer.labels = createLayerLabels("kind");
+    const renamed = reconcileDisplayFieldChange(layer, "kind", "类别");
+    expect(renamed.categorizedStyle?.field).toBe("类别");
+    expect(renamed.graduatedStyle?.field).toBe("类别");
+    expect(renamed.labels?.field).toBe("类别");
+    const deleted = reconcileDisplayFieldChange(layer, "kind");
+    expect(deleted.categorizedStyle).toBeUndefined();
+    expect(deleted.graduatedStyle).toBeUndefined();
+    expect(deleted.labels).toBeUndefined();
     expect(reconcileDisplayFieldChange(layer, "another")).toBe(layer);
   });
   it("uses document properties rather than copying geometry attributes into OL", () => {

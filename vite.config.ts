@@ -16,5 +16,8 @@ export default defineConfig(({ mode }) => ({
     ...(mode === "web" ? { rollupOptions: { input: "web.html" } } : {}),
   },
   clearScreen: false,
-  test: { include: ["src/**/*.test.ts"] },
+  test: {
+    include: ["src/**/*.test.ts"],
+    fsModuleCache: true,
+  },
 }));

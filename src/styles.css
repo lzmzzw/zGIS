@@ -263,13 +263,6 @@ hr {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.dirty-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--warning);
-  flex-shrink: 0;
-}
 .document-state {
   padding: 2px 6px;
   border: 1px solid var(--border);
@@ -895,13 +888,6 @@ tbody tr:hover {
 .attribute-cell .cell-editor-inline > [aria-invalid="true"] {
   box-shadow: inset 0 0 0 1px var(--danger);
 }
-.cell-null {
-  display: flex;
-  align-items: center;
-  gap: 3px;
-  font-size: var(--font-size-xs);
-  white-space: nowrap;
-}
 .null-value {
   color: var(--muted);
   font-style: italic;
@@ -1076,96 +1062,6 @@ dd {
   border-left: 1px solid var(--border);
   padding-left: 20px;
 }
-.source-panel {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 10px;
-  overflow: auto;
-}
-.source-heading {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-.source-heading > span {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.source-connect {
-  justify-content: flex-start;
-}
-.source-tables {
-  display: grid;
-  gap: 4px;
-}
-.source-table {
-  padding: 8px 4px;
-  height: auto;
-  min-height: 44px;
-  background: transparent;
-  border: 0;
-  justify-content: flex-start;
-  text-align: left;
-}
-.source-table > span {
-  min-width: 0;
-  flex: 1;
-  display: grid;
-  gap: 4px;
-}
-.source-table strong {
-  font-weight: var(--font-weight-normal);
-  font-size: var(--font-size-sm);
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.source-table small {
-  color: var(--muted);
-  font-size: var(--font-size-xs);
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.connection-advanced {
-  margin: 0;
-}
-.connection-advanced summary {
-  display: flex;
-  justify-content: space-between;
-  gap: 8px;
-}
-.submit-target {
-  overflow-wrap: anywhere;
-}
-.submit-counts {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 20px;
-  padding-bottom: 20px;
-  border-bottom: 1px solid var(--border);
-}
-.submit-counts > div {
-  display: grid;
-  gap: 8px;
-}
-.submit-counts strong {
-  font-size: var(--font-size-metric);
-  font-weight: var(--font-weight-normal);
-}
-.submit-error {
-  border-left: 2px solid var(--danger);
-  background: var(--danger-fill);
-  padding: 12px;
-  margin-top: 18px;
-}
-.submit-error details {
-  margin: 12px 0 0;
-}
-.submit-error p {
-  overflow-wrap: anywhere;
-}
 .spin {
   animation: spin 1s linear infinite;
 }
@@ -1173,9 +1069,6 @@ dd {
   to {
     transform: rotate(360deg);
   }
-}
-.modal:has(.split-dialog) {
-  width: 820px;
 }
 .modal:has(.file-export),
 .modal:has(.file-import) {
@@ -1230,11 +1123,6 @@ dd {
   width: 100%;
   min-width: 0;
 }
-.export-location {
-  margin: 0 0 0 100px;
-  color: var(--muted);
-  font-size: var(--font-size-sm);
-}
 .export-limits > summary {
   font-size: var(--font-size-sm);
   color: var(--muted);
@@ -1249,18 +1137,6 @@ dd {
     grid-template-columns: minmax(0, 1fr);
     gap: 6px;
   }
-  .export-location {
-    margin-left: 0;
-  }
-}
-.split-dialog {
-  display: grid;
-  grid-template-columns: 230px minmax(0, 1fr);
-  margin: 0 -20px;
-}
-.dialog-config {
-  padding: 0 20px 16px;
-  border-right: 1px solid var(--border);
 }
 .dialog-summary {
   min-width: 0;
@@ -1302,15 +1178,6 @@ select[aria-invalid="true"] {
   flex: 1;
 }
 @media (max-width: 600px) {
-  .split-dialog {
-    grid-template-columns: 1fr;
-    margin: 0;
-  }
-  .dialog-config {
-    padding: 0 0 20px;
-    border-right: 0;
-    border-bottom: 1px solid var(--border);
-  }
   .dialog-summary {
     padding: 20px 0 0;
   }
@@ -1664,8 +1531,7 @@ button:not(:disabled):active {
   --icon-size: var(--icon-size-base);
 }
 .search-field,
-.field-add,
-.cell-null {
+.field-add {
   --icon-size: var(--icon-size-sm);
 }
 pre,
@@ -2066,14 +1932,6 @@ textarea {
 }
 .modal .form-grid > .form-note {
   margin-left: 100px;
-}
-.connection-advanced {
-  padding-top: 16px;
-  border-top: 1px solid var(--border);
-}
-.connection-advanced > summary {
-  font-size: var(--font-size-sm);
-  color: var(--muted);
 }
 .data-load-summary {
   padding: 16px 0 0;

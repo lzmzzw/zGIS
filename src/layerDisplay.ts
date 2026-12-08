@@ -495,11 +495,30 @@ export function reconcileDisplayFieldChange(
   oldName: string,
   newName?: string,
 ): DocumentLayer {
-  if (layer.categorizedStyle?.field !== oldName) return layer;
+  const catHit = layer.categorizedStyle?.field === oldName;
+  const gradHit = layer.graduatedStyle?.field === oldName;
+  const labelHit = layer.labels?.field === oldName;
+  if (!catHit && !gradHit && !labelHit) return layer;
   return {
     ...layer,
-    categorizedStyle: newName
-      ? { ...layer.categorizedStyle, field: newName }
-      : undefined,
+    ...(catHit
+      ? {
+          categorizedStyle: newName
+            ? { ...layer.categorizedStyle!, field: newName }
+            : undefined,
+        }
+      : {}),
+    ...(gradHit
+      ? {
+          graduatedStyle: newName
+            ? { ...layer.graduatedStyle!, field: newName }
+            : undefined,
+        }
+      : {}),
+    ...(labelHit
+      ? {
+          labels: newName ? { ...layer.labels!, field: newName } : undefined,
+        }
+      : {}),
   };
 }

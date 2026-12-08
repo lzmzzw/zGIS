@@ -165,18 +165,6 @@ export const api = {
       table,
       limit,
     }),
-  queryMysqlGeometry: (
-    connectionId: string,
-    schema: string,
-    table: string,
-    geometryColumn: string,
-    limit: number,
-    srid?: number,
-  ) =>
-    invoke<{ features: GeoFeature[]; srid: number; truncated: boolean }>(
-      "query_mysql_geometry",
-      { connectionId, schema, table, geometryColumn, limit, srid },
-    ),
   databaseSources: () => invoke<DatabaseSource[]>("load_database_sources"),
   saveDatabaseSources: (sources: DatabaseSource[]) =>
     invoke<void>("save_database_sources", { sources }),
@@ -359,8 +347,6 @@ export const api = {
   backup: backupRecovery,
   connect: (config: DbConnection) =>
     invoke<string>("connect_database", { config }),
-  discover: (connectionId: string) =>
-    invoke<DbLayer[]>("discover_layers", { connectionId }),
   query: (
     connectionId: string,
     layer: DbLayer,

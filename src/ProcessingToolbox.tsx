@@ -3,7 +3,7 @@ import AnalysisMetrics, { metricsError, normalizedMetrics, type AnalysisMetric }
 import StatisticsReport from "./StatisticsReport";
 import AttributeConditionEditor, { conditionValue, newCondition, type ConditionDraft } from "./AttributeConditionEditor";
 import { locateAnalysisIssue, refreshAnalysisLocation, type AnalysisLocation, type AnalysisFocus } from "./analysisLocation";
-import { t, useLocale } from "./i18n";
+import { getLocale, t, useLocale } from "./i18n";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Check, ChevronDown, LocateFixed, Play, Search, X } from "lucide-react";
 import type { Geometry } from "geojson";
@@ -170,7 +170,7 @@ function recordObject(value: unknown): Record<string, unknown> | undefined {
 }
 function formatNumber(value: unknown): string {
   return typeof value === "number" && Number.isFinite(value)
-    ? value.toLocaleString("zh-CN", { maximumFractionDigits: 6 })
+    ? value.toLocaleString(getLocale(), { maximumFractionDigits: 6 })
     : "—";
 }
 function featureOrdinal(value: unknown): string {

@@ -1,5 +1,5 @@
 import { t, useLocale } from "./i18n";
-import { useEffect, useMemo, useRef, useState, type DragEvent } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -48,7 +48,6 @@ interface Props {
   onRenameGroup?(id: string, name: string): void;
   onDissolveGroup?(id: string): void;
 }
-const MIME = "application/x-zgis-layer-node";
 type SymbolKind = "polygon" | "line" | "point" | "mixed" | "empty";
 const symbolLabels: Record<SymbolKind, string> = {
   polygon: "面图层",
@@ -106,7 +105,6 @@ export default function LayerTree(props: Props) {
   const [name, setName] = useState("");
   const [drop, setDrop] = useState<{ id: string; position: DropPosition }>();
   const dialogRef = useRef<HTMLDialogElement>(null);
-  const dragId = useRef<string | undefined>(undefined);
   const pointerDrag = useRef<
     | {
         id: string;
@@ -150,18 +148,6 @@ export default function LayerTree(props: Props) {
       else document.querySelector<HTMLElement>(".layer-tree")?.focus();
     };
   }, [dialog]);
-  const position = (
-    event: DragEvent<HTMLDivElement>,
-    group: boolean,
-  ): DropPosition => {
-    const rect = event.currentTarget.getBoundingClientRect();
-    const ratio = (event.clientY - rect.top) / rect.height;
-    return group && ratio > 0.25 && ratio < 0.75
-      ? "inside"
-      : ratio < 0.5
-        ? "before"
-        : "after";
-  };
   const moveSibling = (
     node: LayerTreeNode,
     siblings: LayerTreeNode[],
@@ -338,34 +324,6 @@ export default function LayerTree(props: Props) {
                 },
                 nodeId: node.id,
               });
-            }}
-            onDragStart={(event) => {
-              event.stopPropagation();
-              dragId.current = node.id;
-              event.dataTransfer.setData(MIME, node.id);
-              event.dataTransfer.effectAllowed = "move";
-              setMenu(undefined);
-            }}
-            onDragEnd={() => {
-              dragId.current = undefined;
-              setDrop(undefined);
-            }}
-            onDragOver={(event) => {
-              if (!event.dataTransfer.types.includes(MIME) || props.busy)
-                return;
-              event.preventDefault();
-              event.stopPropagation();
-              event.dataTransfer.dropEffect = "move";
-              setDrop({ id: node.id, position: position(event, group) });
-            }}
-            onDrop={(event) => {
-              if (!event.dataTransfer.types.includes(MIME) || props.busy)
-                return;
-              event.preventDefault();
-              event.stopPropagation();
-              const id = event.dataTransfer.getData(MIME) || dragId.current;
-              if (id) props.onMove(id, node.id, position(event, group));
-              setDrop(undefined);
             }}
           >
             {group ? (
@@ -645,20 +603,6 @@ export default function LayerTree(props: Props) {
               },
             });
           }
-        }}
-        onDragOver={(event) => {
-          if (event.dataTransfer.types.includes(MIME) && !props.busy) {
-            event.preventDefault();
-            event.dataTransfer.dropEffect = "move";
-            setDrop(undefined);
-          }
-        }}
-        onDrop={(event) => {
-          if (!event.dataTransfer.types.includes(MIME) || props.busy) return;
-          event.preventDefault();
-          const id = event.dataTransfer.getData(MIME) || dragId.current;
-          if (id) props.onMove(id, null, "inside");
-          setDrop(undefined);
         }}
       >
         {renderNodes(props.tree)}

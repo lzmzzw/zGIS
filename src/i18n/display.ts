@@ -26,5 +26,27 @@ const messages: Record<string, string> = {
   "最多保留前 32 个唯一值；额外值及对象归入其他，空值与缺失分别着色。":
     "Keeps the first 32 unique values. Additional values and objects use Other; null and missing values have separate colors.",
   按当前数据重建分类: "Rebuild categories from current data",
+  "颜色、透明度或线宽无效": "Invalid color, opacity, or stroke width",
+  分类与分级样式不能同时启用:
+    "Categorized and graduated styles cannot both be active",
+  "样式配置无效，请检查字段与参数":
+    "Invalid style configuration. Check the fields and parameters.",
+  "样式引用的字段已不存在，请重新选择":
+    "A style field no longer exists. Select another field.",
+  "分级字段没有安全数值，请重新选择":
+    "The classification field has no safe numbers. Select another field.",
+  无法创建分级样式: "Unable to create graduated style",
+  图层检查器: "Layer inspector",
+  预览中: "Preview",
+  关闭检查器: "Close inspector",
+  "修改即时预览；应用后保存显示设置，取消不改变图层。":
+    "Changes preview immediately. Apply saves the display settings; Cancel leaves the layer unchanged.",
+  基础样式: "Base style",
+  着色与标注: "Colors and labels",
+  当前预览尚未应用: "Preview has not been applied",
+  应用样式: "Apply style",
+  颜色: "Color",
+  不透明度: "Opacity",
+  线宽: "Stroke width",
 };
 export default messages;

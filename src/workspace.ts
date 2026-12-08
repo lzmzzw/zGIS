@@ -682,8 +682,6 @@ function restoreLayerData(data: unknown): DocumentLayer[] {
   });
 }
 
-export type ExitAction = "save" | "keep" | "submit" | "discard";
-
 // 不编码字符串，仅以未转义文本长度计算下界；可在分配大历史 JSON 前确认其必然超限。
 function minimumJsonLength(value: unknown, limit: number, ancestors = new WeakSet<object>(), depth = 0): number {
   if (typeof value === "string") return value.length + 2;

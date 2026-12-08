@@ -114,7 +114,8 @@ import type {
 import { getAnalysisTool } from "./analysisTools";
 import MapView, { type Tool, type DrawDraft } from "./MapView";
 import { ImportPanel, ExportPanel } from "./FilePanels";
-import { SourcePanel, ConnectionPanel, LoadPanel } from "./DatabasePanels";
+import { LoadPanel } from "./DatabasePanels";
+import { reconcileDisplayFieldChange } from "./layerDisplay";
 import { databaseChanges } from "./dbChanges";
 import {
   restoreWorkspace,
@@ -542,9 +543,7 @@ export default function App() {
     | "import"
     | "gdb"
     | "export"
-    | "database"
     | "db-load"
-    | "db-sources"
     | "db-conflicts"
     | "postgis-manager"
     | "mysql-manager"
@@ -997,12 +996,6 @@ export default function App() {
     if (engine === "mysql") setMysqlManagerMounted(true);
     else setPostgisManagerMounted(true);
     openModal(engine === "mysql" ? "mysql-manager" : "postgis-manager");
-  }
-  function configureDatabase(index: number) {
-    setDbIndex(index);
-    setDbWktColumn("");
-    setDbSrid(dbLayers[index]?.srid || 4326);
-    openModal("db-load");
   }
   useEffect(() => {
     let disposed = false;
@@ -2355,18 +2348,6 @@ export default function App() {
       }
       setModal(null);
       if (desktop) await writeSnapshot(currentLayers.current);
-    });
-  }
-  async function connect() {
-    await task(async () => {
-      const id = await api.connect(connection);
-      setConnectionId(id);
-      setConnection((c) => ({ ...c, password: "" }));
-      setDbLayers(await api.discover(id));
-      setDbIndex(0);
-      setLayersOpen(true);
-      setModal("db-sources");
-      setStatus("数据库已连接");
     });
   }
   async function loadDatabase() {
@@ -5622,6 +5603,17 @@ export default function App() {
                         ]
                       : active.schemaChanges,
                   );
+                  setLayers((old) =>
+                    old.map((l) =>
+                      l.id === active.id
+                        ? reconcileDisplayFieldChange(
+                            l,
+                            fieldTarget,
+                            rename ? name : undefined,
+                          )
+                        : l,
+                    ),
+                  );
                   setNewField("");
                   openModal(null);
                 }}
@@ -5726,56 +5718,6 @@ export default function App() {
                 }}
               >{t("删除")}</button>
             </div>
-          </Modal>
-        )}
-        {modal === "db-sources" && (
-          <Modal
-            title={t("添加 PostGIS 图层")}
-            onClose={() => {
-              insertionGroup.current = undefined;
-              setModal(null);
-            }}
-          >
-            <SourcePanel
-              layers={dbLayers}
-              index={dbIndex}
-              connected={Boolean(connectionId)}
-              label={connection.database || "PostGIS"}
-              busy={busy}
-              onIndex={setDbIndex}
-              onLoad={configureDatabase}
-              onConnect={() => openModal("database")}
-              onRefresh={() =>
-                void task(async () => {
-                  setDbLayers(await api.discover(connectionId));
-                  setDbIndex(0);
-                  setDbWktColumn("");
-                })
-              }
-            />
-          </Modal>
-        )}
-        {modal === "database" && (
-          <Modal
-            title={t("PostGIS 连接")}
-            onClose={() => {
-              if (!busy) {
-                setConnection((config) => ({ ...config, password: "" }));
-                openModal(null);
-              }
-            }}
-          >
-            <ConnectionPanel
-              config={connection}
-              busy={busy}
-              connected={Boolean(connectionId)}
-              onChange={setConnection}
-              onConnect={() => void connect()}
-              onClose={() => {
-                setConnection((config) => ({ ...config, password: "" }));
-                openModal(null);
-              }}
-            />
           </Modal>
         )}
         {modal === "db-load" && dbLayers[dbIndex] && (
