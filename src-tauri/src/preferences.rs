@@ -19,7 +19,7 @@ pub(crate) fn crypt(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
     super::macos_security::crypt(bytes, encrypt)
 }
 #[cfg(not(any(windows, target_os = "macos")))]
-pub(crate) fn crypt(_: &[u8], _: bool) -> Result<Vec<u8>, String> { Err("底图配置安全存储仅支持 Windows".into()) }
+pub(crate) fn crypt(_: &[u8], _: bool) -> Result<Vec<u8>, String> { Err("底图配置安全存储仅支持 Windows 和 macOS".into()) }
 
 #[tauri::command]
 pub fn save_preferences(app: tauri::AppHandle, content: String) -> Result<(), String> {

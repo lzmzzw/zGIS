@@ -216,18 +216,22 @@ export function layerLegendItems(layer: DocumentLayer, includeCounts = true): La
   );
   if (!includeCounts) return items;
   const counts = new Map(items.map((item) => [item.key, item]));
+  const categoryIndex = categorized
+    ? new Map(
+        categorized.categories.flatMap((category, index) => {
+          const k = categoryKey(category.value);
+          return k === undefined ? [] : ([[k, String(index)]] as const);
+        }),
+      )
+    : undefined;
   for (const feature of layer.features) {
     let key: string;
     if (graduated) key = String(graduatedIndex(feature.properties, graduated));
     else if (!Object.hasOwn(feature.properties, style.field)) key = "missing";
     else if (feature.properties[style.field] === null) key = "null";
     else {
-      const index = categorized!.categories.findIndex(
-        (category) =>
-          categoryKey(category.value) ===
-          categoryKey(feature.properties[style.field]),
-      );
-      key = index < 0 ? "other" : String(index);
+      const k = categoryKey(feature.properties[style.field]);
+      key = (k !== undefined ? categoryIndex!.get(k) : undefined) ?? "other";
     }
     counts.get(key)!.count++;
   }
@@ -464,6 +468,19 @@ export function normalizeCategorizedStyle(
     missingColor: style.missingColor,
   };
 }
+const categoryColorLookup = new WeakMap<CategorizedStyle, Map<string, string>>();
+function categoryMap(style: CategorizedStyle): Map<string, string> {
+  let map = categoryColorLookup.get(style);
+  if (!map) {
+    map = new Map<string, string>();
+    for (const category of style.categories) {
+      const k = categoryKey(category.value);
+      if (k !== undefined) map.set(k, category.color);
+    }
+    categoryColorLookup.set(style, map);
+  }
+  return map;
+}
 export function categoryColor(
   properties: Record<string, unknown>,
   style: CategorizedStyle,
@@ -471,10 +488,7 @@ export function categoryColor(
   if (!Object.hasOwn(properties, style.field)) return style.missingColor;
   if (properties[style.field] === null) return style.nullColor;
   const key = categoryKey(properties[style.field]);
-  return (
-    style.categories.find((category) => categoryKey(category.value) === key)
-      ?.color ?? style.otherColor
-  );
+  return (key !== undefined ? categoryMap(style).get(key) : undefined) ?? style.otherColor;
 }
 export function reconcileDisplayFieldChange(
   layer: DocumentLayer,

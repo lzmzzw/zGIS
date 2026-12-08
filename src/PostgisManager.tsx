@@ -1,5 +1,5 @@
 import { t as translate, useLocale } from "./i18n";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ArrowLeft,
   ChevronDown,
@@ -202,11 +202,26 @@ export default function PostgisManager({
   const source = sources.find((s) => s.id === sourceId);
   const session = sessions[sourceId];
   const tables = session?.catalog.tables ?? [];
-  const available = tables.filter(
-    (t) =>
-      (!onlyGeometry || t.geometryColumns.length > 0) &&
-      `${t.schema}.${t.table}`.toLowerCase().includes(search.toLowerCase()),
-  );
+  const available = useMemo(() => {
+    const query = search.toLowerCase();
+    return tables.filter(
+      (t) =>
+        (!onlyGeometry || t.geometryColumns.length > 0) &&
+        `${t.schema}.${t.table}`.toLowerCase().includes(query),
+    );
+  }, [tables, onlyGeometry, search]);
+  const tablesBySchema = useMemo(() => {
+    const map = new Map<string, DatabaseTable[]>();
+    for (const t of available) {
+      let list = map.get(t.schema);
+      if (!list) {
+        list = [];
+        map.set(t.schema, list);
+      }
+      list.push(t);
+    }
+    return map;
+  }, [available]);
   const table = available.find(
     (t) => key(t) === tableKey && (mysql || t.schema === schema),
   );
@@ -459,7 +474,7 @@ export default function PostgisManager({
       if (requested === sequence.current && alive.current)
         setSessions((old) => ({ ...old, [targetId]: { ...session, catalog } }));
     } catch (e) {
-      if (requested === sequence.current) setError(message(e));
+      if (requested === sequence.current && alive.current) setError(message(e));
     } finally {
       if (alive.current) setBusy(false);
     }
@@ -622,26 +637,24 @@ export default function PostgisManager({
                     )}
                   </button>
                 ))
-              : session?.catalog.schemas.map((s) => (
-                  <div key={s}>
-                    <button
-                      className="pg-schema"
-                      aria-expanded={schema === s}
-                      onClick={() => {
-                        setSchema(schema === s ? "" : s);
-                        setTableKey("");
-                      }}
-                    >
-                      {schema === s ? <ChevronDown /> : <ChevronRight />}
-                      <span title={s}>{s}</span>
-                      <small>
-                        {available.filter((t) => t.schema === s).length}
-                      </small>
-                    </button>
-                    {schema === s &&
-                      available
-                        .filter((t) => t.schema === s)
-                        .map((t) => (
+              : session?.catalog.schemas.map((s) => {
+                  const schemaTables = tablesBySchema.get(s) ?? [];
+                  return (
+                    <div key={s}>
+                      <button
+                        className="pg-schema"
+                        aria-expanded={schema === s}
+                        onClick={() => {
+                          setSchema(schema === s ? "" : s);
+                          setTableKey("");
+                        }}
+                      >
+                        {schema === s ? <ChevronDown /> : <ChevronRight />}
+                        <span title={s}>{s}</span>
+                        <small>{schemaTables.length}</small>
+                      </button>
+                      {schema === s &&
+                        schemaTables.map((t) => (
                           <button
                             className={`pg-table ${tableKey === key(t) ? "selected" : ""}`}
                             aria-pressed={tableKey === key(t)}
@@ -660,15 +673,16 @@ export default function PostgisManager({
                             )}
                           </button>
                         ))}
-                    {schema === s && !available.some((t) => t.schema === s) && (
-                      <p className="pg-note">
-                        {search
-                          ? translate("没有匹配的数据表")
-                          : translate("此筛选下没有数据表")}
-                      </p>
-                    )}
-                  </div>
-                ))}
+                      {schema === s && !schemaTables.length && (
+                        <p className="pg-note">
+                          {search
+                            ? translate("没有匹配的数据表")
+                            : translate("此筛选下没有数据表")}
+                        </p>
+                      )}
+                    </div>
+                  );
+                })}
             {session && !available.length && (
               <p className="pg-note">{translate("此筛选下没有数据表")}</p>
             )}

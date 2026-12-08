@@ -1,4 +1,5 @@
 import Papa from "papaparse";
+import GeoJSON from "ol/format/GeoJSON";
 import WKT from "ol/format/WKT";
 import proj4 from "proj4";
 import shp from "shpjs";
@@ -60,9 +61,12 @@ export function validateGeometry(geometry: Geometry | null): string[] {
     if (points.length < 2) errors.push("线至少需要两个顶点");
   };
   const ring = (points: number[][]) => {
+    const first = points[0];
+    const last = points[points.length - 1];
     if (
       points.length < 4 ||
-      JSON.stringify(points[0]) !== JSON.stringify(points.at(-1))
+      first.length !== last.length ||
+      first.some((value, idx) => value !== last[idx])
     )
       errors.push("面环必须闭合且至少四个坐标");
   };
@@ -88,13 +92,15 @@ function transformGeometry(
   if (!proj4.defs(from) || !proj4.defs(to))
     throw new Error(`未知坐标系：${from} → ${to}`);
   // 只分配变换后的坐标；预先深拷贝会在大线面上保留一份马上被替换的坐标树。
+  const converter = proj4(from, to);
   const copy = { ...geometry };
   const walk = (coords: unknown[]): unknown[] => {
     if (typeof coords[0] !== "number")
       return coords.map((c) => walk(c as unknown[]));
     if (to === "EPSG:3857" && Math.abs(coords[1] as number) > 85.0511287798066)
       throw new Error("EPSG:3857 不支持超出 ±85.05112878° 的纬度");
-    return [...proj4(from, to, (coords as number[]).slice(0, 2)), ...coords.slice(2)];
+    const xy = converter.forward([coords[0] as number, coords[1] as number]);
+    return coords.length > 2 ? [xy[0], xy[1], ...coords.slice(2)] : xy;
   };
   (copy as Exclude<Geometry, { type: "GeometryCollection" }>).coordinates =
     walk(
@@ -481,10 +487,10 @@ export function exportCsvContent(features: GeoFeature[], options: CsvExportOptio
     },
   };
 }
-import GeoJSON from "ol/format/GeoJSON";
+const olGeoJson = new GeoJSON();
 export function geometryToWkt(geometry: Geometry): string {
   assertGeometry(geometry);
-  return wkt.writeGeometry(new GeoJSON().readGeometry(geometry));
+  return wkt.writeGeometry(olGeoJson.readGeometry(geometry));
 }
 const colors = ["#16856b", "#c06438", "#5479b6", "#a35ca0"];
 export function makeLayer(

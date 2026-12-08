@@ -7,7 +7,7 @@ import {
   type DatabaseSynchronization,
 } from "./databaseRecovery";
 import { layerSource } from "./layerSource";
-import GdbPanel from "./GdbPanel";
+const GdbPanel = lazy(() => import("./GdbPanel"));
 import { isGdbLayer, assertWritableLayer } from "./gdb";
 import { sameFeatures } from "./featureEquality";
 import { createRecoveryWriter, writeRecoveryJournal, recoveryJournalText } from "./recoveryWriter";
@@ -17,7 +17,10 @@ import { MAX_FILE_BYTES } from "./fileLimits";
 import { assertMcpWorkspaceBudget, McpBudgetError } from "./mcpWorkspaceBudget";
 import HeaderMenu from "./HeaderMenu";
 import {
+  lazy,
+  Suspense,
   createContext,
+  useCallback,
   useContext,
   useMemo,
   useEffect,
@@ -72,7 +75,7 @@ import ContextMenu, {
 import { cellText, parseCellValue } from "./attributeEditing";
 import LayerTree from "./LayerTreePanel";
 import brandMarkUrl from "./zgis.svg";
-import PostgisManager from "./PostgisManager";
+const PostgisManager = lazy(() => import("./PostgisManager"));
 import {
   reconcileTree,
   orderedTreeLayers,
@@ -91,16 +94,22 @@ import {
   selectBasemap,
   type BasemapService,
 } from "./basemaps";
-import SettingsPage, { type SettingsCategory } from "./SettingsPage";
-import AgentPanel from "./AgentPanel";
+const SettingsPage = lazy(() => import("./SettingsPage"));
+import type { SettingsCategory } from "./SettingsPage";
+const AgentPanel = lazy(() => import("./AgentPanel"));
 import RightSidebar from "./RightSidebar";
-import { LayerInspector, type LayerDisplayPatch } from "./LayerInspector";
-import CommandPalette from "./CommandPalette";
+const LayerInspector = lazy(() =>
+  import("./LayerInspector").then((m) => ({ default: m.LayerInspector })),
+);
+import type { LayerDisplayPatch } from "./LayerInspector";
+const CommandPalette = lazy(() => import("./CommandPalette"));
 import { createUiCommands } from "./uiCommands";
 import { captureAnalysisLocation, type AnalysisFocus } from "./analysisLocation";
-import ProcessingToolbox, {
-  type ProcessingRequest,
-  type ProcessingOutcome,
+const loadProcessingToolbox = () => import("./ProcessingToolbox");
+const ProcessingToolbox = lazy(loadProcessingToolbox);
+import type {
+  ProcessingRequest,
+  ProcessingOutcome,
 } from "./ProcessingToolbox";
 import { getAnalysisTool } from "./analysisTools";
 import MapView, { type Tool, type DrawDraft } from "./MapView";
@@ -427,6 +436,19 @@ export default function App() {
   const insertionGroup = useRef<string | undefined>(undefined);
   const [mysqlSourceCount, setMysqlSourceCount] = useState(0);
   const [postgisSourceCount, setPostgisSourceCount] = useState(0);
+  const [postgisManagerMounted, setPostgisManagerMounted] = useState(false);
+  const [mysqlManagerMounted, setMysqlManagerMounted] = useState(false);
+  useEffect(() => {
+    if (!desktop) return;
+    let disposed = false;
+    void api.databaseSources().then((items) => {
+      if (!disposed) setPostgisSourceCount(items.length);
+    }).catch(() => {});
+    void api.mysqlSources().then((items) => {
+      if (!disposed) setMysqlSourceCount(items.length);
+    }).catch(() => {});
+    return () => { disposed = true; };
+  }, []);
   useEffect(() => {
     setTree((old) =>
       reconcileTree(
@@ -469,7 +491,12 @@ export default function App() {
   const [finishNonce, setFinishNonce] = useState(0);
   const [nodeCount, setNodeCount] = useState(0);
   const [fitNonce, setFitNonce] = useState(0);
-  const [position, setPosition] = useState<number[]>([104, 34]);
+  const coordsRef = useRef<HTMLDivElement>(null);
+  const updatePosition = useCallback((coords: number[]) => {
+    if (coordsRef.current && coords.length >= 2) {
+      coordsRef.current.textContent = `${coords[0].toFixed(5)}, ${coords[1].toFixed(5)}`;
+    }
+  }, []);
   const [bounds, setBounds] = useState<number[]>([-180, -85, 180, 85]);
   const [dbUseViewport, setDbUseViewport] = useState(false);
   const dbBounds = useRef(new Map<string, number[]>());
@@ -967,6 +994,8 @@ export default function App() {
       setError("请先保存并退出当前图层编辑，再加载数据源");
       return;
     }
+    if (engine === "mysql") setMysqlManagerMounted(true);
+    else setPostgisManagerMounted(true);
     openModal(engine === "mysql" ? "mysql-manager" : "postgis-manager");
   }
   function configureDatabase(index: number) {
@@ -1448,7 +1477,7 @@ export default function App() {
     setTree((old) => {
       let next = reconcileTree(
         old,
-        [...layers, ...imported].map((l) => l.id),
+        [...currentLayers.current, ...imported].map((l) => l.id),
       );
       if (group)
         for (const layer of imported) {
@@ -2887,9 +2916,9 @@ export default function App() {
     return updated;
   }
   async function closeLayer(targetId = active?.id) {
-    if (!targetId || !layers.some((layer) => layer.id === targetId)) return;
+    if (!targetId || !currentLayers.current.some((layer) => layer.id === targetId)) return;
     await task(async () => {
-      const next = layers.filter((l) => l.id !== targetId);
+      const next = currentLayers.current.filter((l) => l.id !== targetId);
       if (desktop)
         await writeSnapshot(next, sessionRef.current?.layerId === targetId);
       if (targetId === editingLayerId) {
@@ -3037,12 +3066,21 @@ export default function App() {
       .querySelector(".table-scroll")
       ?.scrollTo({ top: 0, behavior: "instant" });
   }, [activeId, effectivePage, search, tableOpen]);
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      void loadProcessingToolbox();
+    }, 50);
+    return () => clearTimeout(timer);
+  }, []);
   const locatedSearchQuery = useRef(searchQuery);
+  const locatedTableNonce = useRef(tableLocateNonce);
   useEffect(() => {
     if (searching) return;
     const queryChanged = locatedSearchQuery.current !== searchQuery;
     locatedSearchQuery.current = searchQuery;
-    if (queryChanged || !tableOpen || !selectedId) return;
+    const explicitLocate = locatedTableNonce.current !== tableLocateNonce;
+    locatedTableNonce.current = tableLocateNonce;
+    if ((queryChanged && !explicitLocate) || !tableOpen || !selectedId) return;
     const index = filtered.findIndex((feature) => feature.id === selectedId);
     if (index >= 0) setPage(Math.floor(index / pageSize));
   }, [selectedId, activeId, tableOpen, tableLocateNonce, filtered, searching]);
@@ -3585,7 +3623,11 @@ export default function App() {
             onClose={() => setContext(undefined)}
           />
         )}
-        {commandOpen && <CommandPalette commands={uiCommands} onClose={() => setCommandOpen(false)} />}
+        {commandOpen && (
+          <Suspense fallback={null}>
+            <CommandPalette commands={uiCommands} onClose={() => setCommandOpen(false)} />
+          </Suspense>
+        )}
         <header
           className="app-header"
           onMouseDown={(event) => {
@@ -3924,6 +3966,7 @@ export default function App() {
                     histories.current.delete(layerId);
                     dbBaselines.current.delete(layerId);
                     dbBounds.current.delete(layerId);
+                    dbReadLimits.current.delete(layerId);
                   }
                   if (activeId && ids.has(activeId)) setActiveId(next[0]?.id);
                 });
@@ -4277,8 +4320,12 @@ export default function App() {
                   )}
                 </div>
               )}
-              <div className="map-coordinates" aria-label={t("经纬度坐标")}>
-                {position[0].toFixed(5)}, {position[1].toFixed(5)}
+              <div
+                ref={coordsRef}
+                className="map-coordinates"
+                aria-label={t("经纬度坐标")}
+              >
+                104.00000, 34.00000
               </div>
               {busy && busyKind && (
                 <button
@@ -4356,7 +4403,7 @@ export default function App() {
                 fitNonce={fitNonce}
                 onSelect={(id) => { setAnalysisFocus(undefined); selectFeature(id, true); }}
                 onEdit={onGeometry}
-                onPosition={setPosition}
+                onPosition={updatePosition}
                 onBounds={setBounds}
               />
               <BasemapControl
@@ -4839,7 +4886,7 @@ export default function App() {
                           }}
                         >
                           <td className="index-cell">
-                            {page * pageSize + index + 1}
+                            {effectivePage * pageSize + index + 1}
                           </td>
                           <td>{f.geometry?.type ?? t("空")}</td>
                           {displayFields.map((field) => {
@@ -4850,16 +4897,12 @@ export default function App() {
                                 ? cellDraft
                                 : null;
                             const value = f.properties[field];
+                            const cellDisplay =
+                              value === null ? "NULL" : stringify(value);
                             return (
                               <td
                                 key={field}
-                                title={
-                                  draft
-                                    ? undefined
-                                    : value === null
-                                      ? "NULL"
-                                      : stringify(value)
-                                }
+                                title={draft ? undefined : cellDisplay}
                                 className={
                                   draft
                                     ? "attribute-cell editing"
@@ -4896,16 +4939,14 @@ export default function App() {
                                       className="cell-size-reference"
                                       aria-hidden="true"
                                     >
-                                      {value === null
-                                        ? "NULL"
-                                        : stringify(value) || "\u00a0"}
+                                      {cellDisplay || "\u00a0"}
                                     </span>
                                     {renderCellInput()}
                                   </>
                                 ) : value === null ? (
                                   <span className="null-value">NULL</span>
                                 ) : (
-                                  stringify(value)
+                                  cellDisplay
                                 )}
                               </td>
                             );
@@ -4931,6 +4972,7 @@ export default function App() {
               maxWidth={sidebarMaxWidth}
               onWidthChange={setSidebarWidth}
             >
+              <Suspense fallback={null}>
               {inspectorLayer && inspector && <LayerInspector key={inspector.nonce}
                 layer={inspectorLayer}
                 disabled={busy || Boolean(cellDraft) || gestureActive}
@@ -4989,6 +5031,7 @@ export default function App() {
                   <AgentPanel onClose={() => setAgentOpen(false)} />
                 </div>
               )}
+              </Suspense>
             </RightSidebar>
           )}
         </main>
@@ -5088,12 +5131,14 @@ export default function App() {
           </Modal>
         )}
         {modal === "gdb" && desktop && <Modal title={t("GDB 只读导入")} showError={false} onClose={() => openModal(null)}>
-          <GdbPanel
-            adapter={api}
-            onBusy={value => { busyRef.current = value; setBusy(value); }}
-            onClose={() => openModal(null)}
-            onImport={layer => { addLayers([layer]); setLayersOpen(true); setModal(null); }}
-          />
+          <Suspense fallback={null}>
+            <GdbPanel
+              adapter={api}
+              onBusy={value => { busyRef.current = value; setBusy(value); }}
+              onClose={() => openModal(null)}
+              onImport={layer => { addLayers([layer]); setLayersOpen(true); setModal(null); }}
+            />
+          </Suspense>
         </Modal>}
         {modal === "import" && (
           <Modal
@@ -5176,6 +5221,8 @@ export default function App() {
             />
           </Modal>
         )}
+        <Suspense fallback={null}>
+        {(postgisManagerMounted || modal === "postgis-manager") && (
         <PostgisManager
           open={modal === "postgis-manager"}
           onSourcesChange={setPostgisSourceCount}
@@ -5209,6 +5256,8 @@ export default function App() {
             openModal("db-load");
           }}
         />
+        )}
+        {(mysqlManagerMounted || modal === "mysql-manager") && (
         <PostgisManager
           engine="mysql"
           onSourcesChange={setMysqlSourceCount}
@@ -5243,6 +5292,7 @@ export default function App() {
             openModal("db-load");
           }}
         />
+        )}
         {modal === "settings" && (
           <SettingsPage
             services={services}
@@ -5256,6 +5306,7 @@ export default function App() {
             onInstallUpdate={(version) => void requestExit(version)}
           />
         )}
+        </Suspense>
         {modal === "layer" && active && (
           <Modal
             title={t(`图层属性：${active.displayName ?? active.name}`)}

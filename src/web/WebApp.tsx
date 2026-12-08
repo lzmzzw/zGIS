@@ -1,6 +1,6 @@
 import { explainAnalysisResult, analysisLayerNotes, restoreAnalysisSourceIds } from "../analysisResult";
 import { useLocale } from "../i18n";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Download,
   FolderOpen,
@@ -21,16 +21,20 @@ import {
 } from "lucide-react";
 import MapView, { type Tool } from "../MapView";
 import { ImportPanel } from "../FilePanels";
-import GdbPanel from "../GdbPanel";
+const GdbPanel = lazy(() => import("../GdbPanel"));
 import { isGdbLayer } from "../gdb";
 import { createBrowserGdbAdapter } from "./gdb";
-import { LayerInspector, type LayerDisplayPatch } from "../LayerInspector";
-import CommandPalette from "../CommandPalette";
+const LayerInspector = lazy(() =>
+  import("../LayerInspector").then((m) => ({ default: m.LayerInspector })),
+);
+import type { LayerDisplayPatch } from "../LayerInspector";
+const CommandPalette = lazy(() => import("../CommandPalette"));
 import { createUiCommands } from "../uiCommands";
 import { captureAnalysisLocation, type AnalysisFocus } from "../analysisLocation";
-import ProcessingToolbox, {
-  type ProcessingRequest,
-  type ProcessingOutcome,
+const ProcessingToolbox = lazy(() => import("../ProcessingToolbox"));
+import type {
+  ProcessingRequest,
+  ProcessingOutcome,
 } from "../ProcessingToolbox";
 import { defaultBasemaps } from "../basemaps";
 import { getAnalysisTool } from "../analysisTools";
@@ -146,8 +150,18 @@ export default function WebApp() {
   const gdbAdapter = useMemo(() => createBrowserGdbAdapter(setStatus), []);
   useEffect(() => () => gdbAdapter.dispose(), [gdbAdapter]);
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedSearch(search), 120);
+    return () => clearTimeout(timer);
+  }, [search]);
   const [page, setPage] = useState(0);
-  const [position, setPosition] = useState<number[]>([]);
+  const coordsRef = useRef<HTMLSpanElement>(null);
+  const updatePosition = useCallback((coords: number[]) => {
+    if (coordsRef.current && coords.length >= 2) {
+      coordsRef.current.textContent = `${coords[0].toFixed(5)}, ${coords[1].toFixed(5)}`;
+    }
+  }, []);
   const input = useRef<HTMLInputElement>(null);
   const job = useRef<string | null>(null);
   const locked = useRef(false);
@@ -172,7 +186,7 @@ export default function WebApp() {
   useEffect(()=>{if(inspector&&(!inspectorLayer || inspector.layerId !== activeId)){setInspector(undefined);setStylePreview(undefined);}},[inspector,inspectorLayer,activeId]);
   useEffect(()=>{const handler=(event:KeyboardEvent)=>{if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==="k"&&!document.querySelector("dialog[open]")&&!busy&&!gestureActive){event.preventDefault();setCommandOpen(true);}};document.addEventListener("keydown",handler);return()=>document.removeEventListener("keydown",handler);},[busy,gestureActive]);
   const cancellable = busy && (pendingFiles.length > 0 || job.current !== null);
-  const { filtered, searching } = useAttributeSearch(active?.features, search);
+  const { filtered, searching } = useAttributeSearch(active?.features, debouncedSearch);
   const fields = useMemo(() => {
     const names = new Set(active?.fieldNames ?? []);
     for (const feature of active?.features ?? [])
@@ -210,7 +224,7 @@ export default function WebApp() {
     setFitNonce((value) => value + 1);
   };
   const beginEditing = () => {
-    if (!active || busy || !active.features.length || isGdbLayer(active)) return;
+    if (!active || busy || isGdbLayer(active)) return;
     setEditingLayerId(active.id);
     setTool("select");
     setStatus("编辑中：可新增、移动或修改要素");
@@ -607,7 +621,7 @@ export default function WebApp() {
               fitNonce={fitNonce}
               onSelect={(id) => { setAnalysisFocus(undefined); setSelectedId(id); }}
               onEdit={editFeature}
-              onPosition={setPosition}
+              onPosition={updatePosition}
             />
             <div className="web-map-controls">
               <button
@@ -822,39 +836,47 @@ export default function WebApp() {
             </footer>
           </section>
         </main>
-        {inspectorLayer && inspector && <div className="web-toolbox"><LayerInspector key={inspector.nonce}
+        {inspectorLayer && inspector && <div className="web-toolbox"><Suspense fallback={null}><LayerInspector key={inspector.nonce}
           layer={inspectorLayer} disabled={busy || gestureActive}
           onPreview={setStylePreview} onApply={patch => { patchLayer(inspector.layerId, patch); setStylePreview(undefined); setStatus("图层样式已更新"); }}
-          onClose={() => { setInspector(undefined); setStylePreview(undefined); }} /></div>}
+          onClose={() => { setInspector(undefined); setStylePreview(undefined); }} /></Suspense></div>}
         {toolboxOpen && (
           <div className="web-toolbox">
-            <ProcessingToolbox
-              requestedTool={requestedTool}
-              layers={layers}
-              activeLayerId={activeId}
-              selectedFeatureId={selectedId}
-              editing={editing}
-              blockedReason={
-                busy && !job.current ? t("请等待当前操作完成") : undefined
-              }
-              onRun={analyze}
-              onClose={() => setToolboxOpen(false)}
-              onLocateResult={locate}
-              onLocateIssue={(focus) => {
-                setAnalysisFocus(focus);
-                if (focus) { setActiveId(focus.layerId); setSelectedId(focus.featureIds[0]); }
-              }}
-            />
+            <Suspense fallback={null}>
+              <ProcessingToolbox
+                requestedTool={requestedTool}
+                layers={layers}
+                activeLayerId={activeId}
+                selectedFeatureId={selectedId}
+                editing={editing}
+                blockedReason={
+                  busy && !job.current ? t("请等待当前操作完成") : undefined
+                }
+                onRun={analyze}
+                onClose={() => setToolboxOpen(false)}
+                onLocateResult={locate}
+                onLocateIssue={(focus) => {
+                  setAnalysisFocus(focus);
+                  if (focus) { setActiveId(focus.layerId); setSelectedId(focus.featureIds[0]); }
+                }}
+              />
+            </Suspense>
           </div>
         )}
       </div>
-      {commandOpen && <CommandPalette commands={uiCommands} onClose={() => setCommandOpen(false)} />}
+      {commandOpen && (
+        <Suspense fallback={null}>
+          <CommandPalette commands={uiCommands} onClose={() => setCommandOpen(false)} />
+        </Suspense>
+      )}
       {gdbOpen && <Modal title={t("导入 GDB")} onClose={() => { gdbAdapter.dispose(); setGdbOpen(false); }}>
-        <GdbPanel adapter={gdbAdapter} onBusy={value => { locked.current = value; setBusy(value); }}
-          onClose={() => { gdbAdapter.dispose(); setGdbOpen(false); }} onImport={layer => {
-            gdbAdapter.dispose(); addLayers([layer]); setGdbOpen(false);
-            setStatus("已添加 GDB 只读图层；下载和分析仅包含已加载数据。");
-          }} />
+        <Suspense fallback={null}>
+          <GdbPanel adapter={gdbAdapter} onBusy={value => { locked.current = value; setBusy(value); }}
+            onClose={() => { gdbAdapter.dispose(); setGdbOpen(false); }} onImport={layer => {
+              gdbAdapter.dispose(); addLayers([layer]); setGdbOpen(false);
+              setStatus("已添加 GDB 只读图层；下载和分析仅包含已加载数据。");
+            }} />
+        </Suspense>
       </Modal>}
       <footer className="web-status" role="status">
         <span>{t(status)}</span>
@@ -863,11 +885,7 @@ export default function WebApp() {
             {t("取消当前操作")}
           </button>
         )}
-        <span>
-          {position.length
-            ? `${position[0].toFixed(5)}, ${position[1].toFixed(5)}`
-            : "WGS84"}
-        </span>
+        <span ref={coordsRef}>WGS84</span>
       </footer>
       {error && !pendingFiles.length && !exportId && (
         <div className="web-error" role="alert">
@@ -1012,6 +1030,12 @@ export default function WebApp() {
                 setLayers((old) =>
                   old.filter((layer) => layer.id !== removeId),
                 );
+                if (editingLayerId === removeId) {
+                  setEditingLayerId(undefined);
+                  setTool("pan");
+                  setNodeCount(0);
+                  setCancelNonce((value) => value + 1);
+                }
                 if (activeId === removeId) {
                   setActiveId(
                     layers.find((layer) => layer.id !== removeId)?.id,

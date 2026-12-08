@@ -1,4 +1,3 @@
-import { useLocale } from "./i18n";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 
 const OPEN_EVENT = "zgis:header-menu-open";
@@ -10,7 +9,6 @@ export default function HeaderMenu({
   label: string;
   children: ReactNode;
 }) {
-  useLocale();
   const ref = useRef<HTMLDetailsElement>(null);
   const [open, setOpen] = useState(false);
   const id = useId();
@@ -34,6 +32,7 @@ export default function HeaderMenu({
     });
   };
   useEffect(() => {
+    if (!open) return;
     const outside = (event: PointerEvent) => {
       if (!ref.current?.contains(event.target as Node)) setOpen(false);
     };
@@ -46,7 +45,7 @@ export default function HeaderMenu({
       document.removeEventListener("pointerdown", outside);
       window.removeEventListener(OPEN_EVENT, other);
     };
-  }, [id]);
+  }, [id, open]);
   return (
     <details
       ref={ref}

@@ -57,6 +57,8 @@ enum Condition<'a> {
         field: &'a str,
         op: Operator,
         value: &'a Value,
+        parsed_decimal: Option<Decimal>,
+        parsed_in_decimals: Vec<Option<Decimal>>,
     },
 }
 impl<'a> Condition<'a> {
@@ -122,10 +124,17 @@ impl<'a> Condition<'a> {
         } else {
             object.get("value").ok_or(CONDITION_ERROR)?
         };
+        let mut parsed_decimal = None;
+        let mut parsed_in_decimals = Vec::new();
         match op {
-            Operator::Eq | Operator::Ne => scalar(value)?,
+            Operator::Eq | Operator::Ne => {
+                scalar(value)?;
+                if value.is_number() {
+                    parsed_decimal = Some(decimal(value)?);
+                }
+            }
             Operator::Gt | Operator::Gte | Operator::Lt | Operator::Lte => {
-                decimal(value)?;
+                parsed_decimal = Some(decimal(value)?);
             }
             Operator::Contains if !value.is_string() => return Err(CONDITION_ERROR.into()),
             Operator::In => {
@@ -133,13 +142,25 @@ impl<'a> Condition<'a> {
                     .as_array()
                     .filter(|a| !a.is_empty() && a.len() <= MAX_IN)
                     .ok_or("IN条件需要1至100个值")?;
+                parsed_in_decimals.reserve(values.len());
                 for item in values {
                     scalar(item)?;
+                    parsed_in_decimals.push(if item.is_number() {
+                        Some(decimal(item)?)
+                    } else {
+                        None
+                    });
                 }
             }
             _ => {}
         }
-        Ok(Self::Leaf { field, op, value })
+        Ok(Self::Leaf {
+            field,
+            op,
+            value,
+            parsed_decimal,
+            parsed_in_decimals,
+        })
     }
     fn fields(&self, fields: &mut std::collections::BTreeSet<&'a str>) {
         match self {
@@ -166,7 +187,13 @@ impl<'a> Condition<'a> {
                 }
                 Ok(result)
             }
-            Self::Leaf { field, op, value } => {
+            Self::Leaf {
+                field,
+                op,
+                value,
+                parsed_decimal,
+                parsed_in_decimals,
+            } => {
                 let actual = properties.as_object().and_then(|p| p.get(*field));
                 if matches!(op, Operator::IsMissing) {
                     return Ok(actual.is_none());
@@ -178,12 +205,17 @@ impl<'a> Condition<'a> {
                     return Ok(false);
                 };
                 match op {
-                    Operator::Eq => equal(actual, value),
-                    Operator::Ne => Ok(!equal(actual, value)?),
+                    Operator::Eq => equal_parsed(actual, value, parsed_decimal.as_ref()),
+                    Operator::Ne => Ok(!equal_parsed(actual, value, parsed_decimal.as_ref())?),
                     Operator::In => {
                         let mut found = false;
-                        for item in value.as_array().unwrap() {
-                            found |= equal(actual, item)?;
+                        for (item, item_dec) in value
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .zip(parsed_in_decimals.iter())
+                        {
+                            found |= equal_parsed(actual, item, item_dec.as_ref())?;
                         }
                         Ok(found)
                     }
@@ -195,7 +227,7 @@ impl<'a> Condition<'a> {
                         if !actual.is_number() {
                             return Err(TYPE_ERROR.into());
                         }
-                        let ordering = decimal(actual)?.compare(&decimal(value)?);
+                        let ordering = decimal(actual)?.compare(parsed_decimal.as_ref().unwrap());
                         Ok(match op {
                             Operator::Gt => ordering == Ordering::Greater,
                             Operator::Gte => ordering != Ordering::Less,
@@ -217,12 +249,16 @@ fn scalar(value: &Value) -> Result<(), String> {
         _ => Err(CONDITION_ERROR.into()),
     }
 }
-fn equal(a: &Value, b: &Value) -> Result<bool, String> {
+fn equal_parsed(a: &Value, b: &Value, b_decimal: Option<&Decimal>) -> Result<bool, String> {
     if a.is_array() || a.is_object() {
         return Err(TYPE_ERROR.into());
     }
     if a.is_number() && b.is_number() {
-        return Ok(decimal(a)?.compare(&decimal(b)?) == Ordering::Equal);
+        return Ok(if let Some(bd) = b_decimal {
+            decimal(a)?.compare(bd) == Ordering::Equal
+        } else {
+            decimal(a)?.compare(&decimal(b)?) == Ordering::Equal
+        });
     }
     Ok(a == b)
 }
@@ -316,17 +352,19 @@ pub(crate) fn compare_numbers(a: &Value, b: &Value) -> Result<Ordering, String> 
 
 pub(crate) fn matching_indices(value: &Value, source: &[Value]) -> Result<Vec<usize>, String> {
     let condition = Condition::parse(value, 1, &mut 0)?;
-    let mut fields = std::collections::BTreeSet::new();
-    condition.fields(&mut fields);
-    for field in fields {
-        let mut exists = false;
+    let mut remaining = std::collections::BTreeSet::new();
+    condition.fields(&mut remaining);
+    if !remaining.is_empty() {
         for feature in source {
             crate::checkpoint()?;
-            exists |= feature["properties"]
-                .as_object()
-                .is_some_and(|p| p.contains_key(field));
+            if let Some(p) = feature["properties"].as_object() {
+                remaining.retain(|field| !p.contains_key(*field));
+                if remaining.is_empty() {
+                    break;
+                }
+            }
         }
-        if !exists {
+        if !remaining.is_empty() {
             return Err("属性条件字段在图层中不存在".into());
         }
     }

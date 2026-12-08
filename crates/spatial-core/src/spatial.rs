@@ -6,7 +6,7 @@ use crate::analyze;
 use crate::registry::Operation;
 use geo::{
     Area, BooleanOps, BoundingRect, Buffer, Centroid, ConvexHull, CoordsIter, Euclidean, Geometry,
-    InteriorPoint, Length, MultiPolygon, Relate, Simplify, Validation,
+    InteriorPoint, Intersects, Length, MultiPolygon, Relate, Simplify, Validation,
 };
 use rstar::{PointDistance, RTree, RTreeObject, AABB};
 use serde_json::{json, Value};
@@ -202,110 +202,194 @@ fn coordinate_count(v: &Value) -> usize {
         .unwrap_or(0)
 }
 
+fn parse_coord(
+    v: &Value,
+    dimension: &mut Option<usize>,
+    vertices: &mut usize,
+    min_x: &mut f64,
+    max_x: &mut f64,
+) -> Result<(geo::Coord<f64>, Option<f64>), String> {
+    crate::checkpoint()?;
+    let a = v.as_array().ok_or("坐标必须为 XY 或 XYZ 数组")?;
+    if !matches!(a.len(), 2 | 3) {
+        return Err("仅支持 XY/XYZ 坐标，不支持 M/ZM".into());
+    }
+    let z = if a.len() == 3 {
+        let z = a[2]
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .ok_or("高程 Z 必须为有限数值")?;
+        Some(z)
+    } else {
+        None
+    };
+    if dimension.is_some_and(|d| d != a.len()) {
+        return Err("同一几何不能混合 XY 与 XYZ 坐标".into());
+    }
+    *dimension = Some(a.len());
+    let x = a[0].as_f64().ok_or("非法坐标")?;
+    let y = a[1].as_f64().ok_or("非法坐标")?;
+    if !x.is_finite() || !y.is_finite() || x.abs() > 180.0 || y.abs() > 90.0 {
+        return Err("坐标必须是有效 WGS84 经纬度".into());
+    }
+    *vertices = vertices.saturating_add(1);
+    if *vertices > MAX_VERTICES {
+        return Err("顶点总数超过 1000000".into());
+    }
+    if x < *min_x {
+        *min_x = x;
+    }
+    if x > *max_x {
+        *max_x = x;
+    }
+    Ok((geo::Coord { x, y }, z))
+}
+
+fn parse_ring(
+    v: &Value,
+    dimension: &mut Option<usize>,
+    vertices: &mut usize,
+    min_x: &mut f64,
+    max_x: &mut f64,
+) -> Result<geo::LineString<f64>, String> {
+    let points = v.as_array().ok_or("面环坐标必须为数组")?;
+    let mut coords = Vec::with_capacity(points.len());
+    let mut first_z = None;
+    let mut last_z = None;
+    for (idx, p) in points.iter().enumerate() {
+        let (c, z) = parse_coord(p, dimension, vertices, min_x, max_x)?;
+        if idx == 0 {
+            first_z = z;
+        }
+        last_z = z;
+        coords.push(c);
+    }
+    if coords.len() < 4 || coords.first() != coords.last() || first_z != last_z {
+        return Err("面环至少需要四个坐标且首尾必须相等".into());
+    }
+    Ok(geo::LineString(coords))
+}
+
+fn parse_polygon(
+    v: &Value,
+    dimension: &mut Option<usize>,
+    vertices: &mut usize,
+    min_x: &mut f64,
+    max_x: &mut f64,
+) -> Result<geo::Polygon<f64>, String> {
+    let rings = v.as_array().ok_or("面坐标必须为数组")?;
+    if rings.is_empty() {
+        return Err("面缺少外环".into());
+    }
+    let mut iter = rings.iter();
+    let exterior = parse_ring(iter.next().unwrap(), dimension, vertices, min_x, max_x)?;
+    let mut interiors = Vec::with_capacity(rings.len().saturating_sub(1));
+    for ring in iter {
+        interiors.push(parse_ring(ring, dimension, vertices, min_x, max_x)?);
+    }
+    Ok(geo::Polygon::new(exterior, interiors))
+}
+
 fn decode(features: &[Value], allow_invalid: bool) -> Result<Vec<Geometry<f64>>, String> {
     if features.len() > MAX_FEATURES {
         return Err("图层超过 100000 个要素，请先缩小范围".into());
     }
-    let mut vertices = 0;
-    features
-        .iter()
-        .enumerate()
-        .map(|(i, f)| {
-            crate::checkpoint()?;
-            let value = f
-                .get("geometry")
-                .ok_or_else(|| format!("要素 {i} 缺少 geometry"))?;
-            validate_coordinates(value.get("coordinates").unwrap_or(&Value::Null))?;
-            validate_rings(value)?;
-            vertices += coordinate_count(&value["coordinates"]);
-            if vertices > MAX_VERTICES {
-                return Err("顶点总数超过 1000000".into());
+    let mut vertices = 0usize;
+    let mut out = Vec::with_capacity(features.len());
+    for (i, f) in features.iter().enumerate() {
+        crate::checkpoint()?;
+        let value = f
+            .get("geometry")
+            .ok_or_else(|| format!("要素 {i} 缺少 geometry"))?;
+        let kind = value
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("要素 {i}: 缺少有效的 geometry.type"))?;
+        if kind == "GeometryCollection" {
+            return Err("不支持 GeometryCollection".into());
+        }
+        let coords_val = value.get("coordinates").unwrap_or(&Value::Null);
+        let mut dim = None;
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let before_vertices = vertices;
+        let geometry = match kind {
+            "Point" => {
+                let a = coords_val.as_array().ok_or("坐标必须为 XY 或 XYZ 数组")?;
+                if a.is_empty() {
+                    return Err(format!("要素 {i} 为空几何"));
+                }
+                let (c, _) = parse_coord(coords_val, &mut dim, &mut vertices, &mut min_x, &mut max_x)?;
+                Geometry::Point(geo::Point(c))
             }
-            let parsed: geojson::Geometry =
-                serde_json::from_value(value.clone()).map_err(|e| format!("要素 {i}: {e}"))?;
-            let geometry: Geometry<f64> =
-                parsed.try_into().map_err(|e| format!("要素 {i}: {e}"))?;
-            if matches!(geometry, Geometry::GeometryCollection(_)) {
-                return Err("不支持 GeometryCollection".into());
+            "MultiPoint" => {
+                let a = coords_val.as_array().ok_or("坐标必须为 XY 或 XYZ 数组")?;
+                let mut pts = Vec::with_capacity(a.len());
+                for item in a {
+                    let (c, _) = parse_coord(item, &mut dim, &mut vertices, &mut min_x, &mut max_x)?;
+                    pts.push(geo::Point(c));
+                }
+                Geometry::MultiPoint(geo::MultiPoint(pts))
             }
-            let mut coords = geometry.coords_iter();
-            let Some(first) = coords.next() else {
-                return Err(format!("要素 {i} 为空几何"));
-            };
-            let (min, max) = coords.fold((first.x, first.x), |(min, max), c| {
-                (min.min(c.x), max.max(c.x))
-            });
-            if max - min > 180.0 {
-                return Err("不支持跨日期变更线或跨度超过 180 度的几何".into());
+            "LineString" => {
+                let a = coords_val.as_array().ok_or("坐标必须为 XY 或 XYZ 数组")?;
+                let mut cs = Vec::with_capacity(a.len());
+                for item in a {
+                    let (c, _) = parse_coord(item, &mut dim, &mut vertices, &mut min_x, &mut max_x)?;
+                    cs.push(c);
+                }
+                Geometry::LineString(geo::LineString(cs))
             }
-            if !allow_invalid && !geometry.is_valid() {
-                return Err(format!("要素 {i} 几何无效，请先执行 topology_check"));
+            "MultiLineString" => {
+                let lines = coords_val.as_array().ok_or("坐标必须为 XY 或 XYZ 数组")?;
+                let mut out_lines = Vec::with_capacity(lines.len());
+                for line in lines {
+                    let a = line.as_array().ok_or("坐标必须为 XY 或 XYZ 数组")?;
+                    let mut cs = Vec::with_capacity(a.len());
+                    for item in a {
+                        let (c, _) =
+                            parse_coord(item, &mut dim, &mut vertices, &mut min_x, &mut max_x)?;
+                        cs.push(c);
+                    }
+                    out_lines.push(geo::LineString(cs));
+                }
+                Geometry::MultiLineString(geo::MultiLineString(out_lines))
             }
-            Ok(geometry)
-        })
-        .collect()
-}
-fn validate_coordinates(v: &Value) -> Result<(), String> {
-    validate_coordinate_tree(v, &mut None)
-}
-fn validate_coordinate_tree(v: &Value, dimension: &mut Option<usize>) -> Result<(), String> {
-    crate::checkpoint()?;
-    let a = v.as_array().ok_or("坐标必须为 XY 或 XYZ 数组")?;
-    if a.first().is_some_and(Value::is_number) {
-        if !matches!(a.len(), 2 | 3) {
-            return Err("仅支持 XY/XYZ 坐标，不支持 M/ZM".into());
+            "Polygon" => Geometry::Polygon(parse_polygon(
+                coords_val,
+                &mut dim,
+                &mut vertices,
+                &mut min_x,
+                &mut max_x,
+            )?),
+            "MultiPolygon" => {
+                let polys = coords_val.as_array().ok_or("多面坐标必须为数组")?;
+                let mut out_polys = Vec::with_capacity(polys.len());
+                for poly in polys {
+                    out_polys.push(parse_polygon(
+                        poly,
+                        &mut dim,
+                        &mut vertices,
+                        &mut min_x,
+                        &mut max_x,
+                    )?);
+                }
+                Geometry::MultiPolygon(MultiPolygon(out_polys))
+            }
+            other => return Err(format!("要素 {i}: 不支持的几何类型 {other}")),
+        };
+        if vertices == before_vertices {
+            return Err(format!("要素 {i} 为空几何"));
         }
-        if a.len() == 3 && !a[2].as_f64().is_some_and(f64::is_finite) {
-            return Err("高程 Z 必须为有限数值".into());
+        if max_x - min_x > 180.0 {
+            return Err("不支持跨日期变更线或跨度超过 180 度的几何".into());
         }
-        if dimension.is_some_and(|d| d != a.len()) {
-            return Err("同一几何不能混合 XY 与 XYZ 坐标".into());
+        if !allow_invalid && !geometry.is_valid() {
+            return Err(format!("要素 {i} 几何无效，请先执行 topology_check"));
         }
-        *dimension = Some(a.len());
-        let x = a[0].as_f64().ok_or("非法坐标")?;
-        let y = a[1].as_f64().ok_or("非法坐标")?;
-        if !x.is_finite() || !y.is_finite() || x.abs() > 180.0 || y.abs() > 90.0 {
-            return Err("坐标必须是有效 WGS84 经纬度".into());
-        }
-    } else {
-        for item in a {
-            validate_coordinate_tree(item, dimension)?;
-        }
+        out.push(geometry);
     }
-    Ok(())
-}
-fn validate_rings(geometry: &Value) -> Result<(), String> {
-    fn polygon(value: &Value) -> Result<(), String> {
-        let rings = value.as_array().ok_or("面坐标必须为数组")?;
-        if rings.is_empty() {
-            return Err("面缺少外环".into());
-        }
-        for ring in rings {
-            let points = ring.as_array().ok_or("面环坐标必须为数组")?;
-            if points.len() < 4
-                || (0..points[0].as_array().map_or(0, Vec::len)).any(|axis| {
-                    points.first().and_then(|p| p[axis].as_f64())
-                        != points.last().and_then(|p| p[axis].as_f64())
-                })
-            {
-                return Err("面环至少需要四个坐标且首尾必须相等".into());
-            }
-        }
-        Ok(())
-    }
-    match geometry["type"].as_str() {
-        Some("Polygon") => polygon(&geometry["coordinates"]),
-        Some("MultiPolygon") => {
-            for part in geometry["coordinates"]
-                .as_array()
-                .ok_or("多面坐标必须为数组")?
-            {
-                polygon(part)?;
-            }
-            Ok(())
-        }
-        _ => Ok(()),
-    }
+    Ok(out)
 }
 fn collection(features: Vec<Value>, metric: bool) -> Value {
     let mut v = json!({"type":"FeatureCollection","features":features});
@@ -416,18 +500,18 @@ impl Elevations {
                 .or_insert(z);
         }
     }
+    fn has_z(v: &Value) -> bool {
+        v.as_array().is_some_and(|a| {
+            if a.first().is_some_and(Value::is_number) {
+                a.len() == 3
+            } else {
+                a.iter().any(Self::has_z)
+            }
+        })
+    }
     fn from_geometry(geometry: &Value) -> Self {
-        fn has_z(v: &Value) -> bool {
-            v.as_array().is_some_and(|a| {
-                if a.first().is_some_and(Value::is_number) {
-                    a.len() == 3
-                } else {
-                    a.iter().any(has_z)
-                }
-            })
-        }
         let mut result = Self::default();
-        if has_z(&geometry["coordinates"]) {
+        if Self::has_z(&geometry["coordinates"]) {
             result.add(&geometry["coordinates"]);
         }
         result
@@ -488,13 +572,13 @@ fn polygon(g: &Geometry<f64>) -> Result<MultiPolygon<f64>, String> {
     }
 }
 fn relation(a: &Geometry<f64>, b: &Geometry<f64>, p: &str) -> bool {
-    let r = a.relate(b);
     match p {
-        "within" => r.is_within(),
-        "contains" => r.is_contains(),
-        "touches" => r.is_touches(),
-        "disjoint" => r.is_disjoint(),
-        _ => r.is_intersects(),
+        "intersects" => a.intersects(b),
+        "disjoint" => !a.intersects(b),
+        "within" => a.relate(b).is_within(),
+        "contains" => a.relate(b).is_contains(),
+        "touches" => a.relate(b).is_touches(),
+        _ => a.intersects(b),
     }
 }
 fn bounds_overlap(a: Option<geo::Rect<f64>>, b: Option<geo::Rect<f64>>) -> bool {
@@ -520,17 +604,20 @@ fn bounded_relation(
     }
     relation(a, b, p)
 }
+fn insert_unique_property(p: &mut serde_json::Map<String, Value>, key: &str, value: Value) {
+    let mut k = key.to_string();
+    while p.contains_key(&k) {
+        k.push('_');
+    }
+    p.insert(k, value);
+}
 fn properties(f: &Value, key: &str, value: Value) -> Value {
     let mut p = f
         .get("properties")
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    let mut k = key.to_string();
-    while p.contains_key(&k) {
-        k.push('_');
-    }
-    p.insert(k, value);
+    insert_unique_property(&mut p, key, value);
     Value::Object(p)
 }
 
@@ -655,22 +742,19 @@ fn degenerate_hull(g: &Geometry<f64>) -> Geometry<f64> {
         }
     }
 }
+fn polygon_perimeter(p: &geo::Polygon<f64>) -> f64 {
+    Euclidean.length(p.exterior())
+        + p.interiors()
+            .iter()
+            .map(|r| Euclidean.length(r))
+            .sum::<f64>()
+}
 fn perimeter(g: &Geometry<f64>) -> f64 {
     match g {
         Geometry::LineString(l) => Euclidean.length(l),
         Geometry::MultiLineString(ls) => ls.0.iter().map(|l| Euclidean.length(l)).sum(),
-        Geometry::Polygon(p) => {
-            Euclidean.length(p.exterior())
-                + p.interiors()
-                    .iter()
-                    .map(|r| Euclidean.length(r))
-                    .sum::<f64>()
-        }
-        Geometry::MultiPolygon(ps) => {
-            ps.0.iter()
-                .map(|p| perimeter(&Geometry::Polygon(p.clone())))
-                .sum()
-        }
+        Geometry::Polygon(p) => polygon_perimeter(p),
+        Geometry::MultiPolygon(ps) => ps.0.iter().map(polygon_perimeter).sum(),
         _ => 0.0,
     }
 }
@@ -762,6 +846,14 @@ fn unary(
                 let projection = projection.as_ref().unwrap();
                 let projected = projection.map(g, false);
                 let tolerance = tolerance.unwrap();
+                // Simplification retains input vertices. Recover their exact XY rather
+                // than introducing round-trip projection noise that would lose their Z.
+                use geo::MapCoords;
+                let originals: std::collections::HashMap<_, _> = g
+                    .coords_iter()
+                    .zip(projected.coords_iter())
+                    .map(|(raw, proj)| (xy_key(proj.x, proj.y), raw))
+                    .collect();
                 let simplified = match projected {
                     Geometry::LineString(l) => Geometry::LineString(l.simplify(tolerance)),
                     Geometry::MultiLineString(l) => {
@@ -771,34 +863,27 @@ fn unary(
                     Geometry::MultiPolygon(p) => Geometry::MultiPolygon(p.simplify(tolerance)),
                     _ => return Err("简化仅支持线或面几何".into()),
                 };
-                // Simplification retains input vertices. Recover their exact XY rather
-                // than introducing round-trip projection noise that would lose their Z.
-                use geo::MapCoords;
-                let originals: std::collections::HashMap<_, _> = g
-                    .coords_iter()
-                    .zip(projection.map(g, false).coords_iter())
-                    .map(|(raw, projected)| (xy_key(projected.x, projected.y), raw))
-                    .collect();
                 parts.push(simplified.map_coords(|c| originals[&xy_key(c.x, c.y)]));
             }
             Operation::GeometryAttributes => {
                 let projected = projection.as_ref().unwrap().map(g, false);
-                let mut f = derived_feature(
-                    f,
-                    None,
-                    properties(f, "_zgis_area_m2", json!(projected.unsigned_area())),
-                );
-                let p = properties(&f, "_zgis_length_m", json!(perimeter(&projected)));
-                f["properties"] = p;
-                push_bounded(&mut out, &mut output_budget, f)?;
+                let mut p = f
+                    .get("properties")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                insert_unique_property(&mut p, "_zgis_area_m2", json!(projected.unsigned_area()));
+                insert_unique_property(&mut p, "_zgis_length_m", json!(perimeter(&projected)));
+                let result = derived_feature(f, None, Value::Object(p));
+                push_bounded(&mut out, &mut output_budget, result)?;
                 continue;
             }
             Operation::ExtractVertices => {
-                let rings: Vec<(usize, Option<usize>, Vec<geo::Coord<f64>>)> = match g {
+                let rings: Vec<(usize, Option<usize>, usize)> = match g {
                     Geometry::Polygon(p) => std::iter::once(p.exterior())
                         .chain(p.interiors().iter())
                         .enumerate()
-                        .map(|(r, l)| (0, Some(r), l.0[..l.0.len() - 1].to_vec()))
+                        .map(|(r, l)| (0, Some(r), l.0.len().saturating_sub(1)))
                         .collect(),
                     Geometry::MultiPolygon(ps) => ps
                         .0
@@ -808,33 +893,41 @@ fn unary(
                             std::iter::once(p.exterior())
                                 .chain(p.interiors().iter())
                                 .enumerate()
-                                .map(move |(r, l)| (part, Some(r), l.0[..l.0.len() - 1].to_vec()))
+                                .map(move |(r, l)| (part, Some(r), l.0.len().saturating_sub(1)))
                         })
                         .collect(),
                     Geometry::MultiLineString(ls) => {
                         ls.0.iter()
                             .enumerate()
-                            .map(|(p, l)| (p, None, l.0.clone()))
+                            .map(|(p, l)| (p, None, l.0.len()))
                             .collect()
                     }
                     Geometry::MultiPoint(ps) => {
-                        ps.0.iter()
-                            .enumerate()
-                            .map(|(p, v)| (p, None, vec![v.0]))
-                            .collect()
+                        (0..ps.0.len()).map(|p| (p, None, 1)).collect()
                     }
-                    _ => vec![(0, None, g.coords_iter().collect())],
+                    _ => vec![(0, None, g.coords_count())],
                 };
-                for (part, ring, coords) in rings {
-                    for (vertex, coord) in coords.into_iter().enumerate() {
-                        let mut result = derived_with_elevations(
-                            f,
-                            Some(&Geometry::Point(geo::Point(coord))),
-                            properties(f, "_zgis_part", json!(part)),
-                            None,
-                        );
-                        let raw = &f["geometry"]["coordinates"];
-                        let coordinates = match f["geometry"]["type"].as_str().unwrap() {
+                let raw = &f["geometry"]["coordinates"];
+                let geom_type = f["geometry"]["type"].as_str().unwrap();
+                let base_props = f
+                    .get("properties")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                let extra_fields: Vec<(String, Value)> = f
+                    .as_object()
+                    .map(|o| {
+                        o.iter()
+                            .filter(|(k, _)| {
+                                !matches!(k.as_str(), "type" | "id" | "geometry" | "properties" | "bbox")
+                            })
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for (part, ring, count) in rings {
+                    for vertex in 0..count {
+                        let coordinates = match geom_type {
                             "Point" => raw,
                             "MultiPoint" => &raw[part],
                             "LineString" => &raw[vertex],
@@ -843,10 +936,21 @@ fn unary(
                             "MultiPolygon" => &raw[part][ring.unwrap()][vertex],
                             _ => unreachable!(),
                         };
-                        result["geometry"]["coordinates"] = coordinates.clone();
-                        result["properties"] = properties(&result, "_zgis_ring", json!(ring));
-                        result["properties"] = properties(&result, "_zgis_vertex", json!(vertex));
-                        push_bounded(&mut out, &mut output_budget, without_id(result))?;
+                        let mut p = base_props.clone();
+                        insert_unique_property(&mut p, "_zgis_part", json!(part));
+                        insert_unique_property(&mut p, "_zgis_ring", json!(ring));
+                        insert_unique_property(&mut p, "_zgis_vertex", json!(vertex));
+                        let mut obj = serde_json::Map::with_capacity(3 + extra_fields.len());
+                        for (k, v) in &extra_fields {
+                            obj.insert(k.clone(), v.clone());
+                        }
+                        obj.insert("type".into(), json!("Feature"));
+                        obj.insert(
+                            "geometry".into(),
+                            json!({"type": "Point", "coordinates": coordinates.clone()}),
+                        );
+                        obj.insert("properties".into(), Value::Object(p));
+                        push_bounded(&mut out, &mut output_budget, Value::Object(obj))?;
                     }
                 }
                 continue;
@@ -897,24 +1001,64 @@ pub(crate) fn execute_operation(
     source: &[Value],
     target: Option<&[Value]>,
 ) -> Result<Value, String> {
+    execute_operation_inner(operation, args, source, target, false)
+}
+
+pub(crate) fn execute_operation_validated(
+    operation: crate::registry::Operation,
+    args: &Value,
+    source: &[Value],
+    target: Option<&[Value]>,
+) -> Result<Value, String> {
+    execute_operation_inner(operation, args, source, target, true)
+}
+
+fn preserves_validated_input_geometry(operation: Operation) -> bool {
+    matches!(
+        operation,
+        Operation::ExtractByAttribute
+            | Operation::SpatialQuery
+            | Operation::SpatialJoin
+            | Operation::Nearest
+            | Operation::CountPoints
+            | Operation::GeometryAttributes
+    )
+}
+
+fn execute_operation_inner(
+    operation: crate::registry::Operation,
+    args: &Value,
+    source: &[Value],
+    target: Option<&[Value]>,
+    validated_inputs: bool,
+) -> Result<Value, String> {
     let name = operation.id();
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         crate::checkpoint()?;
-        let result = analyze_registered(operation, args, source, target, MAX_OUTPUT_BYTES)?;
+        let result = analyze_registered(
+            operation,
+            args,
+            source,
+            target,
+            MAX_OUTPUT_BYTES,
+            validated_inputs,
+        )?;
         crate::checkpoint()?;
         json_size(&result, MAX_OUTPUT_BYTES)?;
-        if let Some(features) = result.get("features").and_then(Value::as_array) {
-            // Validation is also inside the panic boundary: never publish unchecked output.
-            decode(features, false).map_err(|e| {
-                if let Err(stop) = crate::checkpoint() {
-                    return stop;
-                }
-                if name == "simplify" {
-                    format!("简化结果未通过校验，请降低容差: {e}")
-                } else {
-                    format!("分析结果未通过校验: {e}")
-                }
-            })?;
+        if !preserves_validated_input_geometry(operation) {
+            if let Some(features) = result.get("features").and_then(Value::as_array) {
+                // Validation is also inside the panic boundary: never publish unchecked output.
+                decode(features, false).map_err(|e| {
+                    if let Err(stop) = crate::checkpoint() {
+                        return stop;
+                    }
+                    if name == "simplify" {
+                        format!("简化结果未通过校验，请降低容差: {e}")
+                    } else {
+                        format!("分析结果未通过校验: {e}")
+                    }
+                })?;
+            }
         }
         crate::checkpoint()?;
         Ok(result)
@@ -932,7 +1076,7 @@ fn analyze_inner(
 ) -> Result<Value, String> {
     let spec = crate::registry::find(name).ok_or("未知空间工具")?;
     spec.validate(args)?;
-    analyze_registered(spec.operation, args, source, target, output_limit)
+    analyze_registered(spec.operation, args, source, target, output_limit, false)
 }
 
 fn analyze_registered(
@@ -941,6 +1085,7 @@ fn analyze_registered(
     source: &[Value],
     target: Option<&[Value]>,
     output_limit: usize,
+    validated_inputs: bool,
 ) -> Result<Value, String> {
     let predicate = match args.get("predicate") {
         Some(v) => v.as_str().ok_or("predicate 必须为字符串")?,
@@ -956,12 +1101,16 @@ fn analyze_registered(
         return Err("spatial_query 的 bbox 与 target 必须二选一".into());
     }
     if operation == Operation::FieldStatistics {
-        crate::input::validate_features(args,source,None)?;
-        decode(source,false)?;
-        return crate::statistics::field_statistics(args,source);
+        if !validated_inputs {
+            crate::input::validate_features(args, source, None)?;
+        }
+        decode(source, false)?;
+        return crate::statistics::field_statistics(args, source);
     }
     if operation == Operation::ExtractByAttribute {
-        crate::input::validate_features(args, source, None)?;
+        if !validated_inputs {
+            crate::input::validate_features(args, source, None)?;
+        }
         decode(source, false)?;
         let indices = crate::attributes::matching_indices(&args["condition"], source)?;
         let mut output = Vec::new();
@@ -1046,6 +1195,9 @@ fn analyze_registered(
             Some(v) => Some(v.as_str().ok_or("groupBy 必须是非空字符串")?),
             None => None,
         };
+        let any_xyz = source
+            .iter()
+            .any(|f| Elevations::has_z(&f["geometry"]["coordinates"]));
         let mut groups = std::collections::BTreeMap::<
             String,
             (Value, Vec<(MultiPolygon<f64>, Elevations)>),
@@ -1064,7 +1216,9 @@ fn analyze_registered(
             let group = groups.entry(key).or_insert_with(|| (value, Vec::new()));
             crate::checkpoint()?;
             let mut elevations = Elevations::default();
-            elevations.add(&source[i]["geometry"]["coordinates"]);
+            if any_xyz {
+                elevations.add(&source[i]["geometry"]["coordinates"]);
+            }
             group.1.push((polygon(g)?, elevations));
         }
         let mut out = Vec::new();
@@ -1090,10 +1244,14 @@ fn analyze_registered(
         args.get("aggregations").map(crate::statistics::parse_metrics).transpose()?
     } else {None};
     let aggregation_fields = if let Some(metrics) = &aggregations {
-        crate::input::validate_features(args,source,target)?;
-        crate::statistics::validate_values(metrics,target.unwrap_or(&[]))?;
-        aggregation_fields(source,metrics)?
-    } else {Vec::new()};
+        if !validated_inputs {
+            crate::input::validate_features(args, source, target)?;
+        }
+        crate::statistics::validate_values(metrics, target.unwrap_or(&[]))?;
+        aggregation_fields(source, metrics)?
+    } else {
+        Vec::new()
+    };
     let mut t = decode(target.unwrap_or(&[]), false)?;
     if operation == Operation::Merge {
         if target.is_none() {
@@ -1259,19 +1417,15 @@ fn analyze_registered(
         let point_index = SpatialIndex::new(&point_bounds);
         for (i, g) in s.iter().enumerate() {
             crate::checkpoint()?;
-            polygon(g)?;
+            if !matches!(g, Geometry::Polygon(_) | Geometry::MultiPolygon(_)) {
+                return Err("此工具仅支持 Polygon/MultiPolygon".into());
+            }
             let candidates = point_index.candidates(source_bounds[i], &mut pair_budget)?;
             let mut count = 0;
             let vertices = g.coords_count();
             for j in candidates {
                 relation_work.vertices(vertices.saturating_add(1))?;
-                if bounded_relation(
-                    g,
-                    &Geometry::Point(points[j]),
-                    "intersects",
-                    source_bounds[i],
-                    point_bounds[j],
-                ) {
+                if bounds_overlap(source_bounds[i], point_bounds[j]) && g.intersects(&points[j]) {
                     count += 1;
                 }
             }
@@ -1574,15 +1728,22 @@ fn local_mask(
     candidates: &[usize],
     budget: &mut OverlayBudget,
 ) -> Result<MultiPolygon<f64>, String> {
-    let mut mask = MultiPolygon(vec![]);
-    for j in candidates {
-        budget.charge(&mask, &pool[*j])?;
-        mask = if mask.0.is_empty() {
-            pool[*j].clone()
-        } else {
-            mask.union(&pool[*j])
-        };
+    if candidates.is_empty() {
+        return Ok(MultiPolygon(vec![]));
     }
+    if candidates.len() == 1 {
+        let single = &pool[candidates[0]];
+        budget.vertices(single.coords_count())?;
+        return Ok(single.clone());
+    }
+    let parts: Vec<(MultiPolygon<f64>, Elevations)> = candidates
+        .iter()
+        .map(|&j| {
+            budget.vertices(pool[j].coords_count())?;
+            Ok((pool[j].clone(), Elevations::default()))
+        })
+        .collect::<Result<_, String>>()?;
+    let (mask, _) = balanced_union(parts, budget)?;
     Ok(mask)
 }
 fn nearest_work_preflight(

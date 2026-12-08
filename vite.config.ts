@@ -7,6 +7,9 @@ export default defineConfig(({ mode }) => ({
   publicDir: false,
   base: mode === "web" ? "./" : "/",
   server: { port: 1421, strictPort: true },
+  optimizeDeps: {
+    include: ["@xterm/xterm", "@xterm/addon-fit"],
+  },
   build: {
     target: ["es2022", "safari17"],
     outDir: mode === "web" ? "dist-web" : "dist",

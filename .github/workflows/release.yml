@@ -128,9 +128,6 @@ jobs:
         with:
           node-version: "22"
           cache: pnpm
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
       - uses: dtolnay/rust-toolchain@1.96.0
         with:
           targets: wasm32-unknown-unknown,wasm32-unknown-emscripten
@@ -142,6 +139,7 @@ jobs:
         with:
           workspaces: |
             crates/spatial-core
+            crates/spatial-wasm
             crates/gdb-wasm
             src-tauri
       - name: 安装依赖与 WASM 工具

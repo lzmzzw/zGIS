@@ -2,7 +2,7 @@ import { t, useLocale } from "./i18n";
 import { useEffect, useRef, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { ExternalLink, GitBranch, Hash, RefreshCw, Scale } from "lucide-react";
-import packageJson from "../package.json";
+import { version as packageVersion } from "../package.json";
 import { api, desktop } from "./bridge";
 import "./about-settings.css";
 
@@ -27,7 +27,7 @@ export default function AboutSettings({
   onInstall: (version: string) => void;
 }) {
   useLocale();
-  const [version, setVersion] = useState(packageJson.version);
+  const [version, setVersion] = useState(packageVersion);
   const [update, setUpdate] = useState<UpdateState>({ status: "idle" });
   const [linkError, setLinkError] = useState("");
   const [downloadError, setDownloadError] = useState("");

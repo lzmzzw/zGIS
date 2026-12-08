@@ -234,6 +234,16 @@ impl AnalysisSpec {
         self.validate(args)?;
         crate::spatial::execute_operation(self.operation, args, source, target)
     }
+    pub(crate) fn execute_validated(
+        &self,
+        args: &Value,
+        source: &[Value],
+        target: Option<&[Value]>,
+    ) -> Result<Value, String> {
+        crate::checkpoint()?;
+        self.validate(args)?;
+        crate::spatial::execute_operation_validated(self.operation, args, source, target)
+    }
 }
 pub static ANALYSES: &[AnalysisSpec] = &[
     AnalysisSpec {

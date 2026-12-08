@@ -359,7 +359,12 @@ export function ProcessingToolbox({
   const locked = useRef(false);
   const alive = useRef(true);
   const tool = getAnalysisTool(toolId) ?? analysisTools[0];
-  const form = forms[tool.id] ?? initialForm(tool, layers, activeLayerId);
+  const savedForm = forms[tool.id];
+  const defaultForm = useMemo(
+    () => (savedForm ? undefined : initialForm(tool, layers, activeLayerId)),
+    [savedForm, tool, layers, activeLayerId],
+  );
+  const form = savedForm ?? defaultForm!;
   const source = layers.find((layer) => layer.id === form.sourceId);
   const target = layers.find((layer) => layer.id === form.targetId);
   const canUseSelected = Boolean(

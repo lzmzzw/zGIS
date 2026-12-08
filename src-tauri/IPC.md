@@ -6,6 +6,7 @@
 - `download_app_update {expectedVersion}`：仅下载比运行版本新的正式版本，查询固定仓库对应 tag，选择 Windows x64 NSIS 或 macOS ARM64 DMG，核验 `SHA256SUMS.txt` 后保存私有缓存；返回 `{version,installation:'restart'|'manual'}`，不暴露或接受安装路径。连接超时 15 秒，每请求最多 300 秒，元数据/校验文件最多 256 KiB、安装包最多 512 MiB；HTTPS 重定向仅允许 GitHub 发布资源域名，最多 5 次。并发下载被拒绝，下载失败不改变当前应用。
 - `install_app_update {expectedVersion}`：仅使用本次进程已下载的匹配版本，安装前重新核验缓存内容。Windows 在工作副本和配置保存成功后启动隐藏系统 PowerShell helper，等待当前进程退出（最多 120 秒），再次核验 SHA-256 后以 `/S /UPDATE /D=<当前 exe 目录>` 运行安装器；安装器最多等待 300 秒，退出码为 0 时删除缓存并重启同一路径应用；失败保留安装包，安装器已退出时重启原应用。超时不强制终止仍在安装的进程，也不并发启动应用。结果写入应用缓存 `updates/install-result.json`，只含版本、success 和无路径的错误码。helper 使用固定编码脚本和环境输入，不接受前端命令或路径；命令返回只证明 helper 启动，最终安装需以新进程版本核验。macOS 仅打开已核验 DMG，用户仍需手动拖入 Applications 替换，应用不自动退出，可重复打开 DMG。SHA-256 校验用于下载完整性验证，与安装包来自同一发行版，不能替代独立数字签名或 Apple 公证。
 - `open_project_link {target}`：target 仅允许 github、license、releases，分别映射项目仓库、GNU GPL 3.0 和项目发布页；Windows 使用 ShellExecuteW，macOS 使用系统 `/usr/bin/open` 在默认浏览器打开，不接受任意 URL 或 shell。
+- `set_locale {locale}`：同步桌面前端语言设置（`zh-CN` / `en-US`）到原生对话框标题与错误提示。
 
 前端参数使用 camelCase。错误返回中文字符串；数据库密码按用户授权加密持久化：Windows 使用当前用户 DPAPI，macOS 使用 AES-256-GCM，密钥保存在当前用户钥匙串。普通配置与恢复文件不含密码。
 
@@ -41,6 +42,7 @@
 | `save_recovery` | UTF-8 原始二进制请求体；大快照附 `x-zgis-recovery-id/part/final` 分片头，最终完整内容必须为合法 JSON；兼容旧单包内部调用 | 无；分片接受不代表已落盘 |
 | `load_recovery` | 无 | 原始 UTF-8 `ArrayBuffer`；无副本时为零长度 |
 | `connect_database` | `{config:{host,port,database,user,password,sslMode}}` | `connectionId` |
+| `disconnect_database` | `{connectionId}` | 无；移除 PostGIS 连接并失效该连接排队请求 |
 | `discover_layers` | `{connectionId}` | `Layer[]` |
 | `query_layer` | `{connectionId,schema,table,geometryColumn,geometryKind,srid?:number,limit,bbox?:number[]}` | `{features,srid,truncated}` |
 | `commit_changes` | `{connectionId,layer,changes,schemaChanges?}` | `{committed,reloadRequired:true}` |
@@ -75,6 +77,7 @@ GeoJSON/CSV 产品保存逐要素/逐行生成文本，先分片暂存，最后�
 - `gis_results_drain`：重复读取待导入的 `{id,name,features}` 结果，不移除队列。`gis_results_ack {resultIds}`：最多确认 20 个结果，幂等移除；前端按稳定 ID 去重并在恢复副本写入成功后确认。队列跨 MCP 重启保留，不跨应用进程崩溃保留。
 - MCP 缓存与待导入结果各有独立 100 MiB 大小预算，队列最多 20 个结果；缓存预算检查采用流式计数。HTTP 连接绑定启动代次，服务停止重启后旧连接不能继承新服务。初始化版本取自 Cargo 包版本。
 - `gis_mcp_audit`：有界工具审计摘要。
+- `gis_mcp_tool_catalog`：返回已注册的 33 个 MCP 工具元数据目录（名称、描述、风险等级与输入 schema）。
 - `agent_open {cli}` / `agent_current`：返回 `{sessionId,cli,running}`；`cli` 只能是 `codex` 或 `claudeCode`，current 无会话时返回 null。如果另一种 CLI 的会话仍在运行，须先停止再启动。
 - `agent_read {sessionId}`：`{data,sequence}`；`agent_write {sessionId,data}`、`agent_resize {sessionId,cols,rows}`、`agent_close {sessionId}`。
 - 事件 `zgis-agent-output {sessionId,data,sequence}` 与 `zgis-agent-exit {sessionId,cli,running}`；先订阅后回放，按序号去重。启动与关闭按代次串行校验，取消中的启动不能发布会话。

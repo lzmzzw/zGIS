@@ -47,4 +47,4 @@ pub fn load_or_create() -> Result<String, String> {
 pub fn load_or_create() -> Result<String, String> { super::macos_security::mcp_token() }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-pub fn load_or_create() -> Result<String, String> { Err("MCP 外部客户端鉴权仅支持 Windows".into()) }
+pub fn load_or_create() -> Result<String, String> { Err("MCP 外部客户端鉴权仅支持 Windows 和 macOS".into()) }

@@ -121,11 +121,13 @@ async fn save_shapefile_folder(
         let Some(directory) = rfd::FileDialog::new().set_title(locale::text("另存 SHP：选择目标文件夹", "Save SHP as: choose a destination folder")).pick_folder() else {
             return Ok(None);
         };
-        let mut handles = files.lock().map_err(io_error)?;
         let path = write_shapefile_group(&directory, &stem, &components)?;
+        let hash = fingerprint(&path)?;
+        let source_hash = hash_text(&hash);
         let id = uuid::Uuid::new_v4().to_string();
-        handles.insert(id.clone(), FileHandle { path: path.clone(), hash: fingerprint(&path)? });
-        Ok(Some(SavedFile { source_id: id, name: format!("{stem}.shp"), path: path.to_string_lossy().into_owned(), source_hash: hash_text(&fingerprint(&path)?) }))
+        let mut handles = files.lock().map_err(io_error)?;
+        handles.insert(id.clone(), FileHandle { path: path.clone(), hash });
+        Ok(Some(SavedFile { source_id: id, name: format!("{stem}.shp"), path: path.to_string_lossy().into_owned(), source_hash }))
     }).await.map_err(io_error)?
 }
 
@@ -669,14 +671,16 @@ fn save_file_blocking(
     overwrite: bool,
     preserve_extension: Option<String>,
 ) -> Result<Option<SavedFile>, String> {
-    let mut handles = files.lock().map_err(io_error)?;
     let path = if overwrite {
-        let (path, expected_hash) = if let Some(handle) = handles.get(source_id.as_deref().unwrap_or("")) {
-            (handle.path.clone(), hash_text(&handle.hash))
-        } else {
-            let path = source_path.ok_or("文件句柄失效，请重新打开图层")?;
-            let expected = source_hash.ok_or("来源指纹缺失，请重新打开图层")?;
-            (PathBuf::from(path), expected)
+        let (path, expected_hash) = {
+            let handles = files.lock().map_err(io_error)?;
+            if let Some(handle) = handles.get(source_id.as_deref().unwrap_or("")) {
+                (handle.path.clone(), hash_text(&handle.hash))
+            } else {
+                let path = source_path.ok_or("文件句柄失效，请重新打开图层")?;
+                let expected = source_hash.ok_or("来源指纹缺失，请重新打开图层")?;
+                (PathBuf::from(path), expected)
+            }
         };
         if hash_text(&fingerprint(&path)?) != expected_hash {
             return Err("源文件已被外部修改，请另存或重新打开".into());
@@ -716,6 +720,7 @@ fn save_file_blocking(
     let id = source_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let hash = fingerprint(&path)?;
     let current_hash = hash_text(&hash);
+    let mut handles = files.lock().map_err(io_error)?;
     handles.insert(
         id.clone(),
         FileHandle {
@@ -930,7 +935,7 @@ async fn disconnect_database(
     state.databases.remove(&connection_id).await;
     Ok(())
 }
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct Column {
     name: String,

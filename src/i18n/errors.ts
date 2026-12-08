@@ -660,21 +660,6 @@ ZIP 包含不安全路径|ZIP contains unsafe paths
 解析 Worker 失败|Parser Worker failed
 解析结果传输失败|Parser result transfer failed
 请选择有效的几何列，坐标列必须包含数值|Select valid geometry columns. Coordinate columns must contain numbers.
-单次导入文件总大小不能超过 256 MiB|Total imported file size must not exceed 256 MiB
-文件来源已失效，请重新打开|File source is no longer available. Open it again.
-文件超过 256 MiB|File exceeds 256 MiB
-输出超过 256 MiB|Output exceeds 256 MiB
-SHP 文件组超过 256 MiB|Shapefile set exceeds 256 MiB
-ZIP 解压大小超过 256 MiB|Uncompressed ZIP exceeds 256 MiB
-ZIP 输出解压大小超过 256 MiB|Uncompressed ZIP output exceeds 256 MiB
-ZIP 输出超过 256 MiB|ZIP output exceeds 256 MiB
-来源 ZIP 超过 256 MiB|Source ZIP exceeds 256 MiB
-加载条数必须为1至100000|Loaded record count must be between 1 and 100,000
-图层超过 100000 个要素，请先缩小范围|Layer exceeds 100,000 features. Reduce the extent first.
-合并结果超过 100000 个要素|Merged result exceeds 100,000 features
-结果超过 100000 个要素；未返回截断结果|Result exceeds 100,000 features. No truncated result was returned.
-{0}超过 100000 个要素，请缩小目标范围。|{0} exceeds 100,000 features. Reduce the target extent.
-{0}超过 100000 个要素，请缩小输入范围或仅使用选中的要素。|{0} exceeds 100,000 features. Reduce the input extent or use selected features only.
 `.trim().split('\n').map((line) => {
   const separator = line.indexOf('|');
   return [line.slice(0, separator), line.slice(separator + 1)];
@@ -704,21 +689,6 @@ Douglas–Peucker 近似米制简化；无效结果拒绝|Douglas–Peucker simp
 添加近似平方米面积及米制长度（面包含洞周长），冲突字段加下划线|Add approximate areas in square meters and lengths in meters (polygon lengths include holes); conflicting field names gain underscores
 面内点计数，包含边界，多点按每个点计数|Count points within polygons, including boundaries; count each point in multipoints
 合并两层要素，保留属性并移除旧 ID|Merge features from two layers, retaining properties and removing old IDs
-单次导入文件总大小不能超过 256 MiB|Total imported file size must not exceed 256 MiB
-文件来源已失效，请重新打开|File source is no longer available. Open it again.
-文件超过 256 MiB|File exceeds 256 MiB
-输出超过 256 MiB|Output exceeds 256 MiB
-SHP 文件组超过 256 MiB|Shapefile set exceeds 256 MiB
-ZIP 解压大小超过 256 MiB|Uncompressed ZIP exceeds 256 MiB
-ZIP 输出解压大小超过 256 MiB|Uncompressed ZIP output exceeds 256 MiB
-ZIP 输出超过 256 MiB|ZIP output exceeds 256 MiB
-来源 ZIP 超过 256 MiB|Source ZIP exceeds 256 MiB
-加载条数必须为1至100000|Loaded record count must be between 1 and 100,000
-图层超过 100000 个要素，请先缩小范围|Layer exceeds 100,000 features. Reduce the extent first.
-合并结果超过 100000 个要素|Merged result exceeds 100,000 features
-结果超过 100000 个要素；未返回截断结果|Result exceeds 100,000 features. No truncated result was returned.
-{0}超过 100000 个要素，请缩小目标范围。|{0} exceeds 100,000 features. Reduce the target extent.
-{0}超过 100000 个要素，请缩小输入范围或仅使用选中的要素。|{0} exceeds 100,000 features. Reduce the input extent or use selected features only.
 `.trim().split('\n').map((line) => {
   const separator = line.indexOf('|');
   return [line.slice(0, separator), line.slice(separator + 1)];
@@ -889,6 +859,10 @@ ZIP 输出超过 256 MiB|ZIP output exceeds 256 MiB
 结果超过 100000 个要素；未返回截断结果|Result exceeds 100,000 features. No truncated result was returned.
 {0}超过 100000 个要素，请缩小目标范围。|{0} exceeds 100,000 features. Reduce the target extent.
 {0}超过 100000 个要素，请缩小输入范围或仅使用选中的要素。|{0} exceeds 100,000 features. Reduce the input extent or use selected features only.
+要素 {0}: 缺少有效的 geometry.type|Feature {0}: missing valid geometry.type
+要素 {0}: 不支持的几何类型 {1}|Feature {0}: unsupported geometry type {1}
+底图配置安全存储仅支持 Windows 和 macOS|Encrypted basemap settings storage is only supported on Windows and macOS
+MCP 外部客户端鉴权仅支持 Windows 和 macOS|MCP external client authentication is only supported on Windows and macOS
 `.trim().split('\n').map((line) => {
   const separator = line.indexOf('|');
   return [line.slice(0, separator), line.slice(separator + 1)];

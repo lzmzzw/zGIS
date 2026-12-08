@@ -758,5 +758,9 @@ const messages: Record<string, string> = {
     "Target layer must contain only line, polygon geometries.",
   "目标图层须只包含点、线、面几何。":
     "Target layer must contain only point, line, polygon geometries.",
+  "界面发生意外错误": "Unexpected interface error",
+  "可刷新页面恢复界面；未保存的恢复副本仍保存在本地。":
+    "Reload the page to recover the interface; unsaved recovery copies remain stored locally.",
+  "重新加载": "Reload",
 };
 export default messages;

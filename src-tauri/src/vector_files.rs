@@ -333,21 +333,41 @@ pub fn load_with_metadata(path: &str, args: &Value) -> Result<LoadedVector, Stri
         "csv" => csv_features(&bytes, args)?,
         "shp" => {
             let mut parts = HashMap::new();
-            let mut total = 0;
-            let mut source = Some(bytes);
-            for ext in ["shp", "shx", "dbf", "prj", "cpg"] {
-                let q = p.with_extension(ext);
-                if q.exists() {
-                    let part = if ext == "shp" {
-                        source.take().ok_or("缺少SHP")?
-                    } else {
-                        read(&q)?
-                    };
-                    total += part.len() as u64;
-                    if total > MAX_BYTES {
-                        return Err("SHP文件组大小超过100MB".into());
+            let mut total = bytes.len() as u64;
+            if total > MAX_BYTES {
+                return Err("SHP文件组大小超过100MB".into());
+            }
+            parts.insert("shp".into(), bytes);
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            if let Some(dir) = p.parent() {
+                if let Ok(entries) = std::fs::read_dir(dir) {
+                    for entry in entries.flatten() {
+                        let q = entry.path();
+                        if !q.is_file() {
+                            continue;
+                        }
+                        let Some(entry_stem) = q.file_stem().and_then(|s| s.to_str()) else {
+                            continue;
+                        };
+                        if !entry_stem.eq_ignore_ascii_case(stem) {
+                            continue;
+                        }
+                        let Some(ext) = q.extension().and_then(|s| s.to_str()) else {
+                            continue;
+                        };
+                        let ext = ext.to_ascii_lowercase();
+                        if !matches!(ext.as_str(), "shx" | "dbf" | "prj" | "cpg")
+                            || parts.contains_key(&ext)
+                        {
+                            continue;
+                        }
+                        let part = read(&q)?;
+                        total += part.len() as u64;
+                        if total > MAX_BYTES {
+                            return Err("SHP文件组大小超过100MB".into());
+                        }
+                        parts.insert(ext, part);
                     }
-                    parts.insert(ext.into(), part);
                 }
             }
             let loaded = shp_features(parts, args)?;
@@ -674,32 +694,47 @@ pub fn validate_geometry(g: &Value) -> Result<(), String> {
     if g.is_null() {
         return Ok(());
     }
-    if g["type"] == "GeometryCollection" {
+    let kind = g
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or("无效几何")?;
+    if kind == "GeometryCollection" {
         return Err("暂不支持GeometryCollection".into());
     }
-    fn walk(v: &Value) -> Result<(), String> {
+    fn check_pos(v: &Value) -> Result<(), String> {
         crate::analysis_runtime::checkpoint()?;
         let a = v.as_array().ok_or("坐标必须为数组")?;
-        if a.first().is_some_and(Value::is_number) {
-            if ![2, 3].contains(&a.len()) {
-                return Err("仅支持二维或带高程XYZ坐标，不支持M/ZM".into());
-            }
-            if a.iter().any(|v| !v.as_f64().is_some_and(f64::is_finite)) { return Err("坐标分量必须为有限数值".into()); }
-            let x = a[0].as_f64().ok_or("无效坐标")?;
-            let y = a[1].as_f64().ok_or("无效坐标")?;
-            if !x.is_finite() || !y.is_finite() || x.abs() > 180.0 || y.abs() > 90.0 {
-                return Err("坐标超出WGS84范围".into());
-            }
-        } else {
-            for c in a {
-                walk(c)?
-            }
+        if ![2, 3].contains(&a.len()) {
+            return Err("仅支持二维或带高程XYZ坐标，不支持M/ZM".into());
+        }
+        if a.iter().any(|v| !v.as_f64().is_some_and(f64::is_finite)) {
+            return Err("坐标分量必须为有限数值".into());
+        }
+        let x = a[0].as_f64().ok_or("无效坐标")?;
+        let y = a[1].as_f64().ok_or("无效坐标")?;
+        if !x.is_finite() || !y.is_finite() || x.abs() > 180.0 || y.abs() > 90.0 {
+            return Err("坐标超出WGS84范围".into());
         }
         Ok(())
     }
-    walk(&g["coordinates"])?;
-    let _: geojson::Geometry = serde_json::from_value(g.clone()).map_err(|_| "无效几何")?;
-    Ok(())
+    fn check_depth(v: &Value, depth: usize) -> Result<(), String> {
+        if depth == 0 {
+            return check_pos(v);
+        }
+        let a = v.as_array().ok_or("坐标必须为数组")?;
+        for item in a {
+            check_depth(item, depth - 1)?;
+        }
+        Ok(())
+    }
+    let coords = g.get("coordinates").ok_or("无效几何")?;
+    match kind {
+        "Point" => check_pos(coords),
+        "MultiPoint" | "LineString" => check_depth(coords, 1),
+        "MultiLineString" | "Polygon" => check_depth(coords, 2),
+        "MultiPolygon" => check_depth(coords, 3),
+        _ => Err("无效几何".into()),
+    }
 }
 #[cfg(test)]
 mod tests {

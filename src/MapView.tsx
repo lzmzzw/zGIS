@@ -171,6 +171,8 @@ export default function MapView(props: Props) {
       view: new View({ center: fromLonLat([104, 34]), zoom: 4 }),
     });
     mapRef.current = map;
+    const selectionBaseCache = new globalThis.Map<string, Style>();
+    const selectionVertexCache = new globalThis.Map<string, Circle>();
     const selection = new VectorLayer({
       source: new VectorSource(),
       style: (feature) => {
@@ -178,19 +180,36 @@ export default function MapView(props: Props) {
           (item) => item.id === current.current.activeId,
         );
         const accent = current.current.theme === "dark" ? "#78a8ff" : "#3e73d8";
-        const styles = [
-          style(
-            active?.color ?? accent,
+        const baseColor = active?.color ?? accent;
+        const strokeWidth = active?.strokeWidth ?? 2;
+        const pointRadius = active?.pointRadius ?? 5;
+        const baseKey = `${baseColor}|${accent}|${strokeWidth}|${pointRadius}`;
+        let baseStyle = selectionBaseCache.get(baseKey);
+        if (!baseStyle) {
+          if (selectionBaseCache.size >= 32) selectionBaseCache.clear();
+          baseStyle = style(
+            baseColor,
             true,
             accent,
-            active?.strokeWidth ?? 2,
+            strokeWidth,
             undefined,
             undefined,
-            active?.pointRadius ?? 5,
-          ),
-        ];
+            pointRadius,
+          );
+          selectionBaseCache.set(baseKey, baseStyle);
+        }
+        const styles = [baseStyle];
         if (current.current.editable && current.current.tool === "modify") {
           const geometry = feature.getGeometry();
+          let vertexImage = selectionVertexCache.get(accent);
+          if (!vertexImage) {
+            vertexImage = new Circle({
+              radius: 6,
+              fill: new Fill({ color: "#ffffff" }),
+              stroke: new Stroke({ color: accent, width: 3 }),
+            });
+            selectionVertexCache.set(accent, vertexImage);
+          }
           styles.push(
             new Style({
               geometry: geometry
@@ -200,11 +219,7 @@ export default function MapView(props: Props) {
                     ),
                   )
                 : undefined,
-              image: new Circle({
-                radius: 6,
-                fill: new Fill({ color: "#ffffff" }),
-                stroke: new Stroke({ color: accent, width: 3 }),
-              }),
+              image: vertexImage,
             }),
           );
         }
@@ -302,30 +317,32 @@ export default function MapView(props: Props) {
       }
     }
   }, [locale]);
+  const activeBasemapService = props.services.find(
+    (item) => item.id === props.basemap && item.enabled !== false,
+  );
+  const activeBasemapUrl =
+    activeBasemapService?.url && validateXyzUrl(activeBasemapService.url)
+      ? activeBasemapService.url
+      : "";
+  const activeBasemapAttribution = activeBasemapService?.attribution;
+  const activeBasemapMaxZoom = activeBasemapService?.maxZoom;
   useEffect(() => {
     const base = tileRef.current!;
-    const service = props.services.find(
-      (item) => item.id === props.basemap && item.enabled !== false,
-    );
     base.setSource(
-      service?.url && validateXyzUrl(service.url)
+      activeBasemapUrl
         ? new XYZ({
-            url: service.url,
-            attributions: service.attribution,
-            maxZoom: service.maxZoom,
+            url: activeBasemapUrl,
+            attributions: activeBasemapAttribution,
+            maxZoom: activeBasemapMaxZoom,
           })
         : null,
     );
-  }, [props.basemap, props.services]);
+  }, [activeBasemapUrl, activeBasemapAttribution, activeBasemapMaxZoom]);
   useEffect(() => {
-    const service = props.services.find(
-      (item) => item.id === props.basemap && item.enabled !== false,
-    );
     tileRef.current?.setVisible(
-      props.basemapVisible &&
-        Boolean(service?.url && validateXyzUrl(service.url)),
+      props.basemapVisible && Boolean(activeBasemapUrl),
     );
-  }, [props.basemapVisible, props.basemap, props.services]);
+  }, [props.basemapVisible, activeBasemapUrl]);
   useEffect(() => {
     const map = mapRef.current!;
     const layerIds = new Set(props.layers.map((item) => item.id));
@@ -335,6 +352,8 @@ export default function MapView(props: Props) {
         syncJobs.current.delete(id);
         fitAfterSync.current.delete(id);
         map.removeLayer(layer);
+        layer.getSource()?.clear();
+        layer.dispose();
         vectorRefs.current.delete(id);
       }
     props.layers.forEach((item, index) => {
@@ -543,6 +562,7 @@ export default function MapView(props: Props) {
       }
     };
     if (props.editable && props.tool === "modify") {
+      const modifyStyleCache = new globalThis.Map<string, Style>();
       const modify = new Modify({
         features: collection,
         pixelTolerance: 12,
@@ -551,17 +571,23 @@ export default function MapView(props: Props) {
         insertVertexCondition: noModifierKeys,
         // 使用即时 click，避免 OL 插点后的 singleclick 抑制吞掉下一次 Alt 删除。
         deleteCondition: (event) => altKeyOnly(event) && click(event),
-        style: (feature) =>
-          new Style({
-            image: new Circle({
-              radius: feature.get("existing") ? 7 : 5,
-              fill: new Fill({ color: "#ffffff" }),
-              stroke: new Stroke({
-                color: current.current.theme === "dark" ? "#78a8ff" : "#3e73d8",
-                width: 3,
+        style: (feature) => {
+          const existing = Boolean(feature.get("existing"));
+          const color = current.current.theme === "dark" ? "#78a8ff" : "#3e73d8";
+          const key = `${existing ? 1 : 0}|${color}`;
+          let cached = modifyStyleCache.get(key);
+          if (!cached) {
+            cached = new Style({
+              image: new Circle({
+                radius: existing ? 7 : 5,
+                fill: new Fill({ color: "#ffffff" }),
+                stroke: new Stroke({ color, width: 3 }),
               }),
-            }),
-          }),
+            });
+            modifyStyleCache.set(key, cached);
+          }
+          return cached;
+        },
       });
       keys.push(
         modify.on("modifystart", (event) =>

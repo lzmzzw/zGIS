@@ -135,14 +135,14 @@ pub async fn disconnect_mysql_database(
     }
     Ok(())
 }
-#[derive(Serialize)]
+#[derive(Serialize, PartialEq, Eq)]
 struct GeometryColumn {
     name: String,
     srid: i32,
     #[serde(rename = "type")]
     kind: String,
 }
-#[derive(Serialize)]
+#[derive(Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct DatabaseTable {
     schema: String,
@@ -361,8 +361,8 @@ fn attribute_value(name: &str, value: Option<String>, oversized: bool) -> Result
     }
     Ok(value.map(Value::String).unwrap_or(Value::Null))
 }
-async fn selected_table(
-    conn: &mut Conn,
+async fn selected_table<Q: Queryable>(
+    conn: &mut Q,
     schema: &str,
     table: &str,
 ) -> Result<DatabaseTable, String> {
@@ -1169,10 +1169,7 @@ pub async fn commit_mysql_changes(
             .map_err(|_| "字段同步需要LOCK TABLES与ALTER权限，来源表锁定失败")?;
             let ddl_result = async {
                 let fresh = selected_table(conn, &table.schema, &table.table).await?;
-                if serde_json::to_vec(&fresh).map_err(|_| "表结构核验失败")?
-                    != serde_json::to_vec(&table).map_err(|_| "表结构核验失败")?
-                    || !is_transactional(conn, &fresh).await?
-                {
+                if fresh != table || !is_transactional(conn, &fresh).await? {
                     return Err("来源表结构或事务能力已变化，字段同步未执行，请重新读取图层".into());
                 }
                 check_schema_dependencies(conn, &fresh, &schema_changes).await?;
@@ -1208,16 +1205,8 @@ pub async fn commit_mysql_changes(
             tx.query_drop(format!("SELECT 1 FROM {target} LIMIT 0 FOR UPDATE"))
                 .await
                 .map_err(|_| "来源表事务锁定失败")?;
-            let fresh = catalog(&mut tx)
-                .await?
-                .tables
-                .into_iter()
-                .find(|t| t.schema == table.schema && t.table == table.table)
-                .ok_or("来源表已失效")?;
-            if serde_json::to_vec(&fresh).map_err(|_| "表结构核验失败")?
-                != serde_json::to_vec(&table).map_err(|_| "表结构核验失败")?
-                || !is_transactional(&mut tx, &fresh).await?
-            {
+            let fresh = selected_table(&mut tx, &table.schema, &table.table).await?;
+            if fresh != table || !is_transactional(&mut tx, &fresh).await? {
                 return Err("来源表结构或事务能力已变化，请重新读取图层".into());
             }
             for change in &changes {
@@ -1237,10 +1226,6 @@ pub async fn commit_mysql_changes(
                     }
                     (key, baseline)
                 };
-                // 锁定来源记录后再核验存储引擎，避免DDL替换为不可回滚表。
-                if !is_transactional(&mut tx, &table).await? {
-                    return Err("来源表事务能力已变化，提交已回滚".into());
-                }
                 let mut params = vec![];
                 if change.kind == "delete" {
                     params.extend(table.key_columns.iter().flat_map(|name| {

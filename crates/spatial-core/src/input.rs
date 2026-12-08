@@ -31,10 +31,9 @@ pub fn execute(
     target: Option<&[Value]>,
 ) -> Result<Value, String> {
     validate_features(parameters, source, target)?;
-    let limit = 100 * 1024 * 1024;
-    let result = crate::analyze(operation, parameters, source, target)?;
-    json_size(&result, limit).map_err(|_| "分析结果超过 100 MB，请缩小范围")?;
-    Ok(result)
+    crate::registry::find(operation)
+        .ok_or("未知空间工具")?
+        .execute_validated(parameters, source, target)
 }
 
 // 纯属性工具的直接 core/MCP 入口也必须守住 Feature 与输入字节边界。

@@ -149,6 +149,19 @@ pub async fn download_app_update(
             hash: String::new(),
         });
     }
+    struct SentinelGuard<'a>(&'a Mutex<Option<Prepared>>, bool);
+    impl Drop for SentinelGuard<'_> {
+        fn drop(&mut self) {
+            if self.1 {
+                if let Ok(mut slot) = self.0.lock() {
+                    if slot.as_ref().is_some_and(|p| p.version.is_empty()) {
+                        *slot = None;
+                    }
+                }
+            }
+        }
+    }
+    let mut guard = SentinelGuard(&state.0, true);
     let result = async {
         let client = reqwest::Client::builder()
             .tls_backend_native()
@@ -224,6 +237,7 @@ pub async fn download_app_update(
     }
     .await;
     let mut slot = state.0.lock().map_err(|_| "更新状态不可用")?;
+    guard.1 = false;
     match result {
         Ok(prepared) => {
             *slot = Some(prepared);

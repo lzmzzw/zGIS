@@ -57,7 +57,10 @@ export function GraduatedStyleControls({
   onChange: (value: GraduatedStyle) => void;
 }) {
   useLocale();
-  const fields = displayFields(layer);
+  const fields = useMemo(
+    () => displayFields(layer),
+    [layer.features, layer.fieldNames],
+  );
   const kinds = useMemo(
     () => layerGeometryKinds(layer),
     [layer.features, layer.geometryType],
@@ -237,7 +240,10 @@ export function LabelStyleControls({
   onChange: (value: LayerLabels | undefined) => void;
 }) {
   useLocale();
-  const fields = displayFields(layer);
+  const fields = useMemo(
+    () => displayFields(layer),
+    [layer.features, layer.fieldNames],
+  );
   return (
     <fieldset className="layer-display-controls">
       <legend>{t("字段标注")}</legend>
@@ -354,7 +360,10 @@ export function CategorizedStyleControls({
   ) => void;
 }) {
   useLocale();
-  const fields = displayFields(layer);
+  const fields = useMemo(
+    () => displayFields(layer),
+    [layer.features, layer.fieldNames],
+  );
   const kinds = useMemo(
     () => layerGeometryKinds(layer),
     [layer.features, layer.geometryType],

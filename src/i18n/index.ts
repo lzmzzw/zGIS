@@ -42,26 +42,45 @@ const bySpecificity = (a: Pattern, b: Pattern) => b.specificity - a.specificity 
 englishPatterns.sort(bySpecificity);
 chinesePatterns.sort(bySpecificity);
 
+const MAX_TRANSLATE_CACHE = 4096;
+const enCache = new Map<string, string>();
+const zhCache = new Map<string, string>();
+
 export function translate(source: string, targetLocale: Locale, depth = 0): string {
   if (!source || depth > 8) return source;
   if (targetLocale === "zh-CN" && messages[source] !== undefined) return source;
-  const exact = targetLocale === "en" ? messages[source] : reverse.get(source);
-  if (exact !== undefined) return exact;
+  if (targetLocale === "en") {
+    const exact = messages[source];
+    if (exact !== undefined) return exact;
+    if (reverse.has(source)) return source;
+  } else {
+    const exact = reverse.get(source);
+    if (exact !== undefined) return exact;
+  }
+  const cache = depth === 0 ? (targetLocale === "en" ? enCache : zhCache) : undefined;
+  const cached = cache?.get(source);
+  if (cached !== undefined) return cached;
   const canonical = targetLocale === "zh-CN" && /\p{Script=Han}/u.test(source)
     ? englishPatterns.find(entry => entry.regex.test(source)) : undefined;
   const patterns = canonical ? [canonical] : targetLocale === "en" ? englishPatterns : chinesePatterns;
+  let result = source;
   for (const entry of patterns) {
     const match = entry.regex.exec(source);
     if (!match) continue;
     if (entry.names.some((name, index) => name === "tool" && !toolNames.has(match[index + 1]))) continue;
     const values = new Map(entry.names.map((name, index) => [name, match[index + 1]]));
-    return (canonical ? entry.source : entry.target).replace(/\{(\d+|[a-zA-Z_]\w*)\}/g, (_, name: string) => {
+    result = (canonical ? entry.source : entry.target).replace(/\{(\d+|[a-zA-Z_]\w*)\}/g, (_, name: string) => {
       const value = values.get(name) ?? `{${name}}`;
       // User names, paths and values are opaque. Only explicit diagnostics recurse.
       return /^(error|message|reason|detail|tool)$/.test(name) ? translate(value, targetLocale, depth + 1) : value;
     });
+    break;
   }
-  return source;
+  if (cache) {
+    if (cache.size >= MAX_TRANSLATE_CACHE) cache.clear();
+    cache.set(source, result);
+  }
+  return result;
 }
 export function t(source: string, ...args: (string | number)[]): string;
 export function t<T extends string | null | undefined>(source: T, ...args: (string | number)[]): string | Extract<T, null | undefined>;

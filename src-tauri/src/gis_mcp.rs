@@ -62,10 +62,13 @@ pub struct McpStatus {
     headers_helper: Option<String>,
 }
 impl GisMcp {
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
     fn owner(&self, generation: u64) -> String { format!("mcp:{}:{generation}", self.instance_id) }
     #[cfg(test)]
     fn start_generation(&self) -> Option<u64> {
-        let i = self.inner.lock().unwrap();
+        let i = self.lock_inner();
         if i.server.is_some() {
             None
         } else {
@@ -82,15 +85,18 @@ impl GisMcp {
             "http://{}/mcp",
             listener.local_addr().map_err(|e| e.to_string())?
         );
-        let mut i = self.inner.lock().unwrap();
+        let token = if external_access {
+            crate::mcp_credentials::load_or_create()?
+        } else {
+            uuid::Uuid::new_v4().to_string()
+        };
+        let mut i = self.lock_inner();
         if i.generation != generation {
             return Err("MCP启动已被停止或撤销取消".into());
         }
         if i.server.is_some() {
             return Ok(());
         }
-        let token = if external_access { crate::mcp_credentials::load_or_create()? }
-            else { uuid::Uuid::new_v4().to_string() };
         i.startup_error = None;
         i.endpoint = Some(endpoint);
         i.token = Some(token);
@@ -105,10 +111,10 @@ impl GisMcp {
     }
     async fn enable_at(&self, address: &str, external_access: bool) -> Result<(), String> {
         // 在排队前绑定请求代次，停止服务可取消已排队的启动。
-        let generation = self.inner.lock().unwrap().generation;
+        let generation = self.lock_inner().generation;
         let _start = self.start_lock.lock().await;
         {
-            let i = self.inner.lock().unwrap();
+            let i = self.lock_inner();
             if i.generation != generation { return Err("MCP 启动已取消".into()); }
             if i.server.is_some() { return Ok(()); }
         }
@@ -118,13 +124,13 @@ impl GisMcp {
             self.install_listener(listener, generation, external_access)
         }.await;
         if let Err(error) = &result {
-            let mut i = self.inner.lock().unwrap();
+            let mut i = self.lock_inner();
             if i.generation == generation { i.startup_error = Some(error.clone()); }
         }
         result
     }
     pub fn access(&self) -> Result<(String, String), String> {
-        let i = self.inner.lock().unwrap();
+        let i = self.lock_inner();
         Ok((
             i.endpoint.clone().ok_or("MCP未启动")?,
             i.token.clone().ok_or("MCP未启动")?,
@@ -142,7 +148,7 @@ impl GisMcp {
         }
     }
     fn stop_listener(&self) -> Option<JoinHandle<()>> {
-        let mut i = self.inner.lock().unwrap();
+        let mut i = self.lock_inner();
         crate::analysis_runtime::global().cancel_owner(&self.owner(i.generation));
         i.generation += 1;
         let server = i.server.take();
@@ -159,7 +165,7 @@ impl GisMcp {
         server
     }
     fn status(&self) -> McpStatus {
-        let i = self.inner.lock().unwrap();
+        let i = self.lock_inner();
         McpStatus {
             enabled: i.server.is_some(),
             endpoint: i.endpoint.clone(),
@@ -186,7 +192,7 @@ impl GisMcp {
         } else {
             "unknown_tool"
         };
-        let mut i = self.inner.lock().unwrap();
+        let mut i = self.lock_inner();
         i.audit.push_back(json!({"tool":safe_name,"risk":match name {"publish_result"=>"local_layer_add","release_result"=>"transient_cache_release",_=>"read_only"},"affectedDomain":if name=="release_result"{"analysis_cache"}else{"gis"},"status":if ok{"ok"}else{"error"},"summary":if ok{"完成"}else{"拒绝或执行失败"}}));
         while i.audit.len() > 200 {
             i.audit.pop_front();
@@ -240,7 +246,7 @@ fn reject_workspace_sync(m: &GisMcp, reason: &str) -> Result<(), String> {
         _ => "工作区同步失败",
     }.to_owned();
     // 提前拒绝仍需失效旧快照，不能让后续 MCP 分析误用旧版本。
-    m.inner.lock().unwrap().sync_error = Some(message.clone());
+    m.lock_inner().sync_error = Some(message.clone());
     Err(message)
 }
 fn sync_workspace(m: &GisMcp, layers: Vec<Value>, active: Option<String>, incremental: bool, removed: Vec<String>) -> Result<(), String> {
@@ -262,7 +268,7 @@ fn sync_workspace(m: &GisMcp, layers: Vec<Value>, active: Option<String>, increm
         }
         if count > 100_000 { return Err("最多同步100000要素".into()); }
         let updates = layers.into_iter().map(LayerSnapshot::from_value).collect::<Result<Vec<_>, _>>()?;
-        let mut i = m.inner.lock().unwrap();
+        let mut i = m.lock_inner();
         let mut next = if incremental { i.layers.clone() } else { Vec::new() };
         next.retain(|l| !removed.contains(&l.id));
         for layer in updates {
@@ -277,7 +283,7 @@ fn sync_workspace(m: &GisMcp, layers: Vec<Value>, active: Option<String>, increm
         drop(i); drop(old);
         Ok(())
     })();
-    if let Err(error) = &result { m.inner.lock().unwrap().sync_error = Some(error.clone()); }
+    if let Err(error) = &result { m.lock_inner().sync_error = Some(error.clone()); }
     result
 }
 #[tauri::command]
@@ -285,7 +291,7 @@ pub fn gis_results_drain(state: tauri::State<'_, GisMcp>) -> Vec<Value> {
     pending_publications(&state)
 }
 fn pending_publications(state: &GisMcp) -> Vec<Value> {
-    let pending = state.inner.lock().unwrap().queue.clone();
+    let pending = state.lock_inner().queue.clone();
     pending.into_iter().map(|p| json!({"id":p.id,"name":p.name,"features":p.features.as_ref()})).collect()
 }
 #[tauri::command]
@@ -294,7 +300,7 @@ pub fn gis_results_ack(state: tauri::State<'_, GisMcp>, result_ids: Vec<String>)
 }
 fn acknowledge_publications(state: &GisMcp, ids: &[String]) -> Result<(), String> {
     if ids.len() > 20 || ids.iter().any(|id| id.len() > 100) { return Err("发布确认参数超过上限".into()); }
-    let mut inner = state.inner.lock().unwrap();
+    let mut inner = state.lock_inner();
     let mut removed = Vec::new();
     let mut index = 0;
     while index < inner.queue.len() {
@@ -310,7 +316,7 @@ fn acknowledge_publications(state: &GisMcp, ids: &[String]) -> Result<(), String
 }
 #[tauri::command]
 pub fn gis_mcp_audit(state: tauri::State<'_, GisMcp>) -> Vec<Value> {
-    state.inner.lock().unwrap().audit.iter().cloned().collect()
+    state.lock_inner().audit.iter().cloned().collect()
 }
 #[derive(Clone)]
 struct HttpState {
@@ -382,7 +388,7 @@ async fn handle(
     body: Bytes,
 ) -> Result<(StatusCode, Json<Value>), StatusCode> {
     let (endpoint, token, generation) = {
-        let i = s.mcp.inner.lock().unwrap();
+        let i = s.mcp.lock_inner();
         // 已建立的 HTTP keepalive 属于旧服务，不能继承重启后的会话授权。
         if i.generation != s.generation { return Err(StatusCode::SERVICE_UNAVAILABLE); }
         (
@@ -483,7 +489,7 @@ async fn handle(
         }
         _ => Err("未知JSON-RPC方法".to_string()),
     };
-    if s.mcp.inner.lock().unwrap().generation != generation { return Err(StatusCode::SERVICE_UNAVAILABLE); }
+    if s.mcp.lock_inner().generation != generation { return Err(StatusCode::SERVICE_UNAVAILABLE); }
     Ok((
         StatusCode::OK,
         Json(match result {
@@ -742,7 +748,7 @@ fn source(m: &GisMcp, v: &Value, generation: u64) -> Result<SourceSnapshot, Stri
 }
 fn prune_expired(m: &GisMcp) {
     let expired = {
-        let mut inner = m.inner.lock().unwrap();
+        let mut inner = m.lock_inner();
         let ids:Vec<_> = inner.results.iter().filter(|(_,r)| r.created.elapsed() >= Duration::from_secs(1800)).map(|(id,_)| id.clone()).collect();
         ids.into_iter().filter_map(|id| inner.results.remove(&id)).collect::<Vec<_>>()
     };
@@ -767,7 +773,7 @@ fn cache(
     let id = uuid::Uuid::new_v4().to_string();
     let sample = bounded_sample(&features);
     let result = json!({"resultId":id,"summary":compact_summary(&summary),"featureCount":features.len(),"sampleTruncated":sample.len()<features.len(),"sample":sample});
-    let mut i = m.inner.lock().unwrap();
+    let mut i = m.lock_inner();
     if i.generation != generation {
         return Err("会话已停止或授权已撤销，请重新执行".into());
     }
@@ -794,11 +800,11 @@ fn cache(
 }
 #[cfg(test)]
 fn call(m: &GisMcp, name: &str, args: &Value) -> Result<Value, String> {
-    let generation = m.inner.lock().unwrap().generation;
+    let generation = m.lock_inner().generation;
     call_expected(m, name, args, generation)
 }
 fn call_expected(m: &GisMcp, name: &str, args: &Value, generation: u64) -> Result<Value, String> {
-    if m.inner.lock().unwrap().generation != generation {
+    if m.lock_inner().generation != generation {
         return Err("会话授权已改变".into());
     }
     let d = definition_catalog()

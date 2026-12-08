@@ -214,9 +214,15 @@ pub async fn discover_database_tables(
 ) -> Result<Catalog, String> {
     let mut connection = state.databases.acquire(&connection_id).await?;
     let client = connection.as_mut().ok_or("连接已失效")?;
-    tokio::time::timeout(Duration::from_secs(15), catalog(client))
-        .await
-        .map_err(|_| "读取目录超时")?
+    match tokio::time::timeout(Duration::from_secs(15), catalog(client)).await {
+        Ok(result) => result,
+        Err(_) => {
+            *connection = None;
+            drop(connection);
+            state.databases.remove(&connection_id).await;
+            Err("读取目录超时".into())
+        }
+    }
 }
 
 fn preview_sql(table: &DatabaseTable, limit: i64) -> Result<String, String> {
@@ -311,7 +317,7 @@ pub async fn preview_database_table(
     }
     let mut connection = state.databases.acquire(&connection_id).await?;
     let client = connection.as_mut().ok_or("连接已失效")?;
-    tokio::time::timeout(Duration::from_secs(15), async {
+    match tokio::time::timeout(Duration::from_secs(15), async {
         let selected = catalog_for_table(client, Some((&schema, &table)))
             .await?
             .tables
@@ -342,17 +348,20 @@ pub async fn preview_database_table(
             rows,
             truncated,
         };
-        if serde_json::to_vec(&preview)
-            .map_err(|_| "预览结果无效")?
-            .len()
-            > 1024 * 1024
-        {
-            return Err("预览结果超过 1 MiB，请选择更少的预览行".into());
-        }
+        super::bounded_json_size(&preview, 1024 * 1024)
+            .map_err(|_| "预览结果超过 1 MiB，请选择更少的预览行".to_string())?;
         Ok(preview)
     })
     .await
-    .map_err(|_| "表预览超时")?
+    {
+        Ok(result) => result,
+        Err(_) => {
+            *connection = None;
+            drop(connection);
+            state.databases.remove(&connection_id).await;
+            Err("表预览超时".into())
+        }
+    }
 }
 
 #[cfg(test)]

@@ -84,6 +84,7 @@ test("all shared tools translate labels, help, parameters and validation while p
   await start(page);
   await page.getByRole("button", { name: "Tools", exact: true }).click();
   const box = page.locator(".processing-toolbox");
+  await expect(box).toBeVisible();
   for (const toggle of await box.locator(".processing-group-toggle").all())
     await toggle.click();
   await expect(box.locator(".processing-tool-option:visible")).toHaveCount(analysisTools.length);

@@ -93,24 +93,24 @@ pub(crate) fn validate_fields(
     group_by: Option<&str>,
     source: &[Value],
 ) -> Result<(), String> {
-    let fields: BTreeSet<_> = metrics
+    let mut remaining: BTreeSet<_> = metrics
         .iter()
         .filter_map(|m| m.field.as_deref())
         .chain(group_by)
         .collect();
-    for field in fields {
-        let mut exists = false;
-        for f in source {
-            crate::checkpoint()?;
-            exists |= f["properties"]
-                .as_object()
-                .is_some_and(|p| p.contains_key(field));
-        }
-        if !exists {
-            return Err("统计字段在图层中不存在".into());
+    if remaining.is_empty() {
+        return Ok(());
+    }
+    for f in source {
+        crate::checkpoint()?;
+        if let Some(p) = f["properties"].as_object() {
+            remaining.retain(|field| !p.contains_key(*field));
+            if remaining.is_empty() {
+                return Ok(());
+            }
         }
     }
-    Ok(())
+    Err("统计字段在图层中不存在".into())
 }
 
 /// 关联前验证目标字段类型，不对全体目标做求和，以免混淆每个源要素的累计范围。
@@ -195,21 +195,23 @@ impl Accumulator {
             return Ok(());
         }
         let n = numeric(value)?;
-        if self
-            .min
-            .as_ref()
-            .map(|old| crate::attributes::compare_numbers(value, old))
-            .transpose()?
-            .is_none_or(|order| order.is_lt())
+        if matches!(metric.op, MetricOp::Min)
+            && self
+                .min
+                .as_ref()
+                .map(|old| crate::attributes::compare_numbers(value, old))
+                .transpose()?
+                .is_none_or(|order| order.is_lt())
         {
             self.min = Some(value.clone());
         }
-        if self
-            .max
-            .as_ref()
-            .map(|old| crate::attributes::compare_numbers(value, old))
-            .transpose()?
-            .is_none_or(|order| order.is_gt())
+        if matches!(metric.op, MetricOp::Max)
+            && self
+                .max
+                .as_ref()
+                .map(|old| crate::attributes::compare_numbers(value, old))
+                .transpose()?
+                .is_none_or(|order| order.is_gt())
         {
             self.max = Some(value.clone());
         }

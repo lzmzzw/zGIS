@@ -776,11 +776,15 @@ pub(super) fn save_source(
         }
         atomic_write(&path, &output)?;
     } else {
-        let original = group_entries(&path)?
-            .into_iter()
-            .filter(|(ext, _)| CORE.contains(&ext.as_str()))
-            .map(|(ext, p)| fs::read(p).map(|bytes| (ext, bytes)).map_err(io_error))
-            .collect::<Result<HashMap<_, _>, _>>()?;
+        let original = if features.is_empty() {
+            group_entries(&path)?
+                .into_iter()
+                .filter(|(ext, _)| CORE.contains(&ext.as_str()))
+                .map(|(ext, p)| fs::read(p).map(|bytes| (ext, bytes)).map_err(io_error))
+                .collect::<Result<HashMap<_, _>, _>>()?
+        } else {
+            HashMap::new()
+        };
         let components = build_components(features, crs, &original)?;
         replace_group(&path, &current, &components, move_file_new)?;
     }
@@ -789,16 +793,20 @@ pub(super) fn save_source(
     } else {
         vec![path.clone()]
     };
+    let hash = fingerprint(&path)?;
     // 同一文件/文件组可能被多个图层共享；本次受控保存刷新它们的原生句柄。
     for handle in handles.values_mut() {
         if changed_group.contains(&handle.path) {
-            handle.hash = fingerprint(&handle.path)?;
+            handle.hash = if handle.path == path {
+                hash.clone()
+            } else {
+                fingerprint(&handle.path)?
+            };
         }
     }
     let id = source_id
         .map(str::to_string)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let hash = fingerprint(&path)?;
     handles.insert(
         id.clone(),
         FileHandle {
