@@ -229,6 +229,12 @@ fn claude_launch_args(root: &std::path::Path, endpoint: &str) -> Result<Vec<Stri
 }
 
 fn remove_session_root(root: &std::path::Path, cli: AgentCli) {
+    if root.parent().and_then(|parent| parent.file_name())
+        == Some(std::ffi::OsStr::new("agent-sessions"))
+    {
+        let _ = std::fs::remove_dir_all(root);
+        return;
+    }
     if cli == AgentCli::ClaudeCode {
         for file in CLAUDE_FILES {
             let _ = std::fs::remove_file(root.join(file));
@@ -354,7 +360,7 @@ pub async fn agent_open(
     }
     let previous = state.session.lock().map_err(|_| "Agent 状态不可用")?.take();
     if let Some(previous) = previous {
-        dispose_session(previous);
+        let _ = tokio::task::spawn_blocking(move || dispose_session(previous)).await;
     }
     let (endpoint, token) = mcp.access()?;
     let id = uuid::Uuid::new_v4().to_string();
@@ -364,25 +370,35 @@ pub async fn agent_open(
         .map_err(|_| "无法取得 Agent 私有目录")?
         .join("agent-sessions")
         .join(&id);
-    std::fs::create_dir_all(&root).map_err(|_| "无法创建 Agent 私有目录")?;
+    let root_create = root.clone();
+    tokio::task::spawn_blocking(move || std::fs::create_dir_all(&root_create))
+        .await
+        .map_err(|_| "无法创建 Agent 私有目录")?
+        .map_err(|_| "无法创建 Agent 私有目录")?;
     let inherited = match probe(cli, &root).await {
         Ok(v) => v,
         Err(e) => {
-            remove_session_root(&root, cli);
+            let root_cleanup = root.clone();
+            let _ = tokio::task::spawn_blocking(move || remove_session_root(&root_cleanup, cli)).await;
             return Err(e);
         }
     };
     if !state.is_current(generation)
         || mcp.access().ok().as_ref() != Some(&(endpoint.clone(), token.clone()))
     {
-        remove_session_root(&root, cli);
+        let root_cleanup = root.clone();
+        let _ = tokio::task::spawn_blocking(move || remove_session_root(&root_cleanup, cli)).await;
         return Err("Agent 启动已取消或 MCP 会话已改变".into());
     }
     let access_token = token.clone();
-    let result = (|| {
+    let spawn_app = app.clone();
+    let spawn_id = id.clone();
+    let spawn_root = root.clone();
+    let spawn_endpoint = endpoint.clone();
+    let result = tokio::task::spawn_blocking(move || {
         let args = match cli {
-            AgentCli::Codex => codex_launch_args(&endpoint, &inherited),
-            AgentCli::ClaudeCode => claude_launch_args(&root, &endpoint)?,
+            AgentCli::Codex => codex_launch_args(&spawn_endpoint, &inherited),
+            AgentCli::ClaudeCode => claude_launch_args(&spawn_root, &spawn_endpoint)?,
         };
         let pair = native_pty_system()
             .openpty(PtySize {
@@ -406,7 +422,7 @@ pub async fn agent_open(
                 command.env(key, value);
             }
         }
-        command.cwd(&root);
+        command.cwd(&spawn_root);
         command.env(TOKEN_ENV, &token);
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
@@ -430,8 +446,8 @@ pub async fn agent_open(
         let watched_child = child.clone();
         let watched_running = running.clone();
         let watched_stop = stop_monitor.clone();
-        let watched_id = id.clone();
-        let watched_app = app.clone();
+        let watched_id = spawn_id.clone();
+        let watched_app = spawn_app.clone();
         let monitor = std::thread::spawn(move || {
             monitor_exit(
                 &watched_running,
@@ -456,7 +472,7 @@ pub async fn agent_open(
         });
         let output_history = history.clone();
         let output_running = running.clone();
-        let output_id = id.clone();
+        let output_id = spawn_id.clone();
         let handle = std::thread::spawn(move || {
             let mut bytes = [0u8; 8192];
             let mut pending = Vec::new();
@@ -476,12 +492,12 @@ pub async fn agent_open(
                 }
                 let data = redactor.push(&String::from_utf8_lossy(&pending[..valid]), false);
                 pending.drain(..valid);
-                record_output(&app, &output_id, &output_history, data);
+                record_output(&spawn_app, &output_id, &output_history, data);
             }
             let final_data = redactor.push(&String::from_utf8_lossy(&pending), true);
-            record_output(&app, &output_id, &output_history, final_data);
+            record_output(&spawn_app, &output_id, &output_history, final_data);
             if output_running.swap(false, Ordering::AcqRel) {
-                let _ = app.emit(
+                let _ = spawn_app.emit(
                     "zgis-agent-exit",
                     AgentInfo {
                         session_id: output_id,
@@ -492,7 +508,7 @@ pub async fn agent_open(
             }
         });
         Ok(Session {
-            id: id.clone(),
+            id: spawn_id,
             cli,
             master: pair.master,
             writer,
@@ -502,33 +518,42 @@ pub async fn agent_open(
             stop_monitor,
             running,
             history,
-            root: root.clone(),
+            root: spawn_root,
         })
-    })();
+    })
+    .await
+    .map_err(|_| cli.launch_error().to_string())?;
     match result {
         Ok(session) => {
             // Serialize final publication with shutdown; a canceled startup cannot
             // resurrect its child after the stop operation returns.
-            let mut slot = match state.session.lock() {
-                Ok(slot) => slot,
-                Err(_) => {
-                    dispose_session(session);
-                    return Err("Agent 状态不可用".into());
+            let publish = {
+                match state.session.lock() {
+                    Ok(mut slot) => {
+                        if !state.is_current(generation)
+                            || mcp.access().ok().as_ref() != Some(&(endpoint, access_token))
+                        {
+                            Err((session, "Agent 启动已取消或 MCP 会话已改变"))
+                        } else {
+                            let running = session.running.load(Ordering::Acquire);
+                            *slot = Some(session);
+                            Ok(AgentInfo { session_id: id, cli, running })
+                        }
+                    }
+                    Err(_) => Err((session, "Agent 状态不可用")),
                 }
             };
-            if !state.is_current(generation)
-                || mcp.access().ok().as_ref() != Some(&(endpoint, access_token))
-            {
-                drop(slot);
-                dispose_session(session);
-                return Err("Agent 启动已取消或 MCP 会话已改变".into());
+            match publish {
+                Ok(info) => Ok(info),
+                Err((session, message)) => {
+                    let _ = tokio::task::spawn_blocking(move || dispose_session(session)).await;
+                    Err(message.into())
+                }
             }
-            let running = session.running.load(Ordering::Acquire);
-            *slot = Some(session);
-            Ok(AgentInfo { session_id: id, cli, running })
         }
         Err(e) => {
-            remove_session_root(&root, cli);
+            let root_cleanup = root;
+            let _ = tokio::task::spawn_blocking(move || remove_session_root(&root_cleanup, cli)).await;
             Err(e)
         }
     }
@@ -592,7 +617,7 @@ pub fn agent_resize(
     })
 }
 #[tauri::command]
-pub fn agent_close(state: State<'_, CodexAgent>, session_id: String) -> Result<(), String> {
+pub async fn agent_close(state: State<'_, CodexAgent>, session_id: String) -> Result<(), String> {
     let session = {
         let mut slot = state.session.lock().map_err(|_| "Agent 状态不可用")?;
         if slot
@@ -605,7 +630,7 @@ pub fn agent_close(state: State<'_, CodexAgent>, session_id: String) -> Result<(
         slot.take()
     };
     if let Some(session) = session {
-        dispose_session(session);
+        let _ = tokio::task::spawn_blocking(move || dispose_session(session)).await;
     }
     Ok(())
 }
@@ -847,5 +872,15 @@ mod tests {
         assert!(agent.is_current(next_start));
         agent.shutdown();
         assert!(!agent.is_current(next_start));
+    }
+    #[test]
+    fn remove_session_root_recursively_cleans_nested_files_under_agent_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("agent-sessions").join("session-uuid");
+        let nested = root.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("temp.log"), b"leftover").unwrap();
+        remove_session_root(&root, AgentCli::Codex);
+        assert!(!root.exists());
     }
 }

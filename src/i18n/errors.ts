@@ -863,6 +863,7 @@ ZIP 输出超过 256 MiB|ZIP output exceeds 256 MiB
 要素 {0}: 不支持的几何类型 {1}|Feature {0}: unsupported geometry type {1}
 底图配置安全存储仅支持 Windows 和 macOS|Encrypted basemap settings storage is only supported on Windows and macOS
 MCP 外部客户端鉴权仅支持 Windows 和 macOS|MCP external client authentication is only supported on Windows and macOS
+无法启动更新安装程序|Failed to launch the update installer
 `.trim().split('\n').map((line) => {
   const separator = line.indexOf('|');
   return [line.slice(0, separator), line.slice(separator + 1)];

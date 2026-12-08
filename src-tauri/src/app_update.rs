@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::Read,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::Mutex,
     time::Duration,
@@ -100,12 +100,79 @@ async fn bounded(client: &reqwest::Client, url: &str, limit: usize) -> Result<Ve
     }
     Ok(bytes)
 }
+#[cfg(test)]
 fn verify_download(bytes: &[u8], size: u64, hash: &str) -> Result<(), String> {
     if bytes.len() as u64 != size || format!("{:x}", Sha256::digest(bytes)) != hash {
         Err("更新包校验失败，请重新下载".into())
     } else {
         Ok(())
     }
+}
+
+async fn stream_to_file(
+    client: &reqwest::Client,
+    url: &str,
+    path: &Path,
+    expected_size: u64,
+    expected_hash: &str,
+    limit: usize,
+) -> Result<(), String> {
+    let mut response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| "下载更新失败或超时")?;
+    if !response.status().is_success() {
+        return Err("下载更新服务暂不可用".into());
+    }
+    if response.content_length().is_some_and(|n| n > limit as u64) {
+        return Err("更新下载超过大小限制".into());
+    }
+    let write_path = path.to_path_buf();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+    let writer = tokio::task::spawn_blocking(move || -> Result<(u64, String), String> {
+        let mut file = fs::File::create(&write_path).map_err(|_| "无法保存更新包")?;
+        let mut hasher = Sha256::new();
+        let mut total = 0u64;
+        while let Some(chunk) = rx.blocking_recv() {
+            file.write_all(&chunk).map_err(|_| "无法保存更新包")?;
+            hasher.update(&chunk);
+            total += chunk.len() as u64;
+        }
+        file.flush().map_err(|_| "无法保存更新包")?;
+        Ok((total, format!("{:x}", hasher.finalize())))
+    });
+    let mut received = 0usize;
+    let stream_result: Result<(), String> = async {
+        while let Some(chunk) = response.chunk().await.map_err(|_| "下载更新失败或超时")? {
+            if chunk.len() > limit - received {
+                return Err("更新下载超过大小限制".into());
+            }
+            received += chunk.len();
+            tx.send(chunk.to_vec())
+                .await
+                .map_err(|_| "无法保存更新包")?;
+        }
+        Ok(())
+    }
+    .await;
+    drop(tx);
+    let write_result = writer.await.map_err(|_| "无法保存更新包")?;
+    let outcome = match (stream_result, write_result) {
+        (Err(error), _) => Err(error),
+        (Ok(()), Err(error)) => Err(error),
+        (Ok(()), Ok((total, actual_hash))) => {
+            if total != expected_size || actual_hash != expected_hash {
+                Err("更新包校验失败，请重新下载".into())
+            } else {
+                Ok(())
+            }
+        }
+    };
+    if outcome.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    outcome
 }
 fn file_hash(path: &Path) -> Result<String, String> {
     let mut file = fs::File::open(path).map_err(|_| "无法读取已下载更新包")?;
@@ -219,16 +286,26 @@ pub async fn download_app_update(
             std::str::from_utf8(&sums).map_err(|_| "更新校验信息无效")?,
             &name,
         )?;
-        let bytes = bounded(&client, &installer.browser_download_url, MAX_INSTALLER).await?;
-        verify_download(&bytes, installer.size, &hash)?;
         let directory = app
             .path()
             .app_cache_dir()
             .map_err(|_| "无法定位更新缓存")?
             .join("updates");
-        fs::create_dir_all(&directory).map_err(|_| "无法创建更新缓存")?;
+        let dir_for_create = directory.clone();
+        tokio::task::spawn_blocking(move || fs::create_dir_all(&dir_for_create))
+            .await
+            .map_err(|_| "无法创建更新缓存")?
+            .map_err(|_| "无法创建更新缓存")?;
         let path = directory.join(format!("{}-{name}", uuid::Uuid::new_v4()));
-        fs::write(&path, bytes).map_err(|_| "无法保存更新包")?;
+        stream_to_file(
+            &client,
+            &installer.browser_download_url,
+            &path,
+            installer.size,
+            &hash,
+            MAX_INSTALLER,
+        )
+        .await?;
         Ok(Prepared {
             version: version.to_string(),
             path,
@@ -254,21 +331,42 @@ pub async fn download_app_update(
 }
 
 #[tauri::command]
-pub fn install_app_update(
+pub async fn install_app_update(
     expected_version: String,
     state: tauri::State<'_, UpdateState>,
 ) -> Result<(), String> {
-    let mut slot = state.0.lock().map_err(|_| "更新状态不可用")?;
-    let prepared = slot
-        .as_ref()
-        .filter(|p| p.version == expected_version)
-        .ok_or("请先下载并校验该版本更新")?;
-    if file_hash(&prepared.path)? != prepared.hash {
-        return Err("更新包已变化，请重新下载".into());
-    }
-    launch_installer(&prepared.path, &prepared.hash, &prepared.version)?;
+    let (path, hash, version) = {
+        let slot = state.0.lock().map_err(|_| "更新状态不可用")?;
+        let prepared = slot
+            .as_ref()
+            .filter(|p| p.version == expected_version)
+            .ok_or("请先下载并校验该版本更新")?;
+        (
+            prepared.path.clone(),
+            prepared.hash.clone(),
+            prepared.version.clone(),
+        )
+    };
+    let verify_path = path.clone();
+    let verify_hash = hash.clone();
+    let verify_version = version.clone();
+    tokio::task::spawn_blocking(move || {
+        if file_hash(&verify_path)? != verify_hash {
+            return Err("更新包已变化，请重新下载".into());
+        }
+        launch_installer(&verify_path, &verify_hash, &verify_version)
+    })
+    .await
+    .map_err(|_| "无法启动更新安装程序")??;
     if cfg!(windows) {
-        *slot = None;
+        if let Ok(mut slot) = state.0.lock() {
+            if slot
+                .as_ref()
+                .is_some_and(|p| p.version == version && p.path == path)
+            {
+                *slot = None;
+            }
+        }
     }
     Ok(())
 }
@@ -466,5 +564,53 @@ mod tests {
         let hash = file_hash(&path).unwrap();
         fs::write(&path, b"changed").unwrap();
         assert_ne!(file_hash(&path).unwrap(), hash);
+    }
+    #[tokio::test]
+    async fn streaming_download_verifies_hash_and_removes_invalid_files() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        let payload = b"streamed-installer-payload";
+        let hash = format!("{:x}", Sha256::digest(payload));
+        let serve = |body: &'static [u8]| async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buffer = [0; 4096];
+                socket.read(&mut buffer).await.unwrap();
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(header.as_bytes()).await.unwrap();
+                socket.write_all(body).await.unwrap();
+            });
+            (url, server)
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let ok_path = dir.path().join("ok.bin");
+        let (url, server) = serve(payload).await;
+        stream_to_file(&client, &url, &ok_path, payload.len() as u64, &hash, 1024)
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(fs::read(&ok_path).unwrap(), payload);
+
+        let bad_path = dir.path().join("bad.bin");
+        let (url, server) = serve(b"tampered-installer-payload").await;
+        assert_eq!(
+            stream_to_file(&client, &url, &bad_path, payload.len() as u64, &hash, 1024)
+                .await
+                .unwrap_err(),
+            "更新包校验失败，请重新下载"
+        );
+        server.await.unwrap();
+        assert!(!bad_path.exists());
     }
 }

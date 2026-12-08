@@ -447,10 +447,7 @@ fn checked_values(values: &RecordValues) -> Result<(), String> {
             .values()
             .flatten()
             .any(|value| value.len() > MAX_ATTRIBUTE_BYTES)
-        || serde_json::to_vec(values)
-            .map_err(|_| "记录序列化失败")?
-            .len()
-            > 1024 * 1024
+        || super::bounded_json_size(values, 1024 * 1024).is_err()
     {
         return Err("记录字段超过 64 KiB 或记录超过 1 MiB".into());
     }
@@ -612,11 +609,7 @@ fn snapshot_values(
             .map_err(|_| "字段转换失败")?;
         values.insert(col.name.clone(), value);
     }
-    if serde_json::to_vec(&values)
-        .map_err(|_| "记录序列化失败")?
-        .len()
-        > 16 * 1024 * 1024
-    {
+    if super::bounded_json_size(&values, 16 * 1024 * 1024).is_err() {
         return Err("记录基线超过16 MiB".into());
     }
     Ok(values)
@@ -646,7 +639,7 @@ fn baseline_complete(table: &DatabaseTable, baseline: &RecordValues) -> Result<(
             .columns
             .iter()
             .any(|c| !baseline.contains_key(&c.name))
-        || serde_json::to_vec(baseline).map_err(|_| "基线无效")?.len() > 16 * 1024 * 1024
+        || super::bounded_json_size(baseline, 16 * 1024 * 1024).is_err()
     {
         return Err("原始基线不完整或过大，请重新读取图层".into());
     }
@@ -1068,6 +1061,27 @@ async fn check_schema_dependencies(
     }
     Ok(())
 }
+fn validate_commit_budget(changes: &[Change]) -> Result<(), String> {
+    const MAX_COMMIT_BYTES: usize = 16 * 1024 * 1024;
+    if changes.len() > 10000 {
+        return Err("单次提交最多10000条且不超过16 MiB".into());
+    }
+    let mut remaining = MAX_COMMIT_BYTES;
+    for change in changes {
+        for value in [&change.properties, &change.baseline, &change.db_key] {
+            let size = super::bounded_json_size(value, remaining)
+                .map_err(|_| "单次提交最多10000条且不超过16 MiB")?;
+            remaining = remaining.saturating_sub(size);
+        }
+        if let Some(geometry) = &change.geometry {
+            let size = super::bounded_json_size(geometry, remaining)
+                .map_err(|_| "单次提交最多10000条且不超过16 MiB")?;
+            remaining = remaining.saturating_sub(size);
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn commit_mysql_changes(
     state: State<'_, MysqlBackend>,
@@ -1078,23 +1092,7 @@ pub async fn commit_mysql_changes(
 ) -> Result<Value, String> {
     let schema_changes = schema_changes.unwrap_or_default();
     let mut schema_applied = false;
-    if changes.len() > 10000
-        || changes
-            .iter()
-            .map(|c| {
-                c.properties.to_string().len()
-                    + c.baseline.to_string().len()
-                    + c.db_key.to_string().len()
-                    + c.geometry
-                        .as_ref()
-                        .map(|g| g.to_string().len())
-                        .unwrap_or(0)
-            })
-            .sum::<usize>()
-            > 16 * 1024 * 1024
-    {
-        return Err("单次提交最多10000条且不超过16 MiB".into());
-    }
+    validate_commit_budget(&changes)?;
     let mut connection = state.clients.acquire(&connection_id).await?;
     let conn = connection.as_mut().ok_or("连接已失效")?;
     let result = tokio::time::timeout(Duration::from_secs(30), async {
@@ -1422,11 +1420,7 @@ pub async fn preview_mysql_table(
             rows,
             truncated,
         };
-        if serde_json::to_vec(&preview)
-            .map_err(|_| "预览序列化失败")?
-            .len()
-            > 1024 * 1024
-        {
+        if super::bounded_json_size(&preview, 1024 * 1024).is_err() {
             return Err("预览数据超过 1 MiB".into());
         }
         Ok(preview)
@@ -1440,6 +1434,34 @@ pub async fn preview_mysql_table(
             Err("表预览超时，连接已断开".into())
         }
     }
+}
+
+fn query_select_expressions(selected: &DatabaseTable, writable: bool) -> Result<Vec<String>, String> {
+    let load = load_expressions(selected)?;
+    if writable {
+        // 可写表的非几何列与 load_expressions 完全等价，复用单份 snapshot 列表避免双倍列传输。
+        snapshot_expressions(selected)
+    } else {
+        Ok(load)
+    }
+}
+
+fn properties_from_baseline(
+    selected: &DatabaseTable,
+    geometry_column: &str,
+    baseline: &RecordValues,
+) -> Result<serde_json::Map<String, Value>, String> {
+    let mut properties = serde_json::Map::new();
+    for col in &selected.columns {
+        if col.name == geometry_column
+            || selected.geometry_columns.iter().any(|g| g.name == col.name)
+        {
+            continue;
+        }
+        let value = baseline.get(&col.name).cloned().ok_or("字段缺失")?;
+        properties.insert(col.name.clone(), attribute_value(&col.name, value, false)?);
+    }
+    Ok(properties)
 }
 
 #[tauri::command]
@@ -1464,10 +1486,9 @@ pub async fn query_mysql_geometry(
         let selected=selected_table(conn,&schema,&table).await?;
         let layer=Layer {schema:schema.clone(),table:table.clone(),geometry_column:geometry_column.clone(),geometry_kind:geometry_kind.unwrap_or_else(||"geometry".into()),srid:srid.unwrap_or(0),key_columns:selected.key_columns.clone(),columns:selected.columns.clone()};
         let geom=geometry_expression(&selected,&layer)?;
-        let mut expressions=load_expressions(&selected)?;
-        let snapshot=snapshot_expressions(&selected);
-        let writable=record_columns(&selected).is_ok()&&snapshot.is_ok()&&!selected.key_columns.contains(&geometry_column)&&!selected.columns.iter().any(|c|c.name==geometry_column&&c.generated)&&is_transactional(conn,&selected).await?;
-        if writable {expressions.extend(snapshot?);}
+        let snapshot_ready=snapshot_expressions(&selected).is_ok();
+        let writable=record_columns(&selected).is_ok()&&snapshot_ready&&!selected.key_columns.contains(&geometry_column)&&!selected.columns.iter().any(|c|c.name==geometry_column&&c.generated)&&is_transactional(conn,&selected).await?;
+        let expressions=query_select_expressions(&selected,writable)?;
         let order=if selected.key_columns.is_empty() {String::new()}else{format!(" ORDER BY {}",selected.key_columns.iter().map(|name|ident(name)).collect::<Result<Vec<_>,_>>()?.join(","))};
         let mut params=Vec::<mysql_async::Value>::new();
         let filter=if let Some(b)=bbox {
@@ -1487,14 +1508,24 @@ pub async fn query_mysql_geometry(
             if layer.geometry_kind=="geometry" {if let Some(actual)=actual {validate_geometry_srid(actual,srid)?;}}
             if actual.is_some()&&raw.is_none() {return Err("单个几何体超过1 MiB，未加载".into());}
             let geometry=raw.map(|s|serde_json::from_str::<Value>(&s).map_err(|_|"几何转换失败")).transpose()?;
-            let mut properties=serde_json::Map::new();
-            for (i,col) in selected.columns.iter().enumerate() {
-                if col.name==geometry_column||selected.geometry_columns.iter().any(|g|g.name==col.name) {continue;}
-                let value=row.get_opt::<Option<String>,_>(2+i*2).ok_or("字段缺失")?.map_err(|_|"属性转换失败")?;
-                let oversized=row.get_opt::<u8,_>(3+i*2).ok_or("字段大小标志缺失")?.map_err(|_|"字段大小转换失败")?!=0;
-                properties.insert(col.name.clone(),attribute_value(&col.name,value,oversized)?);
-            }
-            let baseline=if writable {snapshot_values(&selected,&row,2+selected.columns.len()*2)?}else{RecordValues::new()};
+            let (properties, baseline) = if writable {
+                let baseline = snapshot_values(&selected, &row, 2)?;
+                let properties = properties_from_baseline(&selected, &geometry_column, &baseline)?;
+                (properties, baseline)
+            } else {
+                let mut properties = serde_json::Map::new();
+                for (i, col) in selected.columns.iter().enumerate() {
+                    if col.name == geometry_column
+                        || selected.geometry_columns.iter().any(|g| g.name == col.name)
+                    {
+                        continue;
+                    }
+                    let value = row.get_opt::<Option<String>, _>(2 + i * 2).ok_or("字段缺失")?.map_err(|_| "属性转换失败")?;
+                    let oversized = row.get_opt::<u8, _>(3 + i * 2).ok_or("字段大小标志缺失")?.map_err(|_| "字段大小转换失败")? != 0;
+                    properties.insert(col.name.clone(), attribute_value(&col.name, value, oversized)?);
+                }
+                (properties, RecordValues::new())
+            };
             let key=if writable {selected.key_columns.iter().map(|name|(name.clone(),baseline[name].clone())).collect::<RecordValues>()}else{RecordValues::new()};
             if writable {validate_key(&selected,&key)?;}
             let id=if key.is_empty() {features.len().to_string()}else{serde_json::to_string(&key).map_err(|_|"主键序列化失败")?};
@@ -2001,5 +2032,33 @@ mod tests {
         assert!(validate_geometry_srid(0, Some(4326)).is_ok());
         assert!(validate_geometry_srid(3857, Some(4326)).is_err());
         assert!(validate_geometry_srid(0, Some(3857)).is_err());
+    }
+    #[test]
+    fn writable_mysql_query_uses_single_pass_expressions_and_derives_properties_from_baseline() {
+        let (table, layer) = spatial_table();
+        let readonly_exprs = query_select_expressions(&table, false).unwrap();
+        let writable_exprs = query_select_expressions(&table, true).unwrap();
+        assert_eq!(readonly_exprs.len(), table.columns.len() * 2);
+        assert_eq!(writable_exprs.len(), table.columns.len() * 2);
+        assert!(writable_exprs.iter().any(|expr| expr.contains("HEX(`shape`)")));
+        let mut snap = baseline();
+        snap.insert("shape".into(), Some("000000000101".into()));
+        let props = properties_from_baseline(&table, &layer.geometry_column, &snap).unwrap();
+        assert!(!props.contains_key("shape"));
+        assert_eq!(props.get("label"), Some(&Value::String("原始文字".into())));
+        assert_eq!(
+            props.get("value"),
+            Some(&Value::String("12345678901234567890.1234567890".into()))
+        );
+        let mut oversized = snap.clone();
+        oversized.insert("label".into(), Some("x".repeat(MAX_ATTRIBUTE_BYTES + 1)));
+        assert!(properties_from_baseline(&table, &layer.geometry_column, &oversized).is_err());
+    }
+    #[test]
+    fn commit_budget_counts_without_materializing_strings() {
+        let small = vec![change("update", json!({"label":"ok"}))];
+        assert!(validate_commit_budget(&small).is_ok());
+        let huge = vec![change("update", json!({"label": "a".repeat(16 * 1024 * 1024)}))];
+        assert!(validate_commit_budget(&huge).is_err());
     }
 }

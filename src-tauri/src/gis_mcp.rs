@@ -334,13 +334,22 @@ struct LayerSnapshot {
 }
 impl LayerSnapshot {
     fn from_value(mut value: Value) -> Result<Arc<Self>, String> {
-        let bytes = super::bounded_json_size(&value, 100*1024*1024).map_err(|_| "同步图层总大小超过100MB")?;
-        let version = fingerprint(&value);
         let id = value["id"].as_str().ok_or("无效图层id")?.to_owned();
         let name = value["name"].as_str().ok_or("无效图层名称")?.to_owned();
         let Some(Value::Array(features)) = value.as_object_mut().and_then(|o| o.remove("features")) else {
             return Err("缺少features".into());
         };
+        const MAX_LAYER_BYTES: usize = 100 * 1024 * 1024;
+        let envelope = super::bounded_json_size(
+            &json!({"id": &id, "name": &name, "features": []}),
+            MAX_LAYER_BYTES,
+        )
+        .map_err(|_| "同步图层总大小超过100MB")?;
+        // 单次流式遍历同时完成体积预算与 SHA-256 指纹计算，避免大层二次序列化。
+        let feature_budget = MAX_LAYER_BYTES.saturating_sub(envelope.saturating_sub(2));
+        let (feature_bytes, version) = bounded_features_fingerprint(&features, feature_budget)
+            .map_err(|_| "同步图层总大小超过100MB")?;
+        let bytes = envelope.saturating_sub(2) + feature_bytes;
         let fields = features.iter().filter_map(|f| f["properties"].as_object())
             .flat_map(|p| p.keys().cloned()).collect();
         Ok(Arc::new(Self { id, name, features: Arc::new(features), version, fields, bytes }))
@@ -382,6 +391,17 @@ fn router(mcp: GisMcp, generation: u64) -> Router {
             generation,
         })
 }
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 async fn handle(
     State(s): State<HttpState>,
     headers: HeaderMap,
@@ -403,9 +423,9 @@ async fn handle(
         s.mcp.log("http_host_check", false);
         return Err(StatusCode::FORBIDDEN);
     }
-    if headers.get("authorization").and_then(|h| h.to_str().ok())
-        != Some(format!("Bearer {token}").as_str())
-    {
+    let expected_auth = format!("Bearer {token}");
+    let provided_auth = headers.get("authorization").and_then(|h| h.to_str().ok());
+    if !provided_auth.is_some_and(|actual| ct_eq(actual.as_bytes(), expected_auth.as_bytes())) {
         s.mcp.log("http_auth_check", false);
         return Err(StatusCode::UNAUTHORIZED);
     }
@@ -686,6 +706,34 @@ fn validate(value: &Value, schema: &Value) -> Result<(), String> {
     }
     Ok(())
 }
+fn bounded_features_fingerprint(features: &[Value], limit: usize) -> Result<(usize, String), String> {
+    use sha2::{Digest, Sha256};
+    struct BoundedHashWriter {
+        hash: Sha256,
+        bytes: usize,
+        limit: usize,
+    }
+    impl std::io::Write for BoundedHashWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > self.limit.saturating_sub(self.bytes) {
+                return Err(std::io::Error::other("budget exceeded"));
+            }
+            self.bytes += bytes.len();
+            self.hash.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    let mut writer = BoundedHashWriter {
+        hash: Sha256::new(),
+        bytes: 0,
+        limit,
+    };
+    serde_json::to_writer(&mut writer, features).map_err(|_| "同步图层总大小超过100MB".to_string())?;
+    Ok((writer.bytes, format!("{:x}", writer.hash.finalize())))
+}
+
+#[cfg(test)]
 fn fingerprint(l: &Value) -> String {
     use sha2::{Digest, Sha256};
     struct HashWriter(Sha256);
@@ -1717,6 +1765,22 @@ mod tests {
             .await
             .contains("2025-11-25"));
         h.abort();
+    }
+    #[test]
+    fn constant_time_compare_and_single_pass_snapshot_match_exact_metrics() {
+        assert!(ct_eq(b"Bearer secret-1", b"Bearer secret-1"));
+        assert!(!ct_eq(b"Bearer secret-1", b"Bearer secret-2"));
+        assert!(!ct_eq(b"Bearer secret-1", b"Bearer secret"));
+        let layer = json!({
+            "id": "layer-1",
+            "name": "测试图层",
+            "features": [{"type":"Feature","id":"1","geometry":{"type":"Point","coordinates":[116.4,39.9]},"properties":{"a":1}}]
+        });
+        let expected_bytes = crate::bounded_json_size(&layer, 100 * 1024 * 1024).unwrap();
+        let expected_version = fingerprint(&layer);
+        let snap = LayerSnapshot::from_value(layer).unwrap();
+        assert_eq!(snap.bytes, expected_bytes);
+        assert_eq!(snap.version, expected_version);
     }
 }
 
