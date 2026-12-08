@@ -9,7 +9,9 @@ export async function sidebarDesignSmoke(page) {
   const setTheme = async (theme) => {
     await page.getByRole("button", { name: "设置", exact: true }).click();
     await page.getByLabel("主题", { exact: true }).selectOption(theme);
-    await page.getByRole("button", { name: "返回地图", exact: true }).click();
+    const back = page.getByRole("button", { name: "返回地图", exact: true });
+    await back.click();
+    await expect(back).toBeHidden();
   };
   const toolbox = page.locator(".processing-toolbox");
   if (!(await toolbox.isVisible()))
