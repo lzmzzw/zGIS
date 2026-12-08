@@ -14,20 +14,16 @@ import { createRecoveryWriter, writeRecoveryJournal, recoveryJournalText } from 
 import type { TextContent } from "./textContent";
 import { useAttributeSearch } from "./useAttributeSearch";
 import { MAX_FILE_BYTES } from "./fileLimits";
-import { assertMcpWorkspaceBudget, McpBudgetError } from "./mcpWorkspaceBudget";
 import HeaderMenu from "./HeaderMenu";
 import {
   lazy,
   Suspense,
-  createContext,
   useCallback,
-  useContext,
   useMemo,
   useEffect,
   useLayoutEffect,
   useRef,
   useState,
-  type ReactNode,
   type CSSProperties,
 } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -38,12 +34,7 @@ import {
   Download,
   Undo2,
   Redo2,
-  MousePointer2,
-  Hand,
   Pencil,
-  MapPin,
-  Route,
-  Pentagon,
   Trash2,
   LocateFixed,
   Database,
@@ -63,9 +54,7 @@ import {
   Copy,
   Maximize2,
   Minimize2,
-  Move,
   LogOut,
-  Spline,
 } from "lucide-react";
 import BasemapControl from "./BasemapControl";
 import ContextMenu, {
@@ -88,12 +77,17 @@ import {
   type LayerTreeNode,
 } from "./layerTree";
 import {
-  defaultBasemaps,
-  loadBasemapPreferences,
-  serializeBasemapPreferences,
-  selectBasemap,
-  type BasemapService,
-} from "./basemaps";
+  EDIT_TOOLS as tools,
+  ErrorContext,
+  IconButton,
+  Modal,
+  errorText,
+  nativeTextTarget,
+  stringify,
+} from "./components/AppPrimitives";
+import { useWindowChrome } from "./hooks/useWindowChrome";
+import { useBasemapConfig } from "./hooks/useBasemapConfig";
+import { useMcpSync } from "./hooks/useMcpSync";
 const SettingsPage = lazy(() => import("./SettingsPage"));
 import type { SettingsCategory } from "./SettingsPage";
 const AgentPanel = lazy(() => import("./AgentPanel"));
@@ -111,7 +105,7 @@ import type {
   ProcessingRequest,
   ProcessingOutcome,
 } from "./ProcessingToolbox";
-import { getAnalysisTool } from "./analysisTools";
+import { getAnalysisToolMeta } from "./analysisToolMeta";
 import MapView, { type Tool, type DrawDraft } from "./MapView";
 import { ImportPanel, ExportPanel } from "./FilePanels";
 import { LoadPanel } from "./DatabasePanels";
@@ -133,8 +127,8 @@ import {
   makeLayer,
   parseProperties,
   importGeoJSON,
-} from "./domain";
-import type { DocumentLayer, GeoFeature, ImportOptions } from "./domain";
+} from "./domain/core";
+import type { DocumentLayer, GeoFeature, ImportOptions } from "./domain/types";
 import { parseInWorker, cancelParsing } from "./workers";
 import {
   api,
@@ -149,22 +143,6 @@ import {
   type AnalysisLayer,
 } from "./bridge";
 
-const tools: { value: Tool; label: string; icon: typeof Pencil }[] = [
-  { value: "pan", label: "手形", icon: Hand },
-  { value: "select", label: "选择", icon: MousePointer2 },
-  { value: "modify", label: "编辑顶点", icon: Spline },
-  { value: "move", label: "移动要素", icon: Move },
-  { value: "Point", label: "新增点", icon: MapPin },
-  { value: "LineString", label: "新增线", icon: Route },
-  { value: "Polygon", label: "新增面", icon: Pentagon },
-];
-const stringify = (value: unknown) =>
-  typeof value === "object" && value !== null
-    ? JSON.stringify(value)
-    : String(value ?? "");
-const errorText = (error: unknown) =>
-  error instanceof Error ? error.message : String(error);
-const ErrorContext = createContext("");
 type WorkspaceContext =
   | {
       kind: "map";
@@ -182,91 +160,6 @@ type WorkspaceContext =
     }
   | { kind: "field"; anchor: ContextMenuAnchor; layerId: string; field: string }
   | { kind: "text"; anchor: ContextMenuAnchor; text: string };
-const nativeTextTarget = (target: Element) =>
-  Boolean(
-    target.closest(
-      'textarea, input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="file"]):not([type="button"]):not([type="submit"]), [contenteditable="true"], .xterm',
-    ),
-  );
-function IconButton({
-  label,
-  children,
-  onClick,
-  disabled,
-  active,
-  className = "",
-}: {
-  label: string;
-  children: ReactNode;
-  onClick: () => void;
-  disabled?: boolean;
-  active?: boolean;
-  className?: string;
-}) {
-  useLocale();
-  return (
-    <button
-      className={`icon-button ${active ? "active" : ""} ${className}`}
-      title={t(label)}
-      aria-label={t(label)}
-      aria-pressed={active}
-      onClick={onClick}
-      disabled={disabled}
-    >
-      {children}
-    </button>
-  );
-}
-function Modal({
-  title,
-  children,
-  onClose,
-  showError = true,
-}: {
-  title: string;
-  children: ReactNode;
-  onClose: () => void;
-  showError?: boolean;
-}) {
-  useLocale();
-  const error = useContext(ErrorContext);
-  const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
-    const previous = document.activeElement as HTMLElement | null;
-    const returnTarget =
-      previous?.closest(".header-menu")?.querySelector("summary") ?? previous;
-    ref.current?.showModal();
-    const dialog = ref.current;
-    return () => {
-      dialog?.close();
-      if (returnTarget?.isConnected) returnTarget.focus();
-    };
-  }, []);
-  return (
-    <dialog
-      aria-label={t(title)}
-      className="modal"
-      ref={ref}
-      onCancel={(event) => {
-        event.preventDefault();
-        onClose();
-      }}
-    >
-      <header>
-        <h2>{t(title)}</h2>
-        <IconButton label={t("关闭")} onClick={onClose}>
-          <X />
-        </IconButton>
-      </header>
-      {showError && error && (
-        <p className="warning" role="alert">
-          {t(error)}
-        </p>
-      )}
-      {children}
-    </dialog>
-  );
-}
 interface History {
   past: GeoFeature[][];
   future: GeoFeature[][];
@@ -277,28 +170,12 @@ interface History {
 }
 export default function App() {
   const { locale } = useLocale();
+  const [error, setError] = useState("");
+  const { windowMaximized } = useWindowChrome(setError);
   useEffect(() => {
     if (desktop) void api.setLocale(locale).catch((reason) => setError(errorText(reason)));
   }, [locale]);
   const [context, setContext] = useState<WorkspaceContext>();
-  useEffect(() => {
-    const suppressBrowserMenu = (event: MouseEvent) => {
-      if (event.target instanceof Element && !nativeTextTarget(event.target))
-        event.preventDefault();
-    };
-    document.addEventListener("contextmenu", suppressBrowserMenu, true);
-    return () =>
-      document.removeEventListener("contextmenu", suppressBrowserMenu, true);
-  }, []);
-  useEffect(() => {
-    // Escape closes the open picker before any enclosing settings page or menu.
-    const pickerEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && document.querySelector("select:open"))
-        event.stopPropagation();
-    };
-    document.addEventListener("keydown", pickerEscape, true);
-    return () => document.removeEventListener("keydown", pickerEscape, true);
-  }, []);
 
   const [agentOpen, setAgentOpen] = useState(false);
   const [agentMounted, setAgentMounted] = useState(false);
@@ -344,13 +221,17 @@ export default function App() {
   >(undefined);
   const exportSaveLayerId = useRef<string | undefined>(undefined);
   const editing = Boolean(activeId && editingLayerId === activeId);
-  const [services, setServices] = useState<BasemapService[]>(defaultBasemaps);
-  const [configReady, setConfigReady] = useState(false);
-  const configQueue = useRef<Promise<unknown>>(Promise.resolve());
-  const configError = useRef("");
-  const configBlocked = useRef(false);
-  const [basemap, setBasemap] = useState("osm");
-  const [basemapVisible, setBasemapVisible] = useState(true);
+  const {
+    services,
+    configReady,
+    configQueue,
+    configError,
+    basemap,
+    setBasemap,
+    basemapVisible,
+    setBasemapVisible,
+    changeServices,
+  } = useBasemapConfig(setError);
   const [theme, setTheme] = useState<"dark" | "light">(() => {
     try {
       return localStorage.getItem("zgis.theme") === "light" ? "light" : "dark";
@@ -504,41 +385,6 @@ export default function App() {
   const [status, setStatus] = useState("就绪");
   const [busy, setBusy] = useState(false);
   const [uncertainDocs, setUncertainDocs] = useState(new Set<string>());
-  const [error, setError] = useState("");
-  const [windowMaximized, setWindowMaximized] = useState(false);
-  useEffect(() => {
-    if (!desktop) return;
-    const appWindow = getCurrentWindow();
-    let disposed = false;
-    let revision = 0;
-    let unlisten: (() => void) | undefined;
-    const refresh = async () => {
-      const currentRevision = ++revision;
-      try {
-        const maximized = await appWindow.isMaximized();
-        if (!disposed && currentRevision === revision)
-          setWindowMaximized(maximized);
-      } catch (reason) {
-        if (!disposed) setError(errorText(reason));
-      }
-    };
-    void appWindow
-      .onResized(() => void refresh())
-      .then((stop) => {
-        if (disposed) stop();
-        else {
-          unlisten = stop;
-          void refresh();
-        }
-      })
-      .catch((reason) => {
-        if (!disposed) setError(errorText(reason));
-      });
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, []);
   const [modal, setModal] = useState<
     | "import"
     | "gdb"
@@ -662,88 +508,7 @@ export default function App() {
     () => layers.find((layer) => layer.id === activeId),
     [layers, activeId],
   );
-  const mcpSyncQueue = useRef<Promise<unknown>>(Promise.resolve());
-  const mcpSyncBaseline = useRef<Map<
-    string,
-    { features: GeoFeature[]; name: string }
-  > | null>(null);
-  const [mcpSyncRetry, setMcpSyncRetry] = useState(0);
-  const mcpSyncFailures = useRef(0);
-  useEffect(() => {
-    if (!desktop || !recoveryReady) return;
-    let disposed = false;
-    let retryTimer: ReturnType<typeof setTimeout> | undefined;
-    mcpSyncQueue.current = mcpSyncQueue.current
-      .catch(() => {})
-      .then(async () => {
-        // IPC 进行中只保留最新待同步状态；基线始终对应最后成功写入的版本。
-        if (disposed) return;
-        try {
-          assertMcpWorkspaceBudget(layers.map(layer => ({ id: layer.id, name: layer.displayName ?? layer.name, features: layer.features })));
-        } catch (reason) {
-          if (reason instanceof McpBudgetError)
-            await api.mcpSync([], activeId, { rejected: reason.reason });
-          throw reason;
-        }
-        const previous = mcpSyncBaseline.current;
-        const next = new Map(
-          layers.map((layer) => [
-            layer.id,
-            { features: layer.features, name: layer.displayName ?? layer.name },
-          ]),
-        );
-        const changed = layers.filter((layer) => {
-          const before = previous?.get(layer.id);
-          return (
-            !before ||
-            before.features !== layer.features ||
-            before.name !== (layer.displayName ?? layer.name)
-          );
-        });
-        await api.mcpSync(
-          changed.map((layer) => ({
-            id: layer.id,
-            name: layer.displayName ?? layer.name,
-            features: layer.features.map((feature) => ({
-              type: "Feature",
-              id: feature.id,
-              geometry: feature.geometry,
-              properties: feature.properties,
-            })),
-          })),
-          activeId,
-          {
-            incremental: previous !== null,
-            removedLayerIds: previous
-              ? [...previous.keys()].filter((id) => !next.has(id))
-              : [],
-          },
-        );
-        // 即使这次 Effect 已被新状态清理，后端仍已接收这个版本。
-        mcpSyncBaseline.current = next;
-        mcpSyncFailures.current = 0;
-        if (!disposed)
-          setError((current) =>
-            current.startsWith("空间分析图层同步失败：") ? "" : current,
-          );
-      })
-      .catch((reason) => {
-        if (!disposed) {
-          setError(`空间分析图层同步失败：${errorText(reason)}`);
-          const delay = Math.min(
-            30_000,
-            1000 * 2 ** Math.min(mcpSyncFailures.current++, 5),
-          );
-          retryTimer = setTimeout(() => {
-            if (!disposed) setMcpSyncRetry((value) => value + 1);
-          }, delay);
-        }
-      });
-    return () => {
-      disposed = true;
-      clearTimeout(retryTimer);
-    };
-  }, [layers, activeId, recoveryReady, mcpSyncRetry]);
+  useMcpSync(layers, activeId, recoveryReady, setError);
   const pendingAnalysis = useRef<AnalysisLayer[]>([]);
   const analysisInFlight = useRef<Promise<void> | null>(null);
   async function importPendingAnalysis(forExit = false) {
@@ -801,8 +566,13 @@ export default function App() {
   useEffect(() => {
     if (!desktop) return;
     let alive = true;
-    const timer = window.setInterval(() => {
-      if (analysisInFlight.current || busyRef.current || exitPending.current)
+    const poll = () => {
+      if (
+        document.hidden ||
+        analysisInFlight.current ||
+        busyRef.current ||
+        exitPending.current
+      )
         return;
       analysisInFlight.current = (async () => {
         try {
@@ -825,10 +595,16 @@ export default function App() {
           analysisInFlight.current = null;
         }
       })();
-    }, 1000);
+    };
+    const timer = window.setInterval(poll, 1000);
+    const onVisibility = () => {
+      if (!document.hidden) poll();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       alive = false;
       window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, []);
   const selected = useMemo(
@@ -996,55 +772,6 @@ export default function App() {
     if (engine === "mysql") setMysqlManagerMounted(true);
     else setPostgisManagerMounted(true);
     openModal(engine === "mysql" ? "mysql-manager" : "postgis-manager");
-  }
-  useEffect(() => {
-    let disposed = false;
-    const load = desktop
-      ? api.preferences()
-      : Promise.resolve(sessionStorage.getItem("zgis.basemaps"));
-    load
-      .then((raw) => {
-        if (disposed || !raw) return;
-        const value = loadBasemapPreferences(raw);
-        setServices(value.services);
-        setBasemap(value.selected);
-        setBasemapVisible(value.visible);
-      })
-      .catch(() => {
-        if (disposed) return;
-        configBlocked.current = true;
-        setError("底图配置加载失败，已保留原配置。");
-      })
-      .finally(() => {
-        if (!disposed) setConfigReady(true);
-      });
-    return () => {
-      disposed = true;
-    };
-  }, []);
-  useEffect(() => {
-    if (!configReady || configBlocked.current) return;
-    const content = serializeBasemapPreferences(
-      services,
-      basemap,
-      basemapVisible,
-    );
-    configQueue.current = configQueue.current
-      .catch(() => {})
-      .then(async () => {
-        try {
-          if (desktop) await api.savePreferences(content);
-          else sessionStorage.setItem("zgis.basemaps", content);
-          configError.current = "";
-        } catch {
-          configError.current = "底图配置保存失败，请重试后退出。";
-          setError(configError.current);
-        }
-      });
-  }, [services, basemap, basemapVisible, configReady]);
-  function changeServices(next: BasemapService[]) {
-    setServices(next);
-    setBasemap(selectBasemap(next, basemap));
   }
   function writeSnapshot(documents: DocumentLayer[], omitEditSession = false) {
     if (
@@ -1363,7 +1090,7 @@ export default function App() {
       throw new Error("请等待当前操作完成后再运行分析");
     if (editingLayerId || cellDraft || drawDraft || gestureActive || modal)
       throw new Error("请先完成当前操作并保存退出编辑，再运行空间分析");
-    const definition = getAnalysisTool(request.operation);
+    const definition = getAnalysisToolMeta(request.operation);
     if (!definition) throw new Error("未知分析工具");
     const source = currentLayers.current.find(
       (layer) => layer.id === request.sourceId,

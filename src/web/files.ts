@@ -3,7 +3,7 @@ import {
   exportGeoJSON,
   type GeoFeature,
   type InputFile,
-} from "../domain";
+} from "../domain/core";
 import { MAX_WEB_FILE_BYTES } from "../fileLimits";
 
 export const MAX_IMPORT_BYTES = MAX_WEB_FILE_BYTES;

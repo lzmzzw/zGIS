@@ -1,4 +1,4 @@
-import { getAnalysisTool } from "./analysisTools";
+import { getAnalysisToolMeta } from "./analysisToolMeta";
 import type { GeoFeature } from "./domain/types";
 
 /** Copy-preserving tools return workspace ids; restore file ids before re-importing a result. */
@@ -68,7 +68,7 @@ export function explainAnalysisResult(
 ): AnalysisExplanation {
   const result = object(raw);
   const analysis = object(result.analysis);
-  const tool = getAnalysisTool(context.operation);
+  const tool = getAnalysisToolMeta(context.operation);
   const details: AnalysisDetail[] = [];
   const warnings: string[] = [];
   const addCount = (label: string, value: unknown) => {

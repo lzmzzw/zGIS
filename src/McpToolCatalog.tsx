@@ -2,7 +2,7 @@ import { t, useLocale } from "./i18n";
 import { useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { api, type McpToolDefinition } from "./bridge";
-import { getAnalysisTool } from "./analysisTools";
+import { getAnalysisToolMeta } from "./analysisToolMeta";
 
 const labels: Record<string, [string, string]> = {
   list_layers: ["图层与数据", "列举图层"],
@@ -53,7 +53,7 @@ export default function McpToolCatalog() {
   for (const tool of tools ?? []) {
     const group =
       labels[tool.name]?.[0] ??
-      (getAnalysisTool(tool.name) ? "空间分析" : "其他工具");
+      (getAnalysisToolMeta(tool.name) ? "空间分析" : "其他工具");
     groups.set(group, [...(groups.get(group) ?? []), tool]);
   }
   return (
@@ -104,7 +104,7 @@ export default function McpToolCatalog() {
                         <strong>
                           {t(
                             labels[tool.name]?.[1] ??
-                              getAnalysisTool(tool.name)?.label ??
+                              getAnalysisToolMeta(tool.name)?.label ??
                               tool.name,
                           )}
                         </strong>

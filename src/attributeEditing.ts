@@ -1,4 +1,4 @@
-import { parseProperties } from "./domain";
+import { parseProperties } from "./domain/core";
 
 export function parseCellValue(
   text: string,

@@ -7,7 +7,7 @@ import {
   makeLayer,
   type DocumentLayer,
   type GeoFeature,
-} from "./domain";
+} from "./domain/core";
 import type { SchemaChange } from "./domain/types";
 import { isGdbLayer, safeGdbSource } from "./gdb";
 import {

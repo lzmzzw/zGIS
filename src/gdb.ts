@@ -3,7 +3,7 @@ import {
   normalizeWorkingFeature,
   type DocumentLayer,
   type GeoFeature,
-} from "./domain";
+} from "./domain/core";
 import type { GdbField, GdbSource } from "./domain/types";
 
 export interface GdbLayerInfo {

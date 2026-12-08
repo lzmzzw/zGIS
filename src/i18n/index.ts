@@ -5,7 +5,7 @@ import app from "./app";
 import shared from "./shared";
 import web from "./web";
 import errors from "./errors";
-import { analysisTools } from "../analysisTools";
+import { analysisToolMeta } from "../analysisToolMeta";
 
 export type Locale = "zh-CN" | "en";
 export const languageStorageKey = "zgis.locale";
@@ -31,7 +31,7 @@ function pattern(source: string, target: string): Pattern | undefined {
   return names.length ? { regex: new RegExp(`^${expression}$`), source, target, names, specificity } : undefined;
 }
 const reverse = new Map(Object.entries(messages).map(([zh, en]) => [en, zh]));
-const toolNames = new Set(analysisTools.flatMap((tool) => [tool.label, messages[tool.label]]));
+const toolNames = new Set(analysisToolMeta.flatMap((tool) => [tool.label, messages[tool.label]]));
 const englishPatterns = Object.entries(messages).map(([zh, en]) => pattern(zh, en)).filter((p): p is Pattern => !!p);
 const chinesePatterns = Object.entries(messages).map(([zh, en]) => pattern(en, zh)).filter((p): p is Pattern => !!p);
 // Prefer specific templates over broad diagnostic prefixes.

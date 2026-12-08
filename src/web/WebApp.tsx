@@ -37,28 +37,23 @@ import type {
   ProcessingOutcome,
 } from "../ProcessingToolbox";
 import { defaultBasemaps } from "../basemaps";
-import { getAnalysisTool } from "../analysisTools";
+import { getAnalysisToolMeta } from "../analysisToolMeta";
 import {
   importGeoJSON,
   makeLayer,
   type DocumentLayer,
   type ImportOptions,
   type InputFile,
-} from "../domain";
+} from "../domain/core";
+import { errorText, stringify } from "../components/AppPrimitives";
 import { useAttributeSearch } from "../useAttributeSearch";
 import { cancelParsing, parseInWorker } from "../workers";
 import { runAnalysis, cancelAnalysis, exportShapefile } from "./analysis";
 import { downloadFile, readBrowserFiles, textExport } from "./files";
 
-const message = (reason: unknown) =>
-  reason instanceof Error ? reason.message : String(reason);
+const message = errorText;
 const nameOf = (layer: DocumentLayer) => layer.displayName || layer.name;
-const cell = (value: unknown) =>
-  value === undefined || value === null
-    ? ""
-    : typeof value === "object"
-      ? JSON.stringify(value)
-      : String(value);
+const cell = stringify;
 
 function Modal({
   title,
@@ -317,7 +312,7 @@ export default function WebApp() {
     request: ProcessingRequest,
   ): Promise<ProcessingOutcome> {
     if (locked.current) throw new Error("请等待当前操作完成");
-    const definition = getAnalysisTool(request.operation);
+    const definition = getAnalysisToolMeta(request.operation);
     const source = layers.find((layer) => layer.id === request.sourceId);
     const target = layers.find((layer) => layer.id === request.targetId);
     if (!definition || !source || (request.targetId && !target))

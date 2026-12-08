@@ -44,6 +44,7 @@ for (const file of ["app", "shared", "web", "errors", "display", "graduated"]) {
 }
 const intentional = new Set(["中文"]); // Native language names stay recognizable in either locale.
 const dataLiterals = new Map([
+  ["src/domain/core.ts", new Set(["经度", "纬度", "-二维副本.geojson"])],
   ["src/domain/index.ts", new Set(["经度", "纬度", "-二维副本.geojson"])],
   ["src/workers/parser.worker.ts", new Set(["经度", "纬度"])],
 ]); // CSV column detection and generated data filenames are not interface messages.

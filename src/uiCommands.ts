@@ -1,4 +1,4 @@
-import { analysisTools } from "./analysisTools";
+import { analysisToolMeta } from "./analysisToolMeta";
 import type { DocumentLayer } from "./domain/types";
 
 export interface UiCommand {
@@ -22,7 +22,7 @@ export function createUiCommands(context: CommandContext): UiCommand[] {
   return [
     { id: "layer.style", label: "图层样式", group: "图层", disabledReason: layerReason, run: context.style },
     { id: "map.fit", label: "缩放至图层", group: "地图", disabledReason: layerReason || (!context.layer?.features.length ? "图层没有要素" : undefined), run: context.fit },
-    ...analysisTools.map(tool => ({
+    ...analysisToolMeta.map(tool => ({
       id: `analysis.${tool.id}`, label: tool.label, group: tool.category,
       disabledReason: context.blockedReason || context.analysisBlockedReason,
       run: () => context.analysis(tool.id),

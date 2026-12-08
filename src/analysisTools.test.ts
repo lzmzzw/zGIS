@@ -4,6 +4,7 @@ import {
   getAnalysisTool,
   validAnalysisNumber,
 } from "./analysisTools";
+import { analysisToolMeta } from "./analysisToolMeta";
 import baseline from "./analysisTools.baseline.json";
 import catalog from "./generated/analysis-catalog.json";
 
@@ -55,4 +56,22 @@ it("界面恰好展示注册表明确开放的工具，包括显式开放的清�
   );
   expect(getAnalysisTool("clean_geometries")?.report).toBeUndefined();
   expect(analysisTools.some(({ id }) => id === "clean_geometries")).toBe(true);
+});
+
+it("轻量工具元数据与完整分析目录契约保持同步", () => {
+  expect(
+    analysisToolMeta.map(({ id, requiresTarget, parameters, report }) => ({
+      id,
+      requiresTarget,
+      parameters,
+      report: !!report,
+    })),
+  ).toEqual(
+    analysisTools.map(({ id, requiresTarget, parameters, report }) => ({
+      id,
+      requiresTarget,
+      parameters,
+      report: !!report,
+    })),
+  );
 });
