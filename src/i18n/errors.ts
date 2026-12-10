@@ -23,6 +23,9 @@ Codex 配置探测超时|Codex configuration probe timed out
 Claude Code CLI 探测超时|Claude Code CLI probe timed out
 未能启动 Claude Code CLI，请检查安装|Failed to launch Claude Code CLI. Check installation.
 无法创建 Claude Code 会话配置|Could not create the Claude Code session configuration.
+Antigravity CLI 探测超时|Antigravity CLI probe timed out
+未能启动 Antigravity CLI，请检查安装|Failed to launch Antigravity CLI. Check installation.
+无法创建 Antigravity 会话配置|Could not create the Antigravity session configuration.
 请先停止当前 Agent 会话|Stop the current Agent session first.
 DBF包含超出安全精度的数值，请将该字段转换为文本再加载|DBF contains numbers beyond safe precision. Convert the field to text before loading.
 DBF头不完整|Incomplete DBF header

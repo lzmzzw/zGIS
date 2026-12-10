@@ -20,7 +20,7 @@ Web 版提供本地 GeoJSON、CSV、SHP ZIP 和只读 GDB 图层显示、OpenStr
 - PostGIS 连接、元数据发现、geometry / WKT 文本读取、有主键图层事务编辑、冲突检测和新表导入。
 - 默认 OpenStreetMap；自定义 HTTP(S) XYZ 底图服务、逐服务显示管理与无底图模式。
 - 自动保存工作区与编辑草稿、保存后退出编辑、应用关闭询问和异常退出恢复、文件外部修改冲突保护。
-- 应用内空间分析工具箱，27 项矢量叠加、空间关系、几何转换和质量统计工具；分类树搜索与独立结果图层。操作与计算边界见 [工具箱说明](docs/processing-toolbox.md)。桌面 Agent 侧栏可选择 Codex CLI 或 Claude Code CLI，两者都通过本机 MCP 使用同一套空间分析工具，并支持通过独立 `zgis-mcp` 桥接一键接入 Codex、Claude Code、Antigravity 与 Claude Desktop。操作见 [MCP 与 Agent 侧栏](docs/spatial-mcp.md)。
+- 应用内空间分析工具箱，27 项矢量叠加、空间关系、几何转换和质量统计工具；分类树搜索与独立结果图层。操作与计算边界见 [工具箱说明](docs/processing-toolbox.md)。桌面 Agent 侧栏可选择 Codex CLI、Claude Code CLI 或 Antigravity CLI，三者都通过本机 MCP 使用同一套空间分析工具，并支持通过独立 `zgis-mcp` 桥接一键接入 Codex、Claude Code、Antigravity 与 Claude Desktop。操作见 [MCP 与 Agent 侧栏](docs/spatial-mcp.md)。
 
 ## 运行与安装
 

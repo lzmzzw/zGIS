@@ -23,10 +23,11 @@ import {
   type AiTimelineEntry,
 } from "./mcpUiBridge";
 
-export type AgentCli = "codex" | "claudeCode";
+export type AgentCli = "codex" | "claudeCode" | "antigravity";
 const CLI_LABELS: Record<AgentCli, string> = {
   codex: "Codex CLI",
   claudeCode: "Claude Code CLI",
+  antigravity: "Antigravity CLI",
 };
 type Info = { sessionId: string; cli: AgentCli; running: boolean };
 
@@ -258,7 +259,7 @@ export default function AgentPanel({
           </button>
         ) : (
           <div className="gis-agent-choices" role="group" aria-label={t("选择要启动的命令行助手")}>
-            {(["codex", "claudeCode"] as const).map((cli) => (
+            {(["codex", "claudeCode", "antigravity"] as const).map((cli) => (
               <button key={cli} className="gis-agent-launch" disabled={busy} onClick={() => void open(cli)}>
                 {CLI_LABELS[cli]}
               </button>

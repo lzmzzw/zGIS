@@ -4791,6 +4791,58 @@ mod tests {
             .contains("2025-11-25"));
         h.abort();
     }
+    #[tokio::test]
+    #[ignore = "requires a locally logged-in Antigravity CLI (agy) and performs one model request"]
+    async fn antigravity_cli_connects_to_zgis_sidebar_mcp_and_lists_layers() {
+        let m = GisMcp::default();
+        let layer = json!({
+            "id": "layer-agy-smoke",
+            "name": "AgySmokeLayer",
+            "features": [{"type":"Feature","id":"1","geometry":{"type":"Point","coordinates":[114.3,30.6]},"properties":{"name":"wuhan"}}]
+        });
+        let snap = LayerSnapshot::from_value(layer).unwrap();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = l.local_addr().unwrap();
+        let endpoint = format!("http://{address}/mcp");
+        let token = "agy-zgis-smoke-token";
+        {
+            let mut i = m.inner.lock().unwrap();
+            i.endpoint = Some(endpoint.clone());
+            i.token = Some(token.into());
+            i.layers.push(snap);
+            i.active = Some("layer-agy-smoke".into());
+        }
+        let h = tokio::spawn(async move { axum::serve(l, router(m, 0)).await.unwrap() });
+        let smoke_dir = tempfile::tempdir().unwrap();
+        let args = crate::codex_agent::antigravity_launch_args(
+            smoke_dir.path(),
+            &endpoint,
+            token,
+            &[],
+            &["zgis".into(), "zgis_zgis".into()],
+        )
+        .unwrap();
+        let mut command = tokio::process::Command::new("agy");
+        command
+            .current_dir(smoke_dir.path())
+            .args(&args)
+            .arg("--print=Call zgis_sidebar list_layers exactly once and reply ONLY with the exact text returned by the tool. Do not use shell or other tools.");
+        let output = tokio::time::timeout(Duration::from_secs(90), command.output())
+            .await
+            .expect("Antigravity zGIS smoke should finish before timeout")
+            .expect("Antigravity zGIS smoke should launch");
+        h.abort();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "Antigravity zGIS smoke failed: stdout={stdout} stderr={stderr}"
+        );
+        assert!(
+            stdout.contains("layers=1") || stdout.contains("AgySmokeLayer"),
+            "expected live zGIS list_layers output in stdout, got: {stdout}"
+        );
+    }
     #[test]
     fn constant_time_compare_and_single_pass_snapshot_match_exact_metrics() {
         assert!(ct_eq(b"Bearer secret-1", b"Bearer secret-1"));

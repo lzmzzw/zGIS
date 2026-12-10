@@ -78,7 +78,7 @@ GeoJSON/CSV 产品保存逐要素/逐行生成文本，先分片暂存，最后�
 - MCP 缓存与待导入结果各有独立 100 MiB 大小预算，队列最多 20 个结果；缓存预算检查采用流式计数。HTTP 连接绑定启动代次，服务停止重启后旧连接不能继承新服务。初始化版本取自 Cargo 包版本。
 - `gis_mcp_audit`：有界工具审计摘要。
 - `gis_mcp_tool_catalog`：返回已注册的 33 个 MCP 工具元数据目录（名称、描述、风险等级与输入 schema）。
-- `agent_open {cli}` / `agent_current`：返回 `{sessionId,cli,running}`；`cli` 只能是 `codex` 或 `claudeCode`，current 无会话时返回 null。如果另一种 CLI 的会话仍在运行，须先停止再启动。
+- `agent_open {cli}` / `agent_current`：返回 `{sessionId,cli,running}`；`cli` 只能是 `codex`、`claudeCode` 或 `antigravity`，current 无会话时返回 null。如果另一种 CLI 的会话仍在运行，须先停止再启动。
 - `agent_read {sessionId}`：`{data,sequence}`；`agent_write {sessionId,data}`、`agent_resize {sessionId,cols,rows}`、`agent_close {sessionId}`。
 - 事件 `zgis-agent-output {sessionId,data,sequence}` 与 `zgis-agent-exit {sessionId,cli,running}`；先订阅后回放，按序号去重。启动与关闭按代次串行校验，取消中的启动不能发布会话。
 

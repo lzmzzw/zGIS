@@ -32,9 +32,9 @@ Agent 对 zGIS 内部图层的操作统一使用 zGIS MCP，具体操作以工�
 
 ### 内嵌 Agent
 
-打开主界面右上角的 **Agent**，点击 **Codex CLI** 或 **Claude Code CLI** 启动。只需预先在本机安装并登录所选 CLI；zGIS 自动连接本机 `zgis` MCP，无需手动配置。两种 CLI 使用同一套工具，可查询现有图层、进行缓冲或裁剪等矢量分析，也可将结果作为独立未保存图层添加到地图。可用终端的 `/mcp`（若所用 CLI 版本提供此命令）检查连接，也可在「设置 → MCP」查看调用审计。隐藏侧栏保留会话；停止会话后可改选另一种 CLI；停止 MCP 或退出应用会终止所属进程树。
+打开主界面右上角的 **Agent**，点击 **Codex CLI**、**Claude Code CLI** 或 **Antigravity CLI** 启动。只需预先在本机安装并登录所选 CLI；zGIS 自动连接本机 `zgis` MCP，无需手动配置。三种 CLI 使用同一套工具，可查询现有图层、进行缓冲或裁剪等矢量分析，也可将结果作为独立未保存图层添加到地图。可用终端的 `/mcp`（若所用 CLI 版本提供此命令）检查连接，也可在「设置 → MCP」查看调用审计。隐藏侧栏保留会话；停止会话后可改选另一种 CLI；停止 MCP 或退出应用会终止所属进程树。
 
-两种 CLI 均在私有工作目录运行，不由 zGIS 改写 CLI 登录或全局配置，不检查或执行 CLI 更新。Codex 沿用只读 sandbox，禁用继承的 MCP、apps、plugins。Claude Code 加载用户级设置以复用已有认证，不加载项目和本地设置；通过本次会话的严格 MCP 配置连接 zGIS，禁用内置工具、用户 hooks 和云连接器，不覆盖组织托管策略。MCP 配置只保存令牌的环境变量引用，不保存令牌值。提示与工具返回的数据受所选 CLI 服务的数据政策约束。
+三种 CLI 均在私有工作目录运行，不由 zGIS 改写 CLI 登录或全局配置，不检查或执行 CLI 更新。Codex 沿用只读 sandbox，禁用继承的 MCP、apps、plugins。Claude Code 加载用户级设置以复用已有认证，不加载项目和本地设置；通过本次会话的严格 MCP 配置连接 zGIS，禁用内置工具、用户 hooks 和云连接器，不覆盖组织托管策略，MCP 配置只保存令牌的环境变量引用。Antigravity CLI（`agy`）通过会话级 `--settings` 自动信任当前私有工作目录（仅本次会话生效，不改写 `~/.gemini/antigravity-cli/settings.json`），设置 `allowNonWorkspaceAccess: false`、允许 `mcp(zgis_sidebar/*)` 并拒绝本地命令、文件写入、联网及其他已发现的全局/插件 MCP，在私有会话目录写入 `AGENTS.md` 与私有 `.agents/mcp_config.json`（Unix 权限 `0600`，关闭会话时随目录清理）并预加载 Adaptive 核心工具。提示与工具返回的数据受所选 CLI 服务的数据政策约束。
 
 ## 工具
 
