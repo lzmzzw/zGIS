@@ -1,15 +1,17 @@
-//! 仅绑定 loopback 的会话 MCP；无任意写文件、数据库或进程工具。
+//! 仅绑定 loopback 的会话 MCP v2；支持 Adaptive/Full 双模、动态端口注册表、会话隔离 LRU、FIFO 排队与幂等保护。
+use crate::mcp_v2::{self, HintStore, IdempotencyStore, McpMode};
 use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode},
-    routing::post,
+    routing::{get, post},
     Json, Router,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, VecDeque},
+    path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -30,8 +32,13 @@ impl Default for GisMcp {
 #[derive(Default)]
 struct Inner {
     generation: u64,
+    mode: McpMode,
+    workspace_revision: u64,
+    style_revision: u64,
     endpoint: Option<String>,
+    port: Option<u16>,
     token: Option<String>,
+    connection_file: Option<PathBuf>,
     server: Option<JoinHandle<()>>,
     layers: Vec<Arc<LayerSnapshot>>,
     active: Option<String>,
@@ -41,14 +48,19 @@ struct Inner {
     queue: Vec<Publication>,
     queue_bytes: usize,
     audit: VecDeque<Value>,
+    idempotency: IdempotencyStore,
+    hints: HintStore,
 }
 #[derive(Clone)]
 struct Cached {
+    session_id: String,
     publishable: bool,
     bytes: usize,
     features: Arc<Vec<Value>>,
     summary: Arc<Value>,
     created: Instant,
+    last_accessed: Instant,
+    pinned: bool,
     versions: Vec<(String, String)>,
     published: bool,
 }
@@ -56,10 +68,15 @@ struct Cached {
 #[serde(rename_all = "camelCase")]
 pub struct McpStatus {
     enabled: bool,
+    mode: McpMode,
     endpoint: Option<String>,
+    port: Option<u16>,
     token: Option<String>,
     startup_error: Option<String>,
     headers_helper: Option<String>,
+    bridge_path: Option<String>,
+    connection_file: Option<String>,
+    workspace_revision: u64,
 }
 impl GisMcp {
     fn lock_inner(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -81,10 +98,9 @@ impl GisMcp {
         generation: u64,
         external_access: bool,
     ) -> Result<(), String> {
-        let endpoint = format!(
-            "http://{}/mcp",
-            listener.local_addr().map_err(|e| e.to_string())?
-        );
+        let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let port = local_addr.port();
+        let endpoint = format!("http://{local_addr}/mcp");
         let token = if external_access {
             crate::mcp_credentials::load_or_create()?
         } else {
@@ -97,9 +113,19 @@ impl GisMcp {
         if i.server.is_some() {
             return Ok(());
         }
+        let mut conn_file_written = None;
+        if external_access {
+            if let Some(conn_path) = mcp_v2::default_connection_file() {
+                if mcp_v2::write_connection_file(&conn_path, &self.instance_id, &endpoint, port, generation).is_ok() {
+                    conn_file_written = Some(conn_path);
+                }
+            }
+        }
         i.startup_error = None;
         i.endpoint = Some(endpoint);
+        i.port = Some(port);
         i.token = Some(token);
+        i.connection_file = conn_file_written;
         let app = router(self.clone(), generation);
         i.server = Some(tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
@@ -107,8 +133,32 @@ impl GisMcp {
         Ok(())
     }
     pub async fn enable(&self) -> Result<(), String> {
-        self.enable_at("127.0.0.1:9420", true).await
+        self.enable_preferred("127.0.0.1:9420", true).await
     }
+    async fn enable_preferred(&self, preferred: &str, external_access: bool) -> Result<(), String> {
+        let generation = self.lock_inner().generation;
+        let _start = self.start_lock.lock().await;
+        {
+            let i = self.lock_inner();
+            if i.generation != generation { return Err("MCP 启动已取消".into()); }
+            if i.server.is_some() { return Ok(()); }
+        }
+        let result = async {
+            let listener = match tokio::net::TcpListener::bind(preferred).await {
+                Ok(listener) => listener,
+                Err(_) => tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .map_err(|e| format!("MCP 启动失败：无法绑定本机回环端口 ({e})"))?,
+            };
+            self.install_listener(listener, generation, external_access)
+        }.await;
+        if let Err(error) = &result {
+            let mut i = self.lock_inner();
+            if i.generation == generation { i.startup_error = Some(error.clone()); }
+        }
+        result
+    }
+    #[cfg(test)]
     async fn enable_at(&self, address: &str, external_access: bool) -> Result<(), String> {
         // 在排队前绑定请求代次，停止服务可取消已排队的启动。
         let generation = self.lock_inner().generation;
@@ -120,7 +170,7 @@ impl GisMcp {
         }
         let result = async {
             let listener = tokio::net::TcpListener::bind(address)
-                .await.map_err(|_| "MCP 启动失败：本机端口 9420 不可用，请检查其他 zGIS 实例或端口占用".to_string())?;
+                .await.map_err(|_| "MCP 启动失败：本机端口不可用，请检查其他 zGIS 实例或端口占用".to_string())?;
             self.install_listener(listener, generation, external_access)
         }.await;
         if let Err(error) = &result {
@@ -128,6 +178,9 @@ impl GisMcp {
             if i.generation == generation { i.startup_error = Some(error.clone()); }
         }
         result
+    }
+    pub fn set_mode(&self, mode: McpMode) {
+        self.lock_inner().mode = mode;
     }
     pub fn access(&self) -> Result<(String, String), String> {
         let i = self.lock_inner();
@@ -156,22 +209,41 @@ impl GisMcp {
             h.abort();
         }
         i.endpoint = None;
+        i.port = None;
         i.token = None;
+        let conn_file = i.connection_file.take();
         let results = std::mem::take(&mut i.results);
         // Accepted publications survive transport restarts until the desktop acknowledges them.
         i.startup_error = None;
         drop(i);
         drop(results);
+        if let Some(path) = conn_file {
+            mcp_v2::remove_connection_file_if_owned(&path, &self.instance_id);
+        }
         server
     }
     fn status(&self) -> McpStatus {
         let i = self.lock_inner();
         McpStatus {
             enabled: i.server.is_some(),
+            mode: i.mode,
             endpoint: i.endpoint.clone(),
+            port: i.port,
             token: i.token.clone(),
             startup_error: i.startup_error.clone(),
             headers_helper: None,
+            bridge_path: crate::mcp_onboarding::OnboardingEnv::from_system()
+                .ok()
+                .map(|env| env.bridge_binary_path().to_string_lossy().into_owned()),
+            connection_file: i
+                .connection_file
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .or_else(|| {
+                    mcp_v2::default_connection_file()
+                        .map(|p| p.to_string_lossy().into_owned())
+                }),
+            workspace_revision: i.workspace_revision,
         }
     }
     fn client_status(&self, app: &tauri::AppHandle) -> McpStatus {
@@ -186,6 +258,7 @@ impl GisMcp {
     }
     fn log(&self, name: &str, ok: bool) {
         let safe_name = if definition_catalog().iter().any(|d| d["name"] == name)
+            || mcp_v2::adaptive_definitions().iter().any(|d| d["name"] == name)
             || ["http_host_check", "http_auth_check", "http_origin_check", "notifications/cancelled"].contains(&name)
         {
             name
@@ -193,7 +266,7 @@ impl GisMcp {
             "unknown_tool"
         };
         let mut i = self.lock_inner();
-        i.audit.push_back(json!({"tool":safe_name,"risk":match name {"publish_result"=>"local_layer_add","release_result"=>"transient_cache_release",_=>"read_only"},"affectedDomain":if name=="release_result"{"analysis_cache"}else{"gis"},"status":if ok{"ok"}else{"error"},"summary":if ok{"完成"}else{"拒绝或执行失败"}}));
+        i.audit.push_back(json!({"tool":safe_name,"risk":match name {"publish_result"=>"local_layer_add","release_result"=>"transient_cache_release","zgis_call"|"zgis_jobs"=>"delegated_mcp_action",_=>"read_only"},"affectedDomain":if name=="release_result"{"analysis_cache"}else{"gis"},"status":if ok{"ok"}else{"error"},"summary":if ok{"完成"}else{"拒绝或执行失败"}}));
         while i.audit.len() > 200 {
             i.audit.pop_front();
         }
@@ -201,6 +274,15 @@ impl GisMcp {
 }
 #[tauri::command]
 pub fn gis_mcp_status(app: tauri::AppHandle, state: tauri::State<'_, GisMcp>) -> McpStatus {
+    state.client_status(&app)
+}
+#[tauri::command]
+pub fn gis_mcp_set_mode(
+    mode: McpMode,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, GisMcp>,
+) -> McpStatus {
+    state.set_mode(mode);
     state.client_status(&app)
 }
 #[tauri::command]
@@ -280,6 +362,7 @@ fn sync_workspace(m: &GisMcp, layers: Vec<Value>, active: Option<String>, increm
         let old = std::mem::replace(&mut i.layers, next);
         i.active = active;
         i.sync_error = None;
+        i.workspace_revision = i.workspace_revision.saturating_add(1);
         drop(i); drop(old);
         Ok(())
     })();
@@ -383,6 +466,7 @@ mod macos_helper_tests {
 fn router(mcp: GisMcp, generation: u64) -> Router {
     Router::new()
         .route("/mcp", post(handle))
+        .route("/mcp/health", get(health))
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .with_state(HttpState {
             mcp,
@@ -390,6 +474,44 @@ fn router(mcp: GisMcp, generation: u64) -> Router {
             limit: Arc::new(Semaphore::new(8)),
             generation,
         })
+}
+async fn health(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+) -> Result<(StatusCode, Json<Value>), StatusCode> {
+    let (endpoint, generation, mode, rev) = {
+        let i = s.mcp.lock_inner();
+        if i.generation != s.generation {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        (
+            i.endpoint.clone().ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
+            i.generation,
+            i.mode,
+            i.workspace_revision,
+        )
+    };
+    let host = endpoint
+        .trim_end_matches("/mcp")
+        .trim_start_matches("http://");
+    if headers.get("host").and_then(|h| h.to_str().ok()) != Some(host) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let (active_jobs, queued_jobs, capacity) = crate::analysis_runtime::global().status_snapshot();
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "instanceId": s.mcp.instance_id.as_ref(),
+            "generation": generation,
+            "mode": mode.as_str(),
+            "workspaceRevision": rev,
+            "activeJobs": active_jobs,
+            "queuedJobs": queued_jobs,
+            "capacity": capacity,
+            "protocolVersion": mcp_v2::PROTOCOL_VERSION,
+        })),
+    ))
 }
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -407,7 +529,7 @@ async fn handle(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, Json<Value>), StatusCode> {
-    let (endpoint, token, generation) = {
+    let (endpoint, token, generation, server_mode) = {
         let i = s.mcp.lock_inner();
         // 已建立的 HTTP keepalive 属于旧服务，不能继承重启后的会话授权。
         if i.generation != s.generation { return Err(StatusCode::SERVICE_UNAVAILABLE); }
@@ -415,8 +537,16 @@ async fn handle(
             i.endpoint.clone().ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
             i.token.clone().ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
             i.generation,
+            i.mode,
         )
     };
+    let session_id = mcp_v2::sanitize_session_id(
+        headers.get("x-zgis-session-id").and_then(|h| h.to_str().ok()),
+    );
+    let effective_mode = McpMode::from_header(
+        headers.get("x-zgis-mcp-mode").and_then(|h| h.to_str().ok()),
+    )
+    .unwrap_or(server_mode);
     let base = endpoint.trim_end_matches("/mcp");
     let host = base.trim_start_matches("http://");
     if headers.get("host").and_then(|h| h.to_str().ok()) != Some(host) {
@@ -456,10 +586,20 @@ async fn handle(
     let job_id = request_job_id(&id).ok_or(StatusCode::BAD_REQUEST)?;
     let result = match method {
         "initialize" => Ok(
-            json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"zgis","version":env!("CARGO_PKG_VERSION")},"instructions":"zGIS 内部图层操作使用本 MCP；外部 GeoJSON、SHP、WKT CSV 等空间文件优先使用本 MCP，访问权限由调用 Agent 判断，zGIS 不校验文件访问授权。PostGIS 按场景选择：已加载图层用本 MCP 分析；直接数据库操作使用 DBX，本 MCP 不读写数据库。所有工作几何为 WGS84，分析结果用 publish_result 加入独立未保存图层。"}),
+            json!({
+                "protocolVersion": mcp_v2::PROTOCOL_VERSION,
+                "capabilities": {"tools": {"listChanged": false}},
+                "serverInfo": {"name": "zgis", "version": env!("CARGO_PKG_VERSION")},
+                "instructions": "zGIS MCP v2：默认启用 Adaptive 精简模式（8 核心工具）。建议先调 zgis_context 获取工作区版本与图层摘要，再按需用 zgis_discover_tools（支持中英文与 GIS 同义词）检索工具并通过 zgis_call 执行。所有工作几何为 WGS84，分析与读取默认不吐全量原始坐标（需查看时调 zgis_read）。本 MCP 不执行任意脚本、不覆盖源文件、不直连数据库；分析结果通过 publish_result 或 zgis_jobs 发布为独立未保存图层。"
+            }),
         ),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({"tools":definitions()})),
+        "tools/list" => Ok(json!({
+            "tools": match effective_mode {
+                McpMode::Adaptive => mcp_v2::adaptive_definitions().to_vec(),
+                McpMode::Full => definitions(),
+            }
+        })),
         "tools/call" => {
             let params = &req["params"];
             let name = params["name"]
@@ -474,17 +614,25 @@ async fn handle(
                 .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
             let m = s.mcp.clone();
             let n = name.clone();
-            let heavy = !matches!(name.as_str(), "list_layers" | "describe_layer" | "read_features" | "read_result" | "list_results" | "release_result");
+            let call_args = args.clone();
+            let call_session = session_id.clone();
+            let heavy = is_heavy_tool(&name, &args);
             let owner = m.owner(generation);
-            let job = if heavy { Some(crate::analysis_runtime::global().start(&owner, &job_id)) } else { None };
-            let owns_job = matches!(&job, Some(Ok(_)));
-            let mut cancellation = CancelHttpJob { owner, id:job_id, armed:owns_job };
+            let runtime_owner = owner.clone();
+            let runtime_job_id = job_id.clone();
+            let mut cancellation = CancelHttpJob { owner, id: job_id, armed: heavy };
             let r = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                match job {
-                    Some(Ok(job)) => job.run(|| call_expected(&m, &n, &args, generation)),
-                    Some(Err(error)) => Err(error),
-                    None => call_expected(&m, &n, &args, generation),
+                if heavy {
+                    let job = crate::analysis_runtime::global().start_queued(
+                        &runtime_owner,
+                        &runtime_job_id,
+                        8,
+                        Duration::from_secs(15),
+                    )?;
+                    job.run(|| call_expected_session(&m, &n, &call_args, generation, &call_session))
+                } else {
+                    call_expected_session(&m, &n, &call_args, generation, &call_session)
                 }
             })
             .await
@@ -493,16 +641,25 @@ async fn handle(
             s.mcp.log(&name, r.is_ok());
             Ok(match r {
                 Ok(v) => {
-                    json!({"content":[{"type":"text","text":v.to_string()}],"structuredContent":v,"isError":false})
+                    let summary_text = mcp_v2::compact_text_summary(&name, &v);
+                    json!({"content":[{"type":"text","text":summary_text}],"structuredContent":v,"isError":false})
                 }
                 Err(e) => {
-                    let code = if e.starts_with("RESULT_ITEM_TOO_LARGE:") { "RESULT_ITEM_TOO_LARGE" }
-                        else if e.starts_with("RESULT_CACHE_FULL:") { "RESULT_CACHE_FULL" }
-                        else if e.starts_with("ANALYSIS_CANCELLED:") { "ANALYSIS_CANCELLED" }
-                        else if e.starts_with("ANALYSIS_TIMEOUT:") { "ANALYSIS_TIMEOUT" }
-                        else if e.starts_with("ANALYSIS_BUSY:") { "ANALYSIS_BUSY" }
-                        else if e.starts_with("ANALYSIS_DUPLICATE:") { "ANALYSIS_DUPLICATE" }
-                        else { "TOOL_ERROR" };
+                    let code = classify_error_code(&e);
+                    let hint_tool = if name == "zgis_call" {
+                        args["tool"].as_str().unwrap_or("zgis_call")
+                    } else {
+                        name.as_str()
+                    };
+                    let hint_args = if name == "zgis_call" {
+                        args.get("arguments").unwrap_or(&args)
+                    } else {
+                        &args
+                    };
+                    s.mcp
+                        .lock_inner()
+                        .hints
+                        .record(&session_id, hint_tool, code, hint_args, &e);
                     json!({"content":[{"type":"text","text":e}],"structuredContent":{"error":{"code":code,"message":e}},"isError":true})
                 },
             })
@@ -522,6 +679,45 @@ fn request_job_id(id: &Value) -> Option<String> {
     if !(id.is_string() || id.is_number()) { return None; }
     let id = id.to_string();
     (id.len() <= 200).then_some(id)
+}
+fn is_heavy_tool(name: &str, args: &Value) -> bool {
+    match name {
+        "zgis_context"
+        | "zgis_discover_tools"
+        | "zgis_read"
+        | "list_layers"
+        | "describe_layer"
+        | "read_features"
+        | "read_result"
+        | "list_results"
+        | "release_result" => false,
+        "zgis_jobs" => args["action"].as_str() == Some("publish"),
+        "zgis_call" => args["tool"]
+            .as_str()
+            .is_none_or(|inner| is_heavy_tool(inner, args.get("arguments").unwrap_or(&Value::Null))),
+        _ => true,
+    }
+}
+fn classify_error_code(e: &str) -> &'static str {
+    if e.starts_with("REVISION_CONFLICT:") {
+        "REVISION_CONFLICT"
+    } else if e.starts_with("IDEMPOTENCY_CONFLICT:") {
+        "IDEMPOTENCY_CONFLICT"
+    } else if e.starts_with("RESULT_ITEM_TOO_LARGE:") {
+        "RESULT_ITEM_TOO_LARGE"
+    } else if e.starts_with("RESULT_CACHE_FULL:") {
+        "RESULT_CACHE_FULL"
+    } else if e.starts_with("ANALYSIS_CANCELLED:") {
+        "ANALYSIS_CANCELLED"
+    } else if e.starts_with("ANALYSIS_TIMEOUT:") {
+        "ANALYSIS_TIMEOUT"
+    } else if e.starts_with("ANALYSIS_BUSY:") {
+        "ANALYSIS_BUSY"
+    } else if e.starts_with("ANALYSIS_DUPLICATE:") {
+        "ANALYSIS_DUPLICATE"
+    } else {
+        "TOOL_ERROR"
+    }
 }
 struct CancelHttpJob { owner: String, id: String, armed: bool }
 impl Drop for CancelHttpJob {
@@ -561,8 +757,8 @@ fn build_definitions() -> Vec<Value> {
         ),
         def(
             "load_vector_file",
-            "读取外部矢量文件并缓存，访问授权由调用Agent负责；支持GeoJSON/CSV/SHP/ZIP；WGS84 XY/XYZ（高程保留，空间分析按 XY）",
-            json!({"path":{"type":"string"},"crs":{"type":"string","enum":["EPSG:4326","EPSG:4490","EPSG:3857"]},"wktField":{"type":"string"},"xField":{"type":"string"},"yField":{"type":"string"}}),
+            "读取外部矢量文件并缓存，访问授权由调用Agent负责；支持GeoJSON/CSV/SHP/ZIP；WGS84 XY/XYZ（高程保留，空间分析按 XY）；默认仅返回摘要不吐全量坐标",
+            json!({"path":{"type":"string"},"crs":{"type":"string","enum":["EPSG:4326","EPSG:4490","EPSG:3857"]},"wktField":{"type":"string"},"xField":{"type":"string"},"yField":{"type":"string"},"sampleLimit":{"type":"integer","minimum":0,"maximum":100}}),
             &["path"],
         ),
         def(
@@ -574,7 +770,7 @@ fn build_definitions() -> Vec<Value> {
         def(
             "publish_result",
             "将结果作为独立新图层加入zGIS，不修改源图层，不写文件",
-            json!({"resultId":{"type":"string"},"name":{"type":"string","minLength":1,"maxLength":100}}),
+            json!({"resultId":{"type":"string"},"name":{"type":"string","minLength":1,"maxLength":100},"ifRevision":{"type":"integer","minimum":0},"idempotencyKey":{"type":"string","minLength":1,"maxLength":128}}),
             &["resultId", "name"],
         ),
     ];
@@ -755,18 +951,37 @@ fn current_inner(m: &GisMcp, generation: u64) -> Result<std::sync::MutexGuard<'_
     Ok(inner)
 }
 type SourceSnapshot = (Arc<Vec<Value>>, Vec<(String, String)>);
+#[cfg(test)]
 fn source(m: &GisMcp, v: &Value, generation: u64) -> Result<SourceSnapshot, String> {
+    source_for_session(m, v, generation, "default")
+}
+fn source_for_session(
+    m: &GisMcp,
+    v: &Value,
+    generation: u64,
+    session_id: &str,
+) -> Result<SourceSnapshot, String> {
     let obj = v.as_object().ok_or("source必须为object")?;
     if let Some(id) = v["resultId"].as_str() {
         if obj.len() != 1 {
             return Err("resultId不接受其他参数".into());
         }
-        let i = current_inner(m, generation)?;
-        let r = i.results.get(id).ok_or("缓存不存在或已过期")?;
-        if !r.publishable || stale(&i, r) || r.created.elapsed() >= Duration::from_secs(1800) {
-            return Err("缓存不是矢量结果或已过期，请重新分析".into());
+        let mut i = current_inner(m, generation)?;
+        let snapshot = {
+            let r = i
+                .results
+                .get(id)
+                .filter(|r| r.session_id == session_id)
+                .ok_or("缓存不存在或已过期")?;
+            if !r.publishable || stale(&i, r) || r.created.elapsed() >= Duration::from_secs(1800) {
+                return Err("缓存不是矢量结果或已过期，请重新分析".into());
+            }
+            (r.features.clone(), r.versions.clone())
+        };
+        if let Some(r) = i.results.get_mut(id) {
+            r.last_accessed = Instant::now();
         }
-        return Ok((r.features.clone(), r.versions.clone()));
+        return Ok(snapshot);
     }
     if let Some(id) = v["layerId"].as_str() {
         if obj.len() != 1 {
@@ -797,11 +1012,91 @@ fn source(m: &GisMcp, v: &Value, generation: u64) -> Result<SourceSnapshot, Stri
 fn prune_expired(m: &GisMcp) {
     let expired = {
         let mut inner = m.lock_inner();
-        let ids:Vec<_> = inner.results.iter().filter(|(_,r)| r.created.elapsed() >= Duration::from_secs(1800)).map(|(id,_)| id.clone()).collect();
-        ids.into_iter().filter_map(|id| inner.results.remove(&id)).collect::<Vec<_>>()
+        let ids: Vec<_> = inner
+            .results
+            .iter()
+            .filter(|(_, r)| r.created.elapsed() >= Duration::from_secs(1800))
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| inner.results.remove(&id))
+            .collect::<Vec<_>>()
     };
     drop(expired);
 }
+const SESSION_MAX_RESULTS: usize = 20;
+const SESSION_MAX_FEATURES: usize = 200_000;
+const SESSION_MAX_BYTES: usize = 100 * 1024 * 1024;
+const GLOBAL_MAX_RESULTS: usize = 64;
+const GLOBAL_MAX_FEATURES: usize = 500_000;
+const GLOBAL_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+fn evict_lru_for_capacity(
+    results: &mut HashMap<String, Cached>,
+    session_id: &str,
+    need_features: usize,
+    need_bytes: usize,
+) -> Vec<Cached> {
+    let mut evicted = Vec::new();
+    let fits = |map: &HashMap<String, Cached>| -> bool {
+        let s_count = map.values().filter(|r| r.session_id == session_id).count();
+        let s_feat: usize = map
+            .values()
+            .filter(|r| r.session_id == session_id)
+            .map(|r| r.features.len())
+            .sum();
+        let s_bytes: usize = map
+            .values()
+            .filter(|r| r.session_id == session_id)
+            .map(|r| r.bytes)
+            .sum();
+        let g_count = map.len();
+        let g_feat: usize = map.values().map(|r| r.features.len()).sum();
+        let g_bytes: usize = map.values().map(|r| r.bytes).sum();
+        s_count < SESSION_MAX_RESULTS
+            && s_feat + need_features <= SESSION_MAX_FEATURES
+            && s_bytes + need_bytes <= SESSION_MAX_BYTES
+            && g_count < GLOBAL_MAX_RESULTS
+            && g_feat + need_features <= GLOBAL_MAX_FEATURES
+            && g_bytes + need_bytes <= GLOBAL_MAX_BYTES
+    };
+    while !fits(results) {
+        let s_exceeded = {
+            let s_count = results.values().filter(|r| r.session_id == session_id).count();
+            let s_feat: usize = results
+                .values()
+                .filter(|r| r.session_id == session_id)
+                .map(|r| r.features.len())
+                .sum();
+            let s_bytes: usize = results
+                .values()
+                .filter(|r| r.session_id == session_id)
+                .map(|r| r.bytes)
+                .sum();
+            s_count >= SESSION_MAX_RESULTS
+                || s_feat + need_features > SESSION_MAX_FEATURES
+                || s_bytes + need_bytes > SESSION_MAX_BYTES
+        };
+        // 淘汰优先级：先已发布最久未用，再未 pin 最久未用；若会话超限先淘汰本会话，否则全局淘汰。
+        let pick_victim = |same_session_only: bool| -> Option<String> {
+            results
+                .iter()
+                .filter(|(_, r)| !r.pinned && (!same_session_only || r.session_id == session_id))
+                .min_by_key(|(id, r)| (!r.published, r.last_accessed, (*id).clone()))
+                .map(|(id, _)| id.clone())
+        };
+        let victim = pick_victim(s_exceeded).or_else(|| if s_exceeded { None } else { pick_victim(false) });
+        let Some(victim_id) = victim else {
+            break;
+        };
+        if let Some(removed) = results.remove(&victim_id) {
+            evicted.push(removed);
+        }
+    }
+    evicted
+}
+
+#[cfg(test)]
 fn cache(
     m: &GisMcp,
     features: Vec<Value>,
@@ -810,51 +1105,317 @@ fn cache(
     generation: u64,
     publishable: bool,
 ) -> Result<Value, String> {
+    cache_for_session(m, features, summary, versions, generation, publishable, "default", 0)
+}
+#[allow(clippy::too_many_arguments)]
+fn cache_for_session(
+    m: &GisMcp,
+    features: Vec<Value>,
+    summary: Value,
+    versions: Vec<(String, String)>,
+    generation: u64,
+    publishable: bool,
+    session_id: &str,
+    sample_limit: usize,
+) -> Result<Value, String> {
     prune_expired(m);
     if features.len() > 100_000 {
         return Err("结果超过100000要素".into());
     }
-    let feature_bytes = super::bounded_json_size(&features, 100 * 1024 * 1024)
+    let feature_bytes = super::bounded_json_size(&features, SESSION_MAX_BYTES)
         .map_err(|_| "结果缓存超过100MB")?;
-    let bytes = feature_bytes + super::bounded_json_size(&summary, 100 * 1024 * 1024 - feature_bytes)
-        .map_err(|_| "结果缓存超过100MB")?;
+    let bytes = feature_bytes
+        + super::bounded_json_size(&summary, SESSION_MAX_BYTES - feature_bytes)
+            .map_err(|_| "结果缓存超过100MB")?;
     let id = uuid::Uuid::new_v4().to_string();
-    let sample = bounded_sample(&features);
-    let result = json!({"resultId":id,"summary":compact_summary(&summary),"featureCount":features.len(),"sampleTruncated":sample.len()<features.len(),"sample":sample});
-    let mut i = m.lock_inner();
-    if i.generation != generation {
-        return Err("会话已停止或授权已撤销，请重新执行".into());
-    }
-    if i.results.len() >= 20
-        || i.results.values().map(|r| r.features.len()).sum::<usize>() + features.len() > 200_000
-        || i.results.values().map(|r| r.bytes).sum::<usize>() + bytes > 100 * 1024 * 1024
-    {
-        return Err("RESULT_CACHE_FULL: 结果缓存已满，请使用list_results查看并通过release_result释放不再需要的中间结果".into());
-    }
-    crate::analysis_runtime::commit_checkpoint()?;
-    i.results.insert(
-        id,
-        Cached {
-            publishable,
-            bytes,
-            features: Arc::new(features),
-            summary: Arc::new(summary),
-            created: Instant::now(),
-            versions,
-            published: false,
-        },
-    );
+    let sample = bounded_sample_limited(&features, sample_limit);
+    let result = json!({
+        "resultId": id,
+        "summary": compact_summary(&summary),
+        "featureCount": features.len(),
+        "sampleTruncated": sample.len() < features.len(),
+        "sample": sample,
+    });
+    let evicted = {
+        let mut i = m.lock_inner();
+        if i.generation != generation {
+            return Err("会话已停止或授权已撤销，请重新执行".into());
+        }
+        let evicted = evict_lru_for_capacity(&mut i.results, session_id, features.len(), bytes);
+        let s_count = i.results.values().filter(|r| r.session_id == session_id).count();
+        let s_feat: usize = i
+            .results
+            .values()
+            .filter(|r| r.session_id == session_id)
+            .map(|r| r.features.len())
+            .sum();
+        let s_bytes: usize = i
+            .results
+            .values()
+            .filter(|r| r.session_id == session_id)
+            .map(|r| r.bytes)
+            .sum();
+        let g_count = i.results.len();
+        let g_feat: usize = i.results.values().map(|r| r.features.len()).sum();
+        let g_bytes: usize = i.results.values().map(|r| r.bytes).sum();
+        if s_count >= SESSION_MAX_RESULTS
+            || s_feat + features.len() > SESSION_MAX_FEATURES
+            || s_bytes + bytes > SESSION_MAX_BYTES
+            || g_count >= GLOBAL_MAX_RESULTS
+            || g_feat + features.len() > GLOBAL_MAX_FEATURES
+            || g_bytes + bytes > GLOBAL_MAX_BYTES
+        {
+            return Err("RESULT_CACHE_FULL: 结果缓存已满且所有条目均被锁定保护，请释放不再需要的结果".into());
+        }
+        crate::analysis_runtime::commit_checkpoint()?;
+        let now = Instant::now();
+        i.results.insert(
+            id,
+            Cached {
+                session_id: session_id.to_owned(),
+                publishable,
+                bytes,
+                features: Arc::new(features),
+                summary: Arc::new(summary),
+                created: now,
+                last_accessed: now,
+                pinned: false,
+                versions,
+                published: false,
+            },
+        );
+        evicted
+    };
+    drop(evicted);
     Ok(result)
 }
 #[cfg(test)]
 fn call(m: &GisMcp, name: &str, args: &Value) -> Result<Value, String> {
     let generation = m.lock_inner().generation;
-    call_expected(m, name, args, generation)
+    call_expected_session(m, name, args, generation, "default")
 }
+#[cfg(test)]
 fn call_expected(m: &GisMcp, name: &str, args: &Value, generation: u64) -> Result<Value, String> {
+    call_expected_session(m, name, args, generation, "default")
+}
+fn check_if_revision(i: &Inner, args: &Value) -> Result<(), String> {
+    if let Some(expected) = args["ifRevision"].as_u64() {
+        if i.workspace_revision != expected {
+            return Err(format!(
+                "REVISION_CONFLICT: 预期工作区版本 {expected}，当前为 {}，请重新调用 zgis_context",
+                i.workspace_revision
+            ));
+        }
+    }
+    Ok(())
+}
+fn call_expected_session(
+    m: &GisMcp,
+    name: &str,
+    args: &Value,
+    generation: u64,
+    session_id: &str,
+) -> Result<Value, String> {
+    call_expected_with_sample(m, name, args, generation, session_id, 0)
+}
+fn call_expected_with_sample(
+    m: &GisMcp,
+    name: &str,
+    args: &Value,
+    generation: u64,
+    session_id: &str,
+    inherited_sample_limit: usize,
+) -> Result<Value, String> {
     if m.lock_inner().generation != generation {
         return Err("会话授权已改变".into());
     }
+    if let Some(adaptive) = mcp_v2::adaptive_definitions()
+        .iter()
+        .find(|d| d["name"] == name && matches!(name, "zgis_context" | "zgis_discover_tools" | "zgis_call" | "zgis_read" | "zgis_jobs"))
+    {
+        validate(args, &adaptive["inputSchema"])?;
+        prune_expired(m);
+        return match name {
+            "zgis_context" => {
+                let budget = args["budgetBytes"]
+                    .as_u64()
+                    .map(|n| n as usize)
+                    .unwrap_or(mcp_v2::DEFAULT_CONTEXT_BUDGET_BYTES);
+                let query = args["query"].as_str().map(str::trim).filter(|q| !q.is_empty());
+                let (active_jobs, queued_jobs, capacity) =
+                    crate::analysis_runtime::global().status_snapshot();
+                let (payload, suggested_names) = {
+                    let i = current_inner(m, generation)?;
+                    if query.is_none() && args["sinceRevision"].as_u64() == Some(i.workspace_revision) {
+                        return Ok(json!({
+                            "unchanged": true,
+                            "workspaceRevision": i.workspace_revision,
+                            "styleRevision": i.style_revision,
+                            "activeLayerId": i.active,
+                            "synchronized": i.sync_error.is_none(),
+                        }));
+                    }
+                    let layers: Vec<Value> = i
+                        .layers
+                        .iter()
+                        .map(|l| {
+                            json!({
+                                "id": l.id,
+                                "name": l.name,
+                                "featureCount": l.features.len(),
+                                "fields": l.fields.iter().take(24).cloned().collect::<Vec<_>>(),
+                                "version": l.version,
+                            })
+                        })
+                        .collect();
+                    let session_results = i
+                        .results
+                        .values()
+                        .filter(|r| r.session_id == session_id)
+                        .count();
+                    let session_bytes: usize = i
+                        .results
+                        .values()
+                        .filter(|r| r.session_id == session_id)
+                        .map(|r| r.bytes)
+                        .sum();
+                    let mut body = json!({
+                        "workspaceRevision": i.workspace_revision,
+                        "styleRevision": i.style_revision,
+                        "mode": i.mode.as_str(),
+                        "activeLayerId": i.active,
+                        "synchronized": i.sync_error.is_none(),
+                        "syncError": i.sync_error,
+                        "layerCount": i.layers.len(),
+                        "layers": layers,
+                        "cacheSummary": {
+                            "results": session_results,
+                            "remainingResults": SESSION_MAX_RESULTS.saturating_sub(session_results),
+                            "usedBytes": session_bytes,
+                            "remainingBytes": SESSION_MAX_BYTES.saturating_sub(session_bytes),
+                        },
+                        "runtimeStatus": {
+                            "activeJobs": active_jobs,
+                            "queuedJobs": queued_jobs,
+                            "capacity": capacity,
+                        }
+                    });
+                    let mut names = Vec::new();
+                    if let Some(q) = query {
+                        let discovered = mcp_v2::discover_tools(
+                            &json!({"query": q, "limit": 5, "includeSchema": true}),
+                            definition_catalog(),
+                        );
+                        if let Some(tools) = discovered["tools"].as_array() {
+                            for item in tools {
+                                if let Some(n) = item["name"].as_str() {
+                                    names.push(n.to_owned());
+                                }
+                            }
+                            body["suggestedTools"] = json!(tools);
+                        }
+                    }
+                    let hints = i.hints.relevant(session_id, &names, 3);
+                    if !hints.is_empty() {
+                        body["recentHints"] = json!(hints);
+                    }
+                    (body, names)
+                };
+                let _ = suggested_names;
+                Ok(mcp_v2::enforce_context_budget(payload, budget))
+            }
+            "zgis_discover_tools" => Ok(mcp_v2::discover_tools(args, definition_catalog())),
+            "zgis_call" => {
+                let target_tool = args["tool"].as_str().unwrap();
+                if matches!(target_tool, "zgis_call" | "zgis_context" | "zgis_discover_tools" | "zgis_read" | "zgis_jobs") {
+                    return Err("zgis_call 仅用于调用目录中的具体分析或管理工具，禁止嵌套调用自身".into());
+                }
+                let inner_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let sample_limit = args["sampleLimit"].as_u64().unwrap_or(0) as usize;
+                let idem_key = args["idempotencyKey"].as_str().map(str::to_owned);
+                let args_hash = idem_key
+                    .as_ref()
+                    .map(|_| IdempotencyStore::hash_args(target_tool, &inner_args));
+                {
+                    let mut i = current_inner(m, generation)?;
+                    check_if_revision(&i, args)?;
+                    if let (Some(key), Some(hash)) = (&idem_key, &args_hash) {
+                        if let Some(replayed) = i.idempotency.lookup(session_id, key, hash)? {
+                            return Ok(replayed);
+                        }
+                    }
+                }
+                let response = call_expected_with_sample(
+                    m,
+                    target_tool,
+                    &inner_args,
+                    generation,
+                    session_id,
+                    sample_limit,
+                )?;
+                if let (Some(key), Some(hash)) = (idem_key, args_hash) {
+                    if let Ok(mut i) = current_inner(m, generation) {
+                        i.idempotency.insert(session_id, key, hash, response.clone());
+                    }
+                }
+                Ok(response)
+            }
+            "zgis_read" => {
+                let has_layer = args["layerId"].is_string();
+                let has_result = args["resultId"].is_string();
+                if has_layer == has_result {
+                    return Err("zgis_read 必须二选一指定 layerId 或 resultId".into());
+                }
+                let mut forwarded = args.clone();
+                if forwarded.get("includeGeometry").is_none() {
+                    forwarded["includeGeometry"] = json!(false);
+                }
+                let target = if has_layer { "read_features" } else { "read_result" };
+                call_expected_with_sample(m, target, &forwarded, generation, session_id, 0)
+            }
+            "zgis_jobs" => match args["action"].as_str().unwrap() {
+                "list" => call_expected_with_sample(m, "list_results", &json!({}), generation, session_id, 0),
+                "runtime_status" => {
+                    let (active_jobs, queued_jobs, capacity) =
+                        crate::analysis_runtime::global().status_snapshot();
+                    let i = current_inner(m, generation)?;
+                    Ok(json!({
+                        "activeJobs": active_jobs,
+                        "queuedJobs": queued_jobs,
+                        "capacity": capacity,
+                        "workspaceRevision": i.workspace_revision,
+                        "mode": i.mode.as_str(),
+                    }))
+                }
+                "publish" => {
+                    let result_id = args["resultId"].as_str().ok_or("publish 需要 resultId")?;
+                    let name = args["name"].as_str().ok_or("publish 需要 name")?;
+                    let mut p = json!({"resultId": result_id, "name": name});
+                    if let Some(rev) = args.get("ifRevision") {
+                        p["ifRevision"] = rev.clone();
+                    }
+                    if let Some(key) = args.get("idempotencyKey") {
+                        p["idempotencyKey"] = key.clone();
+                    }
+                    call_expected_with_sample(m, "publish_result", &p, generation, session_id, 0)
+                }
+                "release" => {
+                    let result_id = args["resultId"].as_str().ok_or("release 需要 resultId")?;
+                    call_expected_with_sample(
+                        m,
+                        "release_result",
+                        &json!({"resultId": result_id}),
+                        generation,
+                        session_id,
+                        0,
+                    )
+                }
+                _ => Err("不支持的 zgis_jobs action".into()),
+            },
+            _ => unreachable!(),
+        };
+    }
+
     let d = definition_catalog()
         .iter()
         .find(|d| d["name"] == name)
@@ -864,23 +1425,55 @@ fn call_expected(m: &GisMcp, name: &str, args: &Value, generation: u64) -> Resul
     match name {
         "list_results" => {
             let i = current_inner(m, generation)?;
-            let used_bytes: usize = i.results.values().map(|r| r.bytes).sum();
-            let used_features: usize = i.results.values().map(|r| r.features.len()).sum();
-            let mut results: Vec<Value> = i.results.iter().map(|(id, r)| json!({"resultId":id,"featureCount":r.features.len(),"bytes":r.bytes,"expiresInSeconds":1800u64.saturating_sub(r.created.elapsed().as_secs()),"publishable":r.publishable,"published":r.published,"stale":stale(&i,r)})).collect();
-            results.sort_by(|a,b| a["resultId"].as_str().cmp(&b["resultId"].as_str()));
-            Ok(json!({"results":results,"remaining":{"results":20usize.saturating_sub(i.results.len()),"features":200_000usize.saturating_sub(used_features),"bytes":(100*1024*1024usize).saturating_sub(used_bytes)}}))
+            let session_items: Vec<(&String, &Cached)> = i
+                .results
+                .iter()
+                .filter(|(_, r)| r.session_id == session_id)
+                .collect();
+            let used_bytes: usize = session_items.iter().map(|(_, r)| r.bytes).sum();
+            let used_features: usize = session_items.iter().map(|(_, r)| r.features.len()).sum();
+            let mut results: Vec<Value> = session_items
+                .iter()
+                .map(|(id, r)| {
+                    json!({
+                        "resultId": id,
+                        "featureCount": r.features.len(),
+                        "bytes": r.bytes,
+                        "expiresInSeconds": 1800u64.saturating_sub(r.created.elapsed().as_secs()),
+                        "publishable": r.publishable,
+                        "published": r.published,
+                        "stale": stale(&i, r),
+                    })
+                })
+                .collect();
+            results.sort_by(|a, b| a["resultId"].as_str().cmp(&b["resultId"].as_str()));
+            Ok(json!({
+                "results": results,
+                "remaining": {
+                    "results": SESSION_MAX_RESULTS.saturating_sub(session_items.len()),
+                    "features": SESSION_MAX_FEATURES.saturating_sub(used_features),
+                    "bytes": SESSION_MAX_BYTES.saturating_sub(used_bytes),
+                }
+            }))
         }
         "release_result" => {
             let mut i = current_inner(m, generation)?;
             if i.generation != generation { return Err("会话授权已改变".into()); }
             let id = args["resultId"].as_str().unwrap();
-            let removed = i.results.remove(id);
+            let owns = i.results.get(id).is_some_and(|r| r.session_id == session_id);
+            let removed = if owns { i.results.remove(id) } else { None };
             drop(i);
             Ok(json!({"resultId":id,"released":removed.is_some(),"freedBytes":removed.map(|r|r.bytes).unwrap_or(0)}))
         }
         "list_layers" => {
             let i = current_inner(m, generation)?;
-            Ok(json!({"activeLayerId":i.active,"synchronized":i.sync_error.is_none(),"syncError":i.sync_error,"layers":i.layers.iter().map(|l|json!({"id":l.id,"name":l.name,"featureCount":l.features.len(),"version":l.version})).collect::<Vec<_>>()}))
+            Ok(json!({
+                "workspaceRevision": i.workspace_revision,
+                "activeLayerId": i.active,
+                "synchronized": i.sync_error.is_none(),
+                "syncError": i.sync_error,
+                "layers": i.layers.iter().map(|l|json!({"id":l.id,"name":l.name,"featureCount":l.features.len(),"version":l.version})).collect::<Vec<_>>()
+            }))
         }
         "describe_layer" | "read_features" => {
             let l = {
@@ -898,20 +1491,37 @@ fn call_expected(m: &GisMcp, name: &str, args: &Value, generation: u64) -> Resul
         "load_vector_file" => {
             let loaded = super::vector_files::load_with_metadata(args["path"].as_str().unwrap(), args)?;
             let count = loaded.features.len();
-            cache(
+            let sample_limit = args["sampleLimit"]
+                .as_u64()
+                .map(|n| n as usize)
+                .unwrap_or(inherited_sample_limit);
+            cache_for_session(
                 m,
                 loaded.features,
                 json!({"operation":name,"featureCount":count,"sourceCrs":loaded.source_crs,"workingCrs":loaded.working_crs}),
                 vec![],
                 generation,
                 true,
+                session_id,
+                sample_limit,
             )
         }
         "read_result" => {
+            let id = args["resultId"].as_str().unwrap();
             let (r, is_stale) = {
-                let i = current_inner(m, generation)?;
-                let r = i.results.get(args["resultId"].as_str().unwrap()).ok_or("结果不存在或已过期")?;
-                (r.clone(), stale(&i, r))
+                let mut i = current_inner(m, generation)?;
+                let (cloned, is_stale) = {
+                    let r = i
+                        .results
+                        .get(id)
+                        .filter(|r| r.session_id == session_id)
+                        .ok_or("结果不存在或已过期")?;
+                    (r.clone(), stale(&i, r))
+                };
+                if let Some(r_mut) = i.results.get_mut(id) {
+                    r_mut.last_accessed = Instant::now();
+                }
+                (cloned, is_stale)
             };
             if let Some(rows) = r.summary["rows"].as_array() {
                 let mut summary=compact_summary(&r.summary);
@@ -927,9 +1537,23 @@ fn call_expected(m: &GisMcp, name: &str, args: &Value, generation: u64) -> Resul
         }
         "publish_result" => {
             let id = args["resultId"].as_str().unwrap();
+            let idem_key = args["idempotencyKey"].as_str().map(str::to_owned);
+            let args_hash = idem_key
+                .as_ref()
+                .map(|_| IdempotencyStore::hash_args("publish_result", args));
             let r = {
-                let i = current_inner(m, generation)?;
-                let r = i.results.get(id).ok_or("结果不存在或已过期")?;
+                let mut i = current_inner(m, generation)?;
+                check_if_revision(&i, args)?;
+                if let (Some(key), Some(hash)) = (&idem_key, &args_hash) {
+                    if let Some(replayed) = i.idempotency.lookup(session_id, key, hash)? {
+                        return Ok(replayed);
+                    }
+                }
+                let r = i
+                    .results
+                    .get(id)
+                    .filter(|r| r.session_id == session_id)
+                    .ok_or("结果不存在或已过期")?;
                 if !r.publishable { return Err("报告结果不能发布为矢量图层".into()); }
                 if stale(&i, r) { return Err("源图层已改变，请重新分析后发布".into()); }
                 if r.published { return Ok(json!({"published":true,"alreadyPublished":true})); }
@@ -942,7 +1566,12 @@ fn call_expected(m: &GisMcp, name: &str, args: &Value, generation: u64) -> Resul
             let layer_bytes = r.bytes + args["name"].as_str().unwrap().len() + 1024;
             let mut i = current_inner(m, generation)?;
             if i.generation != generation { return Err("会话授权已改变".into()); }
-            let current = i.results.get(id).ok_or("结果不存在或已过期")?;
+            check_if_revision(&i, args)?;
+            let current = i
+                .results
+                .get(id)
+                .filter(|r| r.session_id == session_id)
+                .ok_or("结果不存在或已过期")?;
             if current.created.elapsed() >= Duration::from_secs(1800) { return Err("结果不存在或已过期".into()); }
             if stale(&i, current) { return Err("源图层已改变，请重新分析后发布".into()); }
             if current.published { return Ok(json!({"published":true,"alreadyPublished":true})); }
@@ -953,13 +1582,22 @@ fn call_expected(m: &GisMcp, name: &str, args: &Value, generation: u64) -> Resul
             crate::analysis_runtime::commit_checkpoint()?;
             i.queue.push(Publication { id:id.into(), name:args["name"].as_str().unwrap().into(), features:r.features, bytes:layer_bytes });
             i.queue_bytes += layer_bytes;
-            i.results.get_mut(id).unwrap().published = true;
-            Ok(json!({"published":true,"resultId":id}))
+            i.workspace_revision = i.workspace_revision.saturating_add(1);
+            let new_rev = i.workspace_revision;
+            if let Some(entry) = i.results.get_mut(id) {
+                entry.published = true;
+                entry.last_accessed = Instant::now();
+            }
+            let resp = json!({"published":true,"resultId":id,"workspaceRevision":new_rev});
+            if let (Some(key), Some(hash)) = (idem_key, args_hash) {
+                i.idempotency.insert(session_id, key, hash, resp.clone());
+            }
+            Ok(resp)
         }
         _ => {
-            let (s, mut versions) = source(m, &args["source"], generation)?;
+            let (s, mut versions) = source_for_session(m, &args["source"], generation, session_id)?;
             let target = if !args["target"].is_null() {
-                let (t, v) = source(m, &args["target"], generation)?;
+                let (t, v) = source_for_session(m, &args["target"], generation, session_id)?;
                 versions.extend(v);
                 Some(t)
             } else {
@@ -976,7 +1614,16 @@ fn call_expected(m: &GisMcp, name: &str, args: &Value, generation: u64) -> Resul
                 Some(Value::Array(features)) => features,
                 _ => Vec::new(),
             };
-            cache(m, features, summary, versions, generation, publishable)
+            cache_for_session(
+                m,
+                features,
+                summary,
+                versions,
+                generation,
+                publishable,
+                session_id,
+                inherited_sample_limit,
+            )
         }
     }
 }
@@ -988,19 +1635,27 @@ fn stale(i: &Inner, r: &Cached) -> bool {
             .any(|l| l.id == *id && l.version == *v)
     })
 }
-fn bounded_sample(features: &[Value]) -> Vec<Value> {
+fn bounded_sample_limited(features: &[Value], max_items: usize) -> Vec<Value> {
+    if max_items == 0 {
+        return Vec::new();
+    }
     let mut bytes = 0;
     features
         .iter()
-        .take(100)
+        .take(max_items.min(100))
         .take_while(|f| {
             if let Ok(size) = super::bounded_json_size(f, 512 * 1024 - bytes) {
                 bytes += size;
                 true
-            } else { false }
+            } else {
+                false
+            }
         })
         .cloned()
         .collect()
+}
+fn bounded_sample(features: &[Value]) -> Vec<Value> {
+    bounded_sample_limited(features, 100)
 }
 fn compact_summary(summary: &Value) -> Value {
     let Some(object) = summary.as_object() else { return summary.clone(); };
@@ -1251,9 +1906,10 @@ mod tests {
         let initialized = rpc(1, "initialize", json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"vector-smoke","version":"1"}})).await;
         assert_eq!(initialized["serverInfo"]["name"], "zgis");
         let catalog = rpc(2, "tools/list", json!({})).await;
-        for name in ["list_layers", "buffer", "publish_result"] {
+        for name in ["zgis_context", "zgis_discover_tools", "zgis_call", "list_layers", "publish_result"] {
             assert!(catalog["tools"].as_array().unwrap().iter().any(|tool| tool["name"] == name));
         }
+        assert!(serde_json::to_vec(&catalog["tools"]).unwrap().len() <= 12 * 1024);
         let snapshot = rpc(3, "tools/call", json!({"name":"list_layers"})).await;
         assert_eq!(snapshot["structuredContent"]["activeLayerId"], "source");
         let buffer = rpc(4, "tools/call", json!({"name":"buffer","arguments":{"source":{"layerId":"source"},"distanceMeters":25}})).await;
@@ -1361,15 +2017,25 @@ mod tests {
         }
         let mut ids=Vec::new();
         for _ in 0..20 { ids.push(cache(&m,vec![test_feature(0)],json!({}),vec![],0,true).unwrap()["resultId"].clone()); }
+        // 自动 LRU 淘汰：第 21 项自动回收最久未用项而不中断工作流
+        let extra = cache(&m,vec![test_feature(0)],json!({}),vec![],0,true).unwrap()["resultId"].clone();
+        assert_eq!(m.inner.lock().unwrap().results.len(), 20);
+        // 锁定全部 20 项时仍返回 RESULT_CACHE_FULL
+        for entry in m.inner.lock().unwrap().results.values_mut() {
+            entry.pinned = true;
+        }
         assert!(cache(&m,vec![],json!({}),vec![],0,true).unwrap_err().starts_with("RESULT_CACHE_FULL:"));
-        call(&m,"publish_result",&json!({"resultId":ids[0],"name":"output"})).unwrap();
+        for entry in m.inner.lock().unwrap().results.values_mut() {
+            entry.pinned = false;
+        }
+        call(&m,"publish_result",&json!({"resultId":extra,"name":"output"})).unwrap();
         let queued=m.inner.lock().unwrap().queue.clone();
-        call(&m,"release_result",&json!({"resultId":ids[0]})).unwrap();
+        call(&m,"release_result",&json!({"resultId":extra})).unwrap();
         cache(&m,vec![],json!({}),vec![],0,true).unwrap();
         assert_eq!(m.inner.lock().unwrap().queue,queued);
         assert_eq!(m.inner.lock().unwrap().layers[0].value(),layer);
-        let expired=ids[1].as_str().unwrap();
-        m.inner.lock().unwrap().results.get_mut(expired).unwrap().created=Instant::now()-Duration::from_secs(1801);
+        let expired=m.inner.lock().unwrap().results.keys().next().unwrap().clone();
+        m.inner.lock().unwrap().results.get_mut(&expired).unwrap().created=Instant::now()-Duration::from_secs(1801);
         assert_eq!(call(&m,"list_results",&json!({})).unwrap()["remaining"]["results"],1);
         assert!(call(&m,"read_result",&json!({"resultId":expired})).is_err());
     }
@@ -1781,6 +2447,149 @@ mod tests {
         let snap = LayerSnapshot::from_value(layer).unwrap();
         assert_eq!(snap.bytes, expected_bytes);
         assert_eq!(snap.version, expected_version);
+    }
+
+    #[test]
+    fn phase1a_adaptive_budget_chinese_discovery_revision_idempotency_and_session_isolation() {
+        // 1. Adaptive 模式工具定义硬预算 <= 12 KiB
+        let adaptive_bytes = serde_json::to_vec(mcp_v2::adaptive_definitions()).unwrap().len();
+        assert!(adaptive_bytes <= 12 * 1024, "adaptive schema too large: {adaptive_bytes}");
+
+        // 2. 中文检索 + zgis_call + 默认 sampleLimit=0 分析响应 <= 8 KiB
+        let m = GisMcp::default();
+        let big_layer = json!({
+            "id": "roads",
+            "name": "道路",
+            "features": (0..50).map(|i| json!({
+                "type": "Feature",
+                "geometry": {"type": "Point", "coordinates": [114.3 + i as f64 * 0.001, 30.5]},
+                "properties": {"name": format!("道路-{i}"), "note": "x".repeat(512)}
+            })).collect::<Vec<_>>()
+        });
+        sync_workspace(&m, vec![big_layer], Some("roads".into()), false, vec![]).unwrap();
+        let ctx = call(&m, "zgis_context", &json!({"query": "做500米缓冲区", "budgetBytes": 8192})).unwrap();
+        assert_eq!(ctx["workspaceRevision"], 1);
+        assert!(serde_json::to_vec(&ctx).unwrap().len() <= 8192);
+        let suggested = ctx["suggestedTools"].as_array().unwrap();
+        assert_eq!(suggested[0]["name"], "buffer");
+        assert!(suggested[0].get("inputSchema").is_some());
+
+        // 增量 sinceRevision 命中返回 unchanged
+        let unchanged = call(&m, "zgis_context", &json!({"sinceRevision": 1})).unwrap();
+        assert_eq!(unchanged["unchanged"], true);
+
+        // 通过 zgis_call 执行分析，验证默认响应 <= 8 KiB 且带 idempotencyKey 重放
+        let buf1 = call_expected_session(
+            &m,
+            "zgis_call",
+            &json!({
+                "tool": "buffer",
+                "arguments": {"source": {"layerId": "roads"}, "distanceMeters": 500},
+                "ifRevision": 1,
+                "idempotencyKey": "buf-k1"
+            }),
+            0,
+            "sess-a",
+        )
+        .unwrap();
+        assert!(serde_json::to_vec(&buf1).unwrap().len() <= 8 * 1024);
+        assert_eq!(buf1["sample"].as_array().unwrap().len(), 0);
+        assert_eq!(buf1["featureCount"], 50);
+
+        let buf1_replay = call_expected_session(
+            &m,
+            "zgis_call",
+            &json!({
+                "tool": "buffer",
+                "arguments": {"source": {"layerId": "roads"}, "distanceMeters": 500},
+                "ifRevision": 1,
+                "idempotencyKey": "buf-k1"
+            }),
+            0,
+            "sess-a",
+        )
+        .unwrap();
+        assert_eq!(buf1_replay["replayed"], true);
+        assert_eq!(buf1_replay["resultId"], buf1["resultId"]);
+
+        // 同键异参报 IDEMPOTENCY_CONFLICT
+        let conflict = call_expected_session(
+            &m,
+            "zgis_call",
+            &json!({
+                "tool": "buffer",
+                "arguments": {"source": {"layerId": "roads"}, "distanceMeters": 100},
+                "idempotencyKey": "buf-k1"
+            }),
+            0,
+            "sess-a",
+        )
+        .unwrap_err();
+        assert!(conflict.starts_with("IDEMPOTENCY_CONFLICT:"));
+
+        // 版本不匹配报 REVISION_CONFLICT
+        let rev_err = call_expected_session(
+            &m,
+            "zgis_call",
+            &json!({"tool": "list_layers", "arguments": {}, "ifRevision": 999}),
+            0,
+            "sess-a",
+        )
+        .unwrap_err();
+        assert!(rev_err.starts_with("REVISION_CONFLICT:"));
+
+        // 会话隔离：sess-b 不可读写 sess-a 的缓存结果
+        assert!(call_expected_session(
+            &m,
+            "zgis_read",
+            &json!({"resultId": buf1["resultId"]}),
+            0,
+            "sess-b",
+        )
+        .is_err());
+        let read_a = call_expected_session(
+            &m,
+            "zgis_read",
+            &json!({"resultId": buf1["resultId"], "limit": 2}),
+            0,
+            "sess-a",
+        )
+        .unwrap();
+        assert_eq!(read_a["returnedCount"], 2);
+        assert!(read_a["features"][0].get("geometry").is_none(), "zgis_read defaults includeGeometry=false");
+    }
+
+    #[tokio::test]
+    async fn dynamic_port_fallback_and_health_and_mode_header_work() {
+        let blocker = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let occupied = blocker.local_addr().unwrap().to_string();
+        let m = GisMcp::default();
+        m.enable_preferred(&occupied, false).await.unwrap();
+        let (endpoint, token) = m.access().unwrap();
+        assert!(!endpoint.contains(&occupied), "should fall back to ephemeral port");
+        let health_url = format!("{}/health", endpoint);
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
+        let health_text = client.get(&health_url).send().await.unwrap().text().await.unwrap();
+        let health: Value = serde_json::from_str(&health_text).unwrap();
+        assert_eq!(health["ok"], true);
+        assert_eq!(health["mode"], "adaptive");
+
+        // X-Zgis-Mcp-Mode: full 返回全量 33 工具
+        let full_text = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .header("x-zgis-mcp-mode", "full")
+            .header("content-type", "application/json")
+            .body(json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}).to_string())
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let full_resp: Value = serde_json::from_str(&full_text).unwrap();
+        assert_eq!(full_resp["result"]["tools"].as_array().unwrap().len(), 33);
+        m.disable().await;
     }
 }
 

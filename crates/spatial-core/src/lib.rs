@@ -5,6 +5,7 @@ mod attributes;
 pub mod export;
 pub mod input;
 pub mod registry;
+pub mod tool_search;
 mod spatial;
 mod statistics;
 pub fn analyze(

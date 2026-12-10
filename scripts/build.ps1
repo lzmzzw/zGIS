@@ -18,6 +18,12 @@ try {
   if ($LASTEXITCODE -ne 0) { throw 'Shared spatial core tests failed' }
   & cargo clippy --manifest-path crates/spatial-core/Cargo.toml --all-targets --locked -- -D warnings
   if ($LASTEXITCODE -ne 0) { throw 'Shared spatial core static checks failed' }
+  & cargo test --manifest-path crates/zgis-mcp-bridge/Cargo.toml --locked
+  if ($LASTEXITCODE -ne 0) { throw 'MCP bridge tests failed' }
+  & cargo clippy --manifest-path crates/zgis-mcp-bridge/Cargo.toml --all-targets --locked -- -D warnings
+  if ($LASTEXITCODE -ne 0) { throw 'MCP bridge static checks failed' }
+  & pnpm mcp-bridge:build
+  if ($LASTEXITCODE -ne 0) { throw 'MCP bridge staging failed' }
   # pnpm 8 consumes the separator; call the installed CLI to pass Cargo's locked flag.
   & node node_modules/@tauri-apps/cli/tauri.js build --bundles nsis -- --locked
   if ($LASTEXITCODE -ne 0) { throw 'Desktop build failed' }

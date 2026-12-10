@@ -222,8 +222,16 @@ export const api = {
   mcpResultsAck: (resultIds: string[]) =>
     invoke<void>("gis_results_ack", { resultIds }),
   mcpStatus: () => invoke<McpStatus>("gis_mcp_status"),
+  mcpSetMode: (mode: McpMode) =>
+    invoke<McpStatus>("gis_mcp_set_mode", { mode }),
   mcpEnable: (enabled: boolean) =>
     invoke<McpStatus>("gis_mcp_set_enabled", { enabled }),
+  mcpOnboardingStatus: () =>
+    invoke<McpClientConfigStatus[]>("gis_mcp_onboarding_status"),
+  mcpConfigureClient: (clientId: McpClientId) =>
+    invoke<McpConfigureClientResult>("gis_mcp_configure_client", { clientId }),
+  mcpTestBridge: () => invoke<McpBridgeHealthResult>("gis_mcp_test_bridge"),
+  mcpSyncBridge: () => invoke<string>("gis_mcp_sync_bridge"),
   mcpSync: (
     layers: unknown[],
     activeLayerId?: string,
@@ -393,12 +401,57 @@ export interface AppUpdateStatus {
   status: "current" | "available" | "unpublished";
   latestVersion?: string;
 }
+export type McpMode = "adaptive" | "full";
+export type McpClientId =
+  | "codex"
+  | "claudeCode"
+  | "antigravity"
+  | "claudeDesktop";
+export type McpClientStatusKind =
+  | "notDetected"
+  | "notConfigured"
+  | "configured"
+  | "legacy"
+  | "conflict"
+  | "error";
+export interface McpClientConfigStatus {
+  id: McpClientId;
+  name: string;
+  status: McpClientStatusKind;
+  configPath?: string | null;
+  bridgeCommand?: string | null;
+  pluginManaged: boolean;
+  detail: string;
+  canConfigure: boolean;
+  restartHint: string;
+}
+export interface McpConfigureClientResult {
+  client: McpClientConfigStatus;
+  backupPath?: string | null;
+  changed: boolean;
+  message: string;
+}
+export interface McpBridgeHealthResult {
+  ok: boolean;
+  latencyMs: number;
+  protocolVersion?: string | null;
+  mode?: string | null;
+  workspaceRevision?: number | null;
+  toolCount?: number | null;
+  detail: string;
+  errorCode?: string | null;
+}
 export interface McpStatus {
   enabled: boolean;
+  mode?: McpMode;
   endpoint?: string | null;
+  port?: number | null;
   token?: string | null;
   startupError?: string | null;
   headersHelper?: string | null;
+  bridgePath?: string | null;
+  connectionFile?: string | null;
+  workspaceRevision?: number;
 }
 export interface McpToolDefinition {
   name: string;

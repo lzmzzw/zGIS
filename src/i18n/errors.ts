@@ -864,6 +864,175 @@ ZIP 输出超过 256 MiB|ZIP output exceeds 256 MiB
 底图配置安全存储仅支持 Windows 和 macOS|Encrypted basemap settings storage is only supported on Windows and macOS
 MCP 外部客户端鉴权仅支持 Windows 和 macOS|MCP external client authentication is only supported on Windows and macOS
 无法启动更新安装程序|Failed to launch the update installer
+结构化属性条件（区分大小写、不转换类型；root 深度 1，最多 4 层、32 个叶子、IN 100 项；null/missing 不参与普通比较）。二选一：逻辑组（all 或 any 单个键，1..32 项子条件）或叶子（field、op、可选 value；eq/ne 支持 string/number/boolean，gt/gte/lt/lte 支持 number，contains 支持 string，in 支持标量数组，is_null/is_missing 禁止传 value）。|Structured attribute condition (case-sensitive, no type coercion; root depth 1, max 4 levels, 32 leaves, 100 IN values; null/missing excluded from standard comparisons). Either a logic group (single key all or any with 1..32 children) or a leaf (field, op, optional value; eq/ne accept string/number/boolean, gt/gte/lt/lte accept number, contains accepts string, in accepts scalar array, is_null/is_missing forbid value).
+属性字段名（叶子节点必填）|Attribute field name (required for leaf nodes)
+比较运算符（叶子节点必填）|Comparison operator (required for leaf nodes)
+比较值（is_null/is_missing 禁止提供；in 为标量数组）|Comparison value (forbidden for is_null/is_missing; scalar array for in)
+AND 逻辑组（与 any/field/op/value 互斥，子项同本结构）|AND logic group (mutually exclusive with any/field/op/value)
+OR 逻辑组（与 all/field/op/value 互斥，子项同本结构）|OR logic group (mutually exclusive with all/field/op/value)
+ANALYSIS_BUSY: 分析排队队列已满，请稍后重试|ANALYSIS_BUSY: Analysis queue is full. Try again later.
+ANALYSIS_BUSY: 分析等待计算槽超时，请稍后重试|ANALYSIS_BUSY: Timed out waiting for an analysis compute slot. Try again later.
+MCP 启动失败：无法绑定本机回环端口 ({0})|MCP failed to start: unable to bind loopback port ({0})
+MCP 启动失败：本机端口不可用，请检查其他 zGIS 实例或端口占用|MCP failed to start: local port unavailable. Check other zGIS instances or port conflicts.
+读取外部矢量文件并缓存，访问授权由调用Agent负责；支持GeoJSON/CSV/SHP/ZIP；WGS84 XY/XYZ（高程保留，空间分析按 XY）；默认仅返回摘要不吐全量坐标|Load an external vector file into cache (access authorization is handled by the calling Agent); supports GeoJSON/CSV/SHP/ZIP in WGS84 XY/XYZ; returns summary only by default.
+zGIS MCP v2：默认启用 Adaptive 精简模式（8 核心工具）。建议先调 zgis_context 获取工作区版本与图层摘要，再按需用 zgis_discover_tools（支持中英文与 GIS 同义词）检索工具并通过 zgis_call 执行。所有工作几何为 WGS84，分析与读取默认不吐全量原始坐标（需查看时调 zgis_read）。本 MCP 不执行任意脚本、不覆盖源文件、不直连数据库；分析结果通过 publish_result 或 zgis_jobs 发布为独立未保存图层。|zGIS MCP v2: Adaptive compact mode (8 core tools) is enabled by default. Call zgis_context for workspace revision and layer summaries, then use zgis_discover_tools and zgis_call as needed. All working geometries use WGS84; analysis omits raw coordinates by default (use zgis_read). No arbitrary scripts, source file overwrites, or direct database access; publish results as unsaved layers via publish_result or zgis_jobs.
+RESULT_CACHE_FULL: 结果缓存已满且所有条目均被锁定保护，请释放不再需要的结果|RESULT_CACHE_FULL: Result cache is full and all entries are pinned. Release unused results first.
+REVISION_CONFLICT: 预期工作区版本 {0}，当前为 {1}，请重新调用 zgis_context|REVISION_CONFLICT: Expected workspace revision {0}, current is {1}. Call zgis_context again.
+zgis_call 仅用于调用目录中的具体分析或管理工具，禁止嵌套调用自身|zgis_call invokes concrete catalog tools only and cannot be nested.
+zgis_read 必须二选一指定 layerId 或 resultId|zgis_read requires either layerId or resultId, but not both.
+publish 需要 resultId|publish requires resultId
+publish 需要 name|publish requires name
+release 需要 resultId|release requires resultId
+不支持的 zgis_jobs action|Unsupported zgis_jobs action
+无效连接注册表路径|Invalid connection registry path
+无法创建连接目录: {0}|Cannot create connection directory: {0}
+编码连接文件失败: {0}|Failed to encode connection file: {0}
+写入连接文件失败: {0}|Failed to write connection file: {0}
+落盘连接文件失败: {0}|Failed to flush connection file: {0}
+替换连接文件失败: {0}|Failed to replace connection file: {0}
+工作区版本已变化，请先调用 zgis_context 获取最新 workspaceRevision|Workspace revision changed. Call zgis_context to fetch the latest workspaceRevision.
+相同 idempotencyKey 使用了不同参数，请更换新的幂等键|The same idempotencyKey was reused with different arguments. Use a new key.
+单条要素超 512 KiB，请通过 zgis_read 传 includeGeometry=false 或筛选 properties|A single feature exceeds 512 KiB. Call zgis_read with includeGeometry=false or filter properties.
+缓存已满，请释放不再需要的 pinned 结果或调用 zgis_jobs(action='list')|Cache is full. Release pinned results or call zgis_jobs(action='list').
+计算队列繁忙，请稍后重试或减少并发分析数量|Compute queue is busy. Try again later or reduce concurrent analyses.
+分析已被取消|Analysis was cancelled
+分析超过时间预算，请先过滤或简化图层数据|Analysis exceeded the time budget. Filter or simplify the layer first.
+参数校验或执行失败，请调用 zgis_discover_tools 核对参数 Schema|Parameter validation or execution failed. Call zgis_discover_tools to check the schema.
+IDEMPOTENCY_CONFLICT: 相同 idempotencyKey 的请求参数与之前不一致|IDEMPOTENCY_CONFLICT: Arguments do not match the previous request for this idempotencyKey.
+获取工作区字节预算上下文：workspaceRevision、图层摘要、缓存概况，及可选中文/英文 query 触发的工具推荐与近期错误提示|Get a byte-budgeted workspace context including workspaceRevision, layer summaries, cache overview, optional bilingual tool suggestions, and recent hints.
+中英双语+GIS同义词检索全部空间分析与管理能力，按置信度自动展开 Top-1/Top-2 参数 Schema|Search all spatial analysis and management tools with bilingual GIS synonyms and confidence-based Top-1/Top-2 schema expansion.
+按名称调用任意已注册 zGIS 空间分析或管理工具；支持 ifRevision 乐观锁、idempotencyKey 幂等与 sampleLimit（默认 0 不吐原始坐标）|Invoke any registered zGIS analysis or management tool by name with optional ifRevision, idempotencyKey, and sampleLimit (default 0).
+统一分页读取图层或结果缓存（默认 includeGeometry=false 节省上下文，按 nextOffset 推进）|Read paginated layer features or cached results (includeGeometry defaults to false; advance with nextOffset).
+统一管理分析结果缓存、发布新图层、释放缓存或查看计算队列状态|Manage cached results, publish new layers, release entries, or inspect compute queue status.
+列举当前 zGIS 工作区图层快照与活动图层 ID|List current zGIS workspace layer snapshots and active layer ID.
+读取外部矢量文件（GeoJSON/CSV/SHP/ZIP）到临时缓存；默认仅返回摘要不吐全量坐标|Load an external vector file (GeoJSON/CSV/SHP/ZIP) into temporary cache; returns summary only by default.
+将分析结果发布为 zGIS 独立未保存图层，不修改源图层也不写文件|Publish a cached result as an independent unsaved layer without modifying source layers or files.
+重新打开或新建 Codex 会话后即生效。|Reopen or start a new Codex session for changes to take effect.
+重新启动 Claude Code 会话后即生效。|Restart your Claude Code session for changes to take effect.
+重启 Antigravity 或在 MCP 面板重新加载后即生效。|Restart Antigravity or reload the MCP panel for changes to take effect.
+请从系统托盘（macOS 为菜单栏）彻底退出 Claude Desktop 后重新启动。|Quit Claude Desktop completely from the system tray (or macOS menu bar) and relaunch it.
+无法定位当前用户主目录|Cannot locate the current user home directory
+无法创建桥接程序目录：{0}|Cannot create bridge binary directory: {0}
+无法读取桥接程序源文件：{0} ({1})|Cannot read bridge source binary: {0} ({1})
+无法创建桥接程序临时文件：{0}|Cannot create temporary bridge binary file: {0}
+复制桥接程序失败：{0}|Failed to copy bridge binary: {0}
+刷盘桥接程序临时文件失败：{0}|Failed to flush temporary bridge binary: {0}
+更新桥接程序失败（直接替换：{0}；重命名旧文件：{1}）|Failed to update bridge binary (replace: {0}; rename old: {1})
+安装新桥接程序失败：{0}|Failed to install new bridge binary: {0}
+安装桥接程序失败：{0}|Failed to install bridge binary: {0}
+未在指定位置找到桥接程序 {0}：{1}|Bridge binary {0} not found at: {1}
+未找到内置桥接程序 {0}，请重新安装 zGIS 或先构建 zgis-mcp-bridge|Bundled bridge binary {0} was not found. Reinstall zGIS or build zgis-mcp-bridge first.
+无法打开文件计算校验和：{0} ({1})|Cannot open file for checksum: {0} ({1})
+读取文件计算校验和失败：{0}|Failed to read file for checksum: {0}
+无法设置桥接程序可执行权限：{0}|Cannot set executable permission on bridge binary: {0}
+{0} 已由插件托管 zgis MCP，已跳过写入以避免重复注册。|{0} already has a plugin-managed zgis MCP; skipped writing to avoid duplicate registration.
+{0} 当前状态不允许自动写入：{1}|{0} cannot be updated automatically in its current state: {1}
+未检测到 {0}，未创建或修改任何配置文件。|{0} was not detected. No configuration file was created or modified.
+{0} 存在非 zGIS 托管的同名 zgis 配置，已拒绝覆盖并保持原文件不变。|{0} has an unmanaged zgis entry. Refused to overwrite and left the file unchanged.
+{0} 配置文件无法安全解析（{1}），已拒绝覆盖并保持原文件不变。|{0} configuration could not be parsed safely ({1}). Refused to overwrite and left the file unchanged.
+未检测到 Codex 配置目录（~/.codex 或 CODEX_HOME）及 codex CLI。|Neither Codex config directory (~/.codex or CODEX_HOME) nor codex CLI was detected.
+已检测到 Codex，尚未配置 zGIS MCP。|Codex detected; zGIS MCP is not configured yet.
+Codex 存在非托管同名 zgis 配置，已拒绝覆盖。|Codex has an unmanaged zgis entry; overwrite refused.
+Codex 配置文件无法安全写入：{0}|Cannot safely write Codex config: {0}
+Codex 已指向当前 zGIS 桥接程序，无需重复写入。|Codex already points to the current zGIS bridge binary.
+无法创建 Codex 配置目录：{0}|Cannot create Codex config directory: {0}
+已备份旧配置并清理历史 [mcp_servers.zgis] 配置，升级为 zGIS stdio 桥接托管块。|Backed up old config, removed legacy [mcp_servers.zgis], and upgraded to the managed zGIS stdio bridge block.
+已备份并更新 Codex 中的 zGIS MCP 托管块。|Backed up and updated the managed zGIS MCP block in Codex.
+已将 zGIS MCP 托管块写入 Codex 配置。|Wrote the managed zGIS MCP block to Codex config.
+Codex 配置中的 zGIS 托管块标记不完整或重复。|Managed zGIS block markers in Codex config are incomplete or duplicated.
+Codex TOML 表头语法无效（第 {0} 行）：{1}|Invalid Codex TOML table header on line {0}: {1}
+Codex TOML 存在未闭合的多行字符串。|Codex TOML contains an unterminated multiline string.
+检测到旧版 zGIS HTTP/headers_helper 配置（含嵌套子表），一键配置将先备份并迁移为 stdio 桥接。|Legacy zGIS HTTP/headers_helper config detected; one-click setup will back it up and migrate to the stdio bridge.
+检测到非 zGIS 托管的 [mcp_servers.zgis] 配置，为避免误覆盖已禁用一键写入。|Unmanaged [mcp_servers.zgis] entry detected; automatic write is disabled to avoid overwriting.
+检测到旧版 zGIS 托管块，一键配置将升级为 stdio 桥接。|Legacy managed zGIS block detected; one-click setup will upgrade it to the stdio bridge.
+已由 zGIS 托管并指向稳定 stdio 桥接程序。|Managed by zGIS and pointing to the stable stdio bridge binary.
+已存在 zGIS 托管块（当前路径：{0}），可重新配置同步到当前桥接路径。|Managed zGIS block exists (current path: {0}); reconfigure to sync to the current bridge path.
+已存在 zGIS 托管块，但缺少 command 字段，建议重新配置修复。|Managed zGIS block exists but is missing command; reconfigure to repair.
+Codex 配置正常，尚未注册 zGIS MCP。|Codex config is valid; zGIS MCP is not registered yet.
+数组表头缺少闭合 \`]]\`|Array table header is missing closing \`]]\`
+表头缺少闭合 \`]\`|Table header is missing closing \`]\`
+表头尾部存在非法内容|Unexpected trailing content after table header
+键名双引号未闭合|Unterminated double-quoted key
+键名单引号未闭合|Unterminated single-quoted key
+存在空表名段|Empty table name segment
+表名中出现意外字符 \`{0}\`|Unexpected character \`{0}\` in table name
+表名为空|Empty table name
+未检测到 Antigravity（~/.gemini 或 GEMINI_HOME）目录。|Antigravity directory (~/.gemini or GEMINI_HOME) was not detected.
+检测到插件配置已包含 zgis（{0}），为避免重复注册一般无需在用户配置中再次写入。|A plugin config already provides zgis ({0}); writing to user config is usually unnecessary.
+已检测到 Antigravity，尚未配置 zGIS MCP。|Antigravity detected; zGIS MCP is not configured yet.
+Antigravity 已指向当前 zGIS 桥接程序，无需重复写入。|Antigravity already points to the current zGIS bridge binary.
+已备份旧配置并迁移 Antigravity 的 zGIS MCP 为 stdio 桥接。|Backed up old config and migrated Antigravity zGIS MCP to the stdio bridge.
+已将 zGIS MCP 写入 Antigravity 配置。|Wrote zGIS MCP to Antigravity config.
+无法解析 Claude Desktop 配置目录（缺少 APPDATA 环境变量）。|Cannot resolve Claude Desktop config directory (APPDATA is unset).
+未检测到 Claude Desktop 配置目录。|Claude Desktop config directory was not detected.
+已检测到 Claude Desktop，尚未配置 zGIS MCP。|Claude Desktop detected; zGIS MCP is not configured yet.
+无法解析 Claude Desktop 配置路径|Cannot resolve Claude Desktop config path
+Claude Desktop 已指向当前 zGIS 桥接程序，无需重复写入。|Claude Desktop already points to the current zGIS bridge binary.
+已备份旧配置并迁移 Claude Desktop 的 zGIS MCP，请彻底退出系统托盘后重启。|Backed up old config and migrated Claude Desktop zGIS MCP. Quit from the system tray and relaunch.
+已写入 Claude Desktop 配置，请彻底退出系统托盘后重启。|Wrote Claude Desktop config. Quit from the system tray and relaunch.
+未检测到 claude CLI 及 ~/.claude.json。|Neither claude CLI nor ~/.claude.json was detected.
+已检测到 Claude Code CLI（{0}），尚未配置 zGIS MCP。|Claude Code CLI ({0}) detected; zGIS MCP is not configured yet.
+{0}（未在 PATH 中找到 claude CLI，将直接安全更新 ~/.claude.json）|{0} (claude CLI not found in PATH; ~/.claude.json will be updated safely)
+已备份 ~/.claude.json 并通过 claude CLI 将旧版 zGIS MCP 迁移为 stdio 桥接。|Backed up ~/.claude.json and migrated legacy zGIS MCP to stdio bridge via claude CLI.
+已通过 claude CLI 将 zGIS MCP 注册到用户级配置。|Registered zGIS MCP in user scope via claude CLI.
+~/.claude.json 已指向当前 zGIS 桥接程序，无需重复写入。|~/.claude.json already points to the current zGIS bridge binary.
+未检测到 claude CLI，已备份并安全更新 ~/.claude.json（也可手动执行：{0}）。|claude CLI not found; backed up and updated ~/.claude.json safely (or run manually: {0}).
+无法启动 claude CLI（{0}）：{1}|Cannot launch claude CLI ({0}): {1}
+claude CLI 执行失败（退出码：{0}）|claude CLI failed (exit code: {0})
+claude CLI 执行失败（退出码：{0}）：{1}|claude CLI failed (exit code: {0}): {1}
+claude CLI 执行超时|claude CLI timed out
+等待 claude CLI 结束失败：{0}|Failed waiting for claude CLI to exit: {0}
+CLI 参数包含不安全控制字符或引号|CLI argument contains unsafe control characters or quotes
+无法读取配置文件元数据：{0}|Cannot read config file metadata: {0}
+配置文件超过 16 MiB 上限，已拒绝解析|Config file exceeds the 16 MiB limit and was rejected
+无法读取配置文件：{0}|Cannot read config file: {0}
+配置文件不是有效的 UTF-8 编码|Config file is not valid UTF-8
+配置文件为空，不是合法 JSON 对象|Config file is empty and not a valid JSON object
+JSON 语法损坏：{0}|Corrupt JSON syntax: {0}
+JSON 根节点必须是对象|JSON root must be an object
+已检测到 {0}，尚未配置 zGIS MCP。|{0} detected; zGIS MCP is not configured yet.
+配置文件中的 mcpServers 字段不是 JSON 对象。|The mcpServers field in config is not a JSON object.
+mcpServers.zgis 不是对象结构，已拒绝覆盖。|mcpServers.zgis is not an object; overwrite refused.
+检测到旧版 zGIS HTTP / headersHelper 配置，一键配置将先备份并迁移为 stdio 桥接。|Legacy zGIS HTTP / headersHelper config detected; one-click setup will back it up and migrate to the stdio bridge.
+已指向稳定 zGIS stdio 桥接程序。|Pointing to the stable zGIS stdio bridge binary.
+已配置 zGIS stdio 桥接（当前路径：{0}），可重新配置同步到最新路径。|zGIS stdio bridge is configured (current path: {0}); reconfigure to sync to the latest path.
+已存在非 zGIS 托管的同名 mcpServers.zgis 配置，为避免覆盖已禁用自动写入。|Unmanaged mcpServers.zgis entry exists; automatic write is disabled to avoid overwriting.
+mcpServers 字段不是 JSON 对象，已拒绝写入|The mcpServers field is not a JSON object; write refused.
+无法访问 mcpServers 对象|Cannot access mcpServers object
+序列化 JSON 配置失败：{0}|Failed to serialize JSON config: {0}
+无法创建配置目录：{0}|Cannot create config directory: {0}
+无法解析配置文件名|Cannot resolve config filename
+备份前读取原配置失败：{0}|Failed to read original config before backup: {0}
+无法创建备份文件 {0}：{1}|Cannot create backup file {0}: {1}
+写入备份文件失败：{0}|Failed to write backup file: {0}
+刷盘备份文件失败：{0}|Failed to flush backup file: {0}
+无法创建临时文件：{0}|Cannot create temporary file: {0}
+写入临时文件失败：{0}|Failed to write temporary file: {0}
+刷盘临时文件失败：{0}|Failed to flush temporary file: {0}
+未找到桥接程序：{0}|Bridge binary not found: {0}
+无法启动桥接子进程：{0}|Cannot launch bridge child process: {0}
+无法连接桥接进程标准输入|Cannot connect to bridge process stdin
+无法连接桥接进程标准输出|Cannot connect to bridge process stdout
+发送 initialize 失败：{0}|Failed to send initialize: {0}
+initialize 返回错误：{0}|initialize returned an error: {0}
+发送 notifications/initialized 失败：{0}|Failed to send notifications/initialized: {0}
+发送 tools/list 失败：{0}|Failed to send tools/list: {0}
+tools/list 返回错误：{0}|tools/list returned an error: {0}
+发送 tools/call({0}) 失败：{1}|Failed to send tools/call({0}): {1}
+发送 tools/call(list_layers) 失败：{0}|Failed to send tools/call(list_layers): {0}
+tools/call 返回错误：{0}|tools/call returned an error: {0}
+工具调用返回错误|Tool call returned an error
+桥接握手与工具自检通过（工具数：{0}，耗时 {1} ms）|Bridge handshake and tool check passed ({0} tools, {1} ms)
+等待桥接程序响应超时|Timed out waiting for bridge response
+读取桥接程序输出失败：{0}|Failed to read bridge output: {0}
+桥接程序在返回响应前提前退出|Bridge process exited before returning a response
+桥接程序返回了非 JSON-RPC 文本：{0}|Bridge returned non-JSON-RPC output: {0}
+未知 JSON-RPC 错误|Unknown JSON-RPC error
+Bearer [已脱敏]|Bearer [redacted]
+查询客户端配置状态失败：{0}|Failed to inspect client configuration status: {0}
+配置客户端失败：{0}|Failed to configure client: {0}
+执行桥接握手自检失败：{0}|Failed to run bridge handshake test: {0}
+同步桥接程序失败：{0}|Failed to sync bridge binary: {0}
 `.trim().split('\n').map((line) => {
   const separator = line.indexOf('|');
   return [line.slice(0, separator), line.slice(separator + 1)];

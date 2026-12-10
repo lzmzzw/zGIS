@@ -17,6 +17,8 @@ mod spatial;
 mod processing;
 mod analysis_runtime;
 mod gis_mcp;
+mod mcp_v2;
+mod mcp_onboarding;
 mod mcp_credentials;
 mod vector_files;
 mod preferences;
@@ -893,6 +895,10 @@ pub fn run() {
             // 完成启动尝试后再显示前端；失败详情由设置页状态呈现，不阻止地图工作区。
             let mcp = app.state::<gis_mcp::GisMcp>().inner().clone();
             let _ = tauri::async_runtime::block_on(mcp.enable());
+            let app_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = mcp_onboarding::gis_mcp_sync_bridge(app_handle).await;
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -903,12 +909,17 @@ pub fn run() {
             processing::gis_run_analysis,
             processing::gis_cancel_analysis,
             gis_mcp::gis_mcp_status,
+            gis_mcp::gis_mcp_set_mode,
             gis_mcp::gis_mcp_tool_catalog,
             gis_mcp::gis_mcp_set_enabled,
             gis_mcp::gis_workspace_sync,
             gis_mcp::gis_results_drain,
             gis_mcp::gis_results_ack,
             gis_mcp::gis_mcp_audit,
+            mcp_onboarding::gis_mcp_onboarding_status,
+            mcp_onboarding::gis_mcp_configure_client,
+            mcp_onboarding::gis_mcp_test_bridge,
+            mcp_onboarding::gis_mcp_sync_bridge,
             codex_agent::agent_open,
             codex_agent::agent_current,
             codex_agent::agent_read,

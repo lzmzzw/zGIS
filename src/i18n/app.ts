@@ -221,5 +221,18 @@ const messages: Record<string, string> = {
   "暂无底图服务": "No basemap services", "已移除 ": "Removed ", "MCP 仅在桌面版中提供。": "MCP is available in the desktop application.",
   "语言": "Language", "界面语言": "Interface language",
   "字段名称": "Field name", "字段类型": "Field type",
+  "未检测到": "Not detected", "未配置": "Not configured", "已配置": "Configured",
+  "可升级旧版": "Legacy config", "存在冲突": "Conflict", "配置异常": "Invalid config",
+  "升级迁移": "Upgrade config", "重新配置": "Reconfigure", "一键配置": "One-click setup",
+  "测试桥接连接": "Test bridge", "桥接程序": "Bridge binary", "工具模式": "Tool mode",
+  "精简自适应（默认，8 核心工具 + 中文检索）": "Adaptive compact (default, 8 core tools + bilingual search)",
+  "完整兼容（全量 33 工具）": "Full compatibility (all 33 tools)",
+  "桥接握手正常": "Bridge handshake succeeded", "桥接握手失败": "Bridge handshake failed",
+  "耗时 {0} ms · 工具 {1} 个 · 版本 {2}": "{0} ms · {1} tools · rev {2}",
+  "一键配置 AI 客户端": "One-click AI client setup",
+  "写入独立 stdio 桥接，不写死端口与令牌，修改前自动留 .bak 备份": "Configures the standalone stdio bridge without hardcoding ports or tokens; backs up existing files to .bak.",
+  "插件已托管": "Plugin managed",
+  "{0}（已备份原配置）": "{0} (backup saved)",
+  "高级与旧版 HTTP 连接配置": "Advanced & legacy HTTP configuration",
 };
 export default messages;

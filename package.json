@@ -19,6 +19,7 @@
     "build:desktop": "tauri build -- --locked",
     "gdal:prepare": "node scripts/prepare-gdal.mjs",
     "gdal:verify": "node scripts/verify-gdal-runtime.mjs",
+    "mcp-bridge:build": "node scripts/build-mcp-bridge.mjs",
     "gdb:wasm:build": "node scripts/build-gdb-wasm.mjs",
     "gdb:wasm:check": "node scripts/build-gdb-wasm.mjs --check",
     "test:web": "playwright test --config playwright.web.config.ts",

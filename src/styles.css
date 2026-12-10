@@ -1606,6 +1606,113 @@ textarea {
   height: var(--control-height);
   white-space: nowrap;
 }
+.mcp-mode-switch {
+  display: grid;
+  gap: 6px;
+}
+.mcp-mode-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+.mcp-health-ok,
+.mcp-health-fail,
+.mcp-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  font-size: var(--font-size-sm);
+  margin: 0;
+}
+.mcp-health-ok,
+.mcp-notice {
+  background: var(--surface);
+  color: var(--text);
+}
+.mcp-health-fail {
+  background: var(--danger-fill);
+  color: var(--danger);
+  border-color: transparent;
+}
+.mcp-clients-section {
+  display: grid;
+  gap: 10px;
+}
+.mcp-clients-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px 12px;
+}
+.mcp-clients-header > span {
+  color: var(--muted);
+  font-size: var(--font-size-sm);
+}
+.mcp-client-list {
+  display: grid;
+  gap: 8px;
+}
+.mcp-client-card {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+}
+.mcp-client-main {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+.mcp-client-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.mcp-client-badge {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+.mcp-badge-configured {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.mcp-badge-legacy {
+  color: var(--text);
+}
+.mcp-badge-conflict,
+.mcp-badge-error {
+  color: var(--danger);
+  border-color: var(--danger);
+}
+.mcp-client-path {
+  font-size: var(--font-size-sm);
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.mcp-client-detail,
+.mcp-client-hint {
+  margin: 0;
+  font-size: var(--font-size-sm);
+  color: var(--muted);
+}
+.mcp-client-actions {
+  flex-shrink: 0;
+}
 .settings-disclosure {
   margin: 0;
   padding: 0;

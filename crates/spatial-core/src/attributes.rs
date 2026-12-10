@@ -9,32 +9,27 @@ const CONDITION_ERROR: &str = "属性条件格式无效";
 const NUMBER_ERROR: &str = "属性比较仅支持有限数值";
 const TYPE_ERROR: &str = "属性字段类型不适用于此比较";
 
-/// 根节点深度为 1；展开到固定深度，宿主无须解析递归 $ref。
+/// 紧凑条件 Schema；递归深度（4层）、叶子上限（32）与 IN 上限（100）由 `Condition::parse` 严格校验。
 pub(crate) fn condition_schema() -> Value {
-    fn node(depth: usize) -> Value {
-        let scalar = json!({"oneOf":[{"type":"string"},{"type":"number"},{"type":"boolean"}]});
-        let field = json!({"type":"string","minLength":1,"maxLength":256});
-        let mut variants = vec![
-            json!({"type":"object","properties":{"field":field,"op":{"type":"string","enum":["eq","ne"]},"value":scalar},"required":["field","op","value"],"additionalProperties":false}),
-            json!({"type":"object","properties":{"field":field,"op":{"type":"string","enum":["gt","gte","lt","lte"]},"value":{"type":"number"}},"required":["field","op","value"],"additionalProperties":false}),
-            json!({"type":"object","properties":{"field":field,"op":{"type":"string","enum":["contains"]},"value":{"type":"string"}},"required":["field","op","value"],"additionalProperties":false}),
-            json!({"type":"object","properties":{"field":field,"op":{"type":"string","enum":["in"]},"value":{"type":"array","items":scalar,"minItems":1,"maxItems":MAX_IN}},"required":["field","op","value"],"additionalProperties":false}),
-            json!({"type":"object","properties":{"field":field,"op":{"type":"string","enum":["is_null","is_missing"]}},"required":["field","op"],"additionalProperties":false}),
-        ];
-        if depth < MAX_DEPTH {
-            let child = node(depth + 1);
-            for key in ["all", "any"] {
-                let mut properties = json!({});
-                properties[key] =
-                    json!({"type":"array","items":child,"minItems":1,"maxItems":MAX_LEAVES});
-                variants.push(json!({"type":"object","properties":properties,"required":[key],"additionalProperties":false}));
-            }
-        }
-        json!({"oneOf":variants})
-    }
-    let mut schema = node(1);
-    schema["description"] = json!("区分大小写；不转换类型；root深度1，最多4层、32个叶子、IN100项。null/missing不参与普通比较。");
-    schema
+    let scalar = json!({"type":["string","number","boolean"]});
+    json!({
+        "type": "object",
+        "description": "结构化属性条件（区分大小写、不转换类型；root 深度 1，最多 4 层、32 个叶子、IN 100 项；null/missing 不参与普通比较）。二选一：逻辑组（all 或 any 单个键，1..32 项子条件）或叶子（field、op、可选 value；eq/ne 支持 string/number/boolean，gt/gte/lt/lte 支持 number，contains 支持 string，in 支持标量数组，is_null/is_missing 禁止传 value）。",
+        "properties": {
+            "field": {"type":"string","minLength":1,"maxLength":256,"description":"属性字段名（叶子节点必填）"},
+            "op": {"type":"string","enum":["eq","ne","gt","gte","lt","lte","in","contains","is_null","is_missing"],"description":"比较运算符（叶子节点必填）"},
+            "value": {
+                "description": "比较值（is_null/is_missing 禁止提供；in 为标量数组）",
+                "oneOf": [
+                    scalar,
+                    {"type":"array","items":scalar,"minItems":1,"maxItems":MAX_IN}
+                ]
+            },
+            "all": {"type":"array","minItems":1,"maxItems":MAX_LEAVES,"items":{"type":"object"},"description":"AND 逻辑组（与 any/field/op/value 互斥，子项同本结构）"},
+            "any": {"type":"array","minItems":1,"maxItems":MAX_LEAVES,"items":{"type":"object"},"description":"OR 逻辑组（与 all/field/op/value 互斥，子项同本结构）"}
+        },
+        "additionalProperties": false
+    })
 }
 
 #[derive(Clone, Copy)]
