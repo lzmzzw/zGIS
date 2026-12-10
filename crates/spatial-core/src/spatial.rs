@@ -26,16 +26,14 @@ thread_local! {
     static FORCE_SEQUENTIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 fn use_parallel(len: usize) -> bool {
-    if len < PAR_THRESHOLD {
-        return false;
-    }
-    #[cfg(test)]
-    if FORCE_SEQUENTIAL.with(std::cell::Cell::get) {
-        return false;
-    }
-    true
+    len >= PAR_THRESHOLD && !FORCE_SEQUENTIAL.with(std::cell::Cell::get)
+}
+
+#[cfg(all(not(test), not(target_arch = "wasm32")))]
+fn use_parallel(len: usize) -> bool {
+    len >= PAR_THRESHOLD
 }
 
 #[cfg(not(target_arch = "wasm32"))]
