@@ -4,11 +4,11 @@ GitHub Actions 的检查、构建和发布流程见 [发布说明](docs/release.
 
 支持中文和 English：桌面版在「设置 → 外观 → 语言」配置，Web 版在页面顶部配置，选择会被记住。切换保留图层和编辑状态，使用及维护规则见[中英双语](docs/i18n.md)。
 
-Windows / macOS ARM64 轻量地理数据查看与编辑器，同时提供纯静态 Web 文件图层查看与分析版，使用 Tauri 2、React、OpenLayers 与 Rust。当前源码版本为 0.4.2。GDB 使用裁剪的 GDAL/PROJ 运行时：桌面随包分发，Web 首次使用时下载并缓存，不需要安装 Python。变更见 [0.4.2 说明](docs/releases/0.4.2.md)、[0.4.0 说明](docs/releases/0.4.0.md)、[0.3.9 说明](docs/releases/0.3.9.md)、[0.3.8 说明](docs/releases/0.3.8.md)、[0.3.7 说明](docs/releases/0.3.7.md)、[0.3.6 说明](docs/releases/0.3.6.md)、[0.3.5 说明](docs/releases/0.3.5.md)、[0.3.4 说明](docs/releases/0.3.4.md)、[0.3.3 说明](docs/releases/0.3.3.md)、[0.3.2 说明](docs/releases/0.3.2.md) 和 [0.2.0 说明](docs/releases/0.2.0.md)，模块职责与维护边界见 [代码结构](docs/architecture.md)。
+Windows / macOS ARM64 轻量地理数据查看与编辑器，同时提供纯静态 Web 文件图层查看与分析版，使用 Tauri 2、React、OpenLayers 与 Rust。当前源码版本为 0.5.0。GDB 使用裁剪的 GDAL/PROJ 运行时：桌面随包分发，Web 首次使用时下载并缓存，不需要安装 Python。变更见 [0.5.0 说明](docs/releases/0.5.0.md)、[0.4.2 说明](docs/releases/0.4.2.md)、[0.4.0 说明](docs/releases/0.4.0.md)、[0.3.9 说明](docs/releases/0.3.9.md)、[0.3.8 说明](docs/releases/0.3.8.md)、[0.3.7 说明](docs/releases/0.3.7.md)、[0.3.6 说明](docs/releases/0.3.6.md)、[0.3.5 说明](docs/releases/0.3.5.md)、[0.3.4 说明](docs/releases/0.3.4.md)、[0.3.3 说明](docs/releases/0.3.3.md)、[0.3.2 说明](docs/releases/0.3.2.md) 和 [0.2.0 说明](docs/releases/0.2.0.md)，模块职责与维护边界见 [代码结构](docs/architecture.md)。
 
 ## Web 版
 
-Web 版提供本地 GeoJSON、CSV、SHP ZIP 和只读 GDB 图层显示、OpenStreetMap 街道底图、属性查看、基础几何编辑与 25 项客户端矢量分析与统计。文件不上传，编辑及分析结果以副本下载；不包含数据库、AI 或 MCP。构建 `pnpm build:web` 输出 `dist-web/`，静态托管即可运行；完整使用、部署和验证见 [Web 说明](docs/web.md)。
+Web 版提供本地 GeoJSON、CSV、SHP ZIP 和只读 GDB 图层显示、OpenStreetMap 街道底图、属性查看、基础几何编辑与 27 项客户端矢量分析与统计。文件不上传，编辑及分析结果以副本下载；不包含数据库、AI 或 MCP。构建 `pnpm build:web` 输出 `dist-web/`，静态托管即可运行；完整使用、部署和验证见 [Web 说明](docs/web.md)。
 
 ## 桌面功能
 
@@ -20,11 +20,11 @@ Web 版提供本地 GeoJSON、CSV、SHP ZIP 和只读 GDB 图层显示、OpenStr
 - PostGIS 连接、元数据发现、geometry / WKT 文本读取、有主键图层事务编辑、冲突检测和新表导入。
 - 默认 OpenStreetMap；自定义 HTTP(S) XYZ 底图服务、逐服务显示管理与无底图模式。
 - 自动保存工作区与编辑草稿、保存后退出编辑、应用关闭询问和异常退出恢复、文件外部修改冲突保护。
-- 应用内空间分析工具箱，25 项矢量叠加、空间关系、几何转换和质量统计工具；分类树搜索与独立结果图层。操作与计算边界见 [工具箱说明](docs/processing-toolbox.md)。桌面 Agent 侧栏可选择 Codex CLI 或 Claude Code CLI，两者都通过本机 MCP 使用同一套空间分析工具。操作见 [MCP 与 Agent 侧栏](docs/spatial-mcp.md)。
+- 应用内空间分析工具箱，27 项矢量叠加、空间关系、几何转换和质量统计工具；分类树搜索与独立结果图层。操作与计算边界见 [工具箱说明](docs/processing-toolbox.md)。桌面 Agent 侧栏可选择 Codex CLI 或 Claude Code CLI，两者都通过本机 MCP 使用同一套空间分析工具，并支持通过独立 `zgis-mcp` 桥接一键接入 Codex、Claude Code、Antigravity 与 Claude Desktop。操作见 [MCP 与 Agent 侧栏](docs/spatial-mcp.md)。
 
 ## 运行与安装
 
-0.4.2 Windows 安装包名称为 `zGIS_0.4.2_x64-setup.exe`，本地构建位于 `src-tauri/target/release/bundle/nsis/`；正式发布入口为 [GitHub Releases](https://github.com/lzmzzw/zGIS/releases)。当前用户安装默认目录为 `%LOCALAPPDATA%\zGIS`，启动文件为 `zgis.exe`；可从开始菜单启动。卸载使用 Windows 应用管理或安装目录的 `uninstall.exe`。macOS ARM64 提供 DMG 和 app 压缩包，将 `zGIS.app` 放到 `/Applications` 后启动；构建及签名限制见 [发布说明](docs/release.md)。
+0.5.0 Windows 安装包名称为 `zGIS_0.5.0_x64-setup.exe`，本地构建位于 `src-tauri/target/release/bundle/nsis/`；正式发布入口为 [GitHub Releases](https://github.com/lzmzzw/zGIS/releases)。当前用户安装默认目录为 `%LOCALAPPDATA%\zGIS`，启动文件为 `zgis.exe`；可从开始菜单启动。卸载使用 Windows 应用管理或安装目录的 `uninstall.exe`。macOS ARM64 提供 DMG 和 app 压缩包，将 `zGIS.app` 放到 `/Applications` 后启动；构建及签名限制见 [发布说明](docs/release.md)。
 
 MCP 默认随应用启动，固定本机地址与令牌；外部文件直接按路径读取，访问权限由调用 Agent 判断。Codex 接入方法见 [空间分析说明](docs/spatial-mcp.md)。
 
