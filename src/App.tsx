@@ -1,4 +1,3 @@
-import { explainAnalysisResult, analysisLayerNotes, restoreAnalysisSourceIds } from "./analysisResult";
 import { t, useLocale } from "./i18n";
 import {
   assertDatabaseUnchanged,
@@ -22,7 +21,6 @@ import {
   type WalEntry,
 } from "./recoveryWriter";
 import type { TextContent } from "./textContent";
-import { useAttributeSearch } from "./useAttributeSearch";
 import { MAX_FILE_BYTES } from "./fileLimits";
 import HeaderMenu from "./HeaderMenu";
 import {
@@ -67,6 +65,7 @@ import {
   LogOut,
 } from "lucide-react";
 import BasemapControl from "./BasemapControl";
+import type { BasemapService } from "./basemaps";
 import ContextMenu, {
   type ContextMenuAnchor,
   type ContextMenuItem,
@@ -96,6 +95,9 @@ import {
   normalizeGeoFeatures,
   stringify,
 } from "./components/AppPrimitives";
+import { ConfirmDialog } from "./components/ConfirmDialog";
+import { useAnalysisRunner } from "./hooks/useAnalysisRunner";
+import { useAttributeTable } from "./hooks/useAttributeTable";
 import { useWindowChrome } from "./hooks/useWindowChrome";
 import { useBasemapConfig } from "./hooks/useBasemapConfig";
 import { useMcpSync } from "./hooks/useMcpSync";
@@ -109,14 +111,8 @@ const LayerInspector = lazy(() =>
 import type { LayerDisplayPatch } from "./LayerInspector";
 const CommandPalette = lazy(() => import("./CommandPalette"));
 import { createUiCommands } from "./uiCommands";
-import { captureAnalysisLocation, type AnalysisFocus } from "./analysisLocation";
 const loadProcessingToolbox = () => import("./ProcessingToolbox");
 const ProcessingToolbox = lazy(loadProcessingToolbox);
-import type {
-  ProcessingRequest,
-  ProcessingOutcome,
-} from "./ProcessingToolbox";
-import { getAnalysisToolMeta } from "./analysisToolMeta";
 import MapView, { type Tool, type DrawDraft } from "./MapView";
 import { ImportPanel, ExportPanel } from "./FilePanels";
 import { LoadPanel } from "./DatabasePanels";
@@ -196,6 +192,8 @@ interface History {
   pastSchemas?: DocumentLayer["schemaChanges"][];
   futureSchemas?: DocumentLayer["schemaChanges"][];
 }
+const EMPTY_SERVICES: BasemapService[] = [];
+
 export default function App() {
   const { locale } = useLocale();
   const [error, setError] = useState("");
@@ -225,8 +223,7 @@ export default function App() {
   const [gestureActive, setGestureActive] = useState(false);
   const [cancelNonce, setCancelNonce] = useState(0);
   const [busyKind, setBusyKind] = useState<"parse" | "analysis" | null>(null);
-  const analysisJob = useRef<string | null>(null);
-  const [cancelling, setCancelling] = useState(false);
+  const [parseCancelling, setParseCancelling] = useState(false);
   const [undoNodeNonce, setUndoNodeNonce] = useState(0);
   const restoringSession = useRef<WorkspaceEditSession | undefined>(undefined);
   const restoringPanel = useRef<WorkspaceEditSession["panelDraft"]>(undefined);
@@ -394,10 +391,6 @@ export default function App() {
     null,
   );
   const [featureFitNonce, setFeatureFitNonce] = useState(0);
-  const [analysisFocus, setAnalysisFocus] = useState<AnalysisFocus>();
-  useEffect(() => {
-    if (!toolboxOpen || editingLayerId) setAnalysisFocus(undefined);
-  }, [toolboxOpen, editingLayerId]);
   const [finishNonce, setFinishNonce] = useState(0);
   const [nodeCount, setNodeCount] = useState(0);
   const [fitNonce, setFitNonce] = useState(0);
@@ -443,9 +436,6 @@ export default function App() {
   const [exportMode, setExportMode] = useState("geojson");
   const [exportCrs, setExportCrs] = useState("EPSG:4326");
   const [exportFilename, setExportFilename] = useState("");
-  const [search, setSearch] = useState("");
-  const [searchQuery, setSearchQuery] = useState("");
-  const [page, setPage] = useState(0);
   const [tableLocateNonce, setTableLocateNonce] = useState(0);
   const [tableOpen, setTableOpen] = useState(false);
   const [propertyText, setPropertyText] = useState("{}");
@@ -540,6 +530,74 @@ export default function App() {
     () => layers.find((layer) => layer.id === activeId),
     [layers, activeId],
   );
+  const {
+    search,
+    setSearch,
+    setSearchImmediate,
+    debouncedSearch: searchQuery,
+    filtered,
+    searching,
+    page,
+    effectivePage,
+    setPage,
+    pageSize,
+    totalPages,
+    pagedRows: shown,
+  } = useAttributeTable({
+    features: active?.features,
+    layerId: activeId,
+    resetSearchOnLayerChange: true,
+  });
+  const {
+    analysisFocus,
+    setAnalysisFocus,
+    cancelling: analysisCancelling,
+    run: runToolboxAnalysis,
+    cancelActive: cancelAnalysisJob,
+  } = useAnalysisRunner({
+    getLayers: () => currentLayers.current,
+    activeLayerId: activeId,
+    selectedFeatureId: selectedId,
+    toolboxOpen,
+    editingLayerId,
+    validateBeforeRun: () => {
+      if (!desktop) throw new Error("空间分析需要桌面版，请在 zGIS 应用中运行");
+      if (busyRef.current || exitPending.current || !recoveryReady)
+        throw new Error("请等待当前操作完成后再运行分析");
+      if (editingLayerId || cellDraft || drawDraft || gestureActive || modal)
+        throw new Error("请先完成当前操作并保存退出编辑，再运行空间分析");
+    },
+    execute: async (request, input, target, jobId, source) => {
+      if (desktop && !request.selectedOnly && input === source.features) {
+        await waitForMcpSync();
+        if (isMcpSynced()) {
+          try {
+            return await api.runAnalysisById(request.operation, request.parameters, source.id, target?.id, jobId);
+          } catch (reason) {
+            if (!errorText(reason).includes("LAYER_NOT_SYNCED")) throw reason;
+          }
+        }
+      }
+      return api.runAnalysis(request.operation, request.parameters, input, target?.features, jobId);
+    },
+    cancel: (jobId) => api.cancelAnalysis(jobId),
+    onOutputLayer: (layer) => {
+      addLayers([layer]);
+      setLayersOpen(true);
+    },
+    onBusyChange: (activeBusy) => {
+      busyRef.current = activeBusy;
+      setBusy(activeBusy);
+      setBusyKind(activeBusy ? "analysis" : null);
+    },
+    onStatus: setStatus,
+    onError: setError,
+    messages: {
+      outputWarning: (label) =>
+        `${label}结果；输入为当前已加载要素的独立副本，核对后可保存或导出。`,
+    },
+  });
+  const isCancelling = parseCancelling || analysisCancelling;
   const activeIdRef = useRef(activeId);
   activeIdRef.current = activeId;
   const selectedIdRef = useRef(selectedId);
@@ -1402,10 +1460,9 @@ export default function App() {
     centerImmediately.current = locateInTable;
     setSelectedId(id);
     if (id && locateInTable) {
-      setSearch("");
       // Map/record navigation must locate against the unfiltered data in the
       // same render, rather than wait for the text-input debounce to expire.
-      setSearchQuery("");
+      setSearchImmediate("");
       setTableOpen(true);
       setTableLocateNonce((n) => n + 1);
     }
@@ -1959,8 +2016,6 @@ export default function App() {
     return () => window.removeEventListener("beforeunload", handler);
   }, [editingLayerId, cellDraft]);
   useEffect(() => {
-    setPage(0);
-    setSearch("");
     setSelectedId(undefined);
     setTool("select");
     setEditingLayerId(undefined);
@@ -2049,143 +2104,6 @@ export default function App() {
       setBusy(false);
     }
   }
-  async function runToolboxAnalysis(
-    request: ProcessingRequest,
-  ): Promise<ProcessingOutcome> {
-    if (!desktop) throw new Error("空间分析需要桌面版，请在 zGIS 应用中运行");
-    if (busyRef.current || exitPending.current || !recoveryReady)
-      throw new Error("请等待当前操作完成后再运行分析");
-    if (editingLayerId || cellDraft || drawDraft || gestureActive || modal)
-      throw new Error("请先完成当前操作并保存退出编辑，再运行空间分析");
-    const definition = getAnalysisToolMeta(request.operation);
-    if (!definition) throw new Error("未知分析工具");
-    const source = currentLayers.current.find(
-      (layer) => layer.id === request.sourceId,
-    );
-    const target = request.targetId
-      ? currentLayers.current.find((layer) => layer.id === request.targetId)
-      : undefined;
-    if (!source || (request.targetId && !target))
-      throw new Error("输入图层已移除，请重新选择");
-    const input = request.selectedOnly
-      ? source.id === activeId && selectedId
-        ? source.features.filter((feature) => feature.id === selectedId)
-        : []
-      : source.features;
-    if (!input.length) throw new Error("输入范围没有要素，请重新选择");
-    const name = request.outputName.trim();
-    if (!definition.report && (!name || name.length > 100))
-      throw new Error("结果图层名称须为 1–100 个字符");
-    busyRef.current = true;
-    setBusy(true);
-    const jobId = crypto.randomUUID();
-    analysisJob.current = jobId;
-    setBusyKind("analysis");
-    const start = performance.now();
-    setStatus(`正在运行${definition.label}…`);
-    try {
-      const useHandle =
-        desktop && !request.selectedOnly && input === source.features;
-      let raw: unknown;
-      if (useHandle) {
-        await waitForMcpSync();
-        if (isMcpSynced()) {
-          try {
-            raw = await api.runAnalysisById(
-              request.operation,
-              request.parameters,
-              source.id,
-              target?.id,
-              jobId,
-            );
-          } catch (reason) {
-            if (!errorText(reason).includes("LAYER_NOT_SYNCED")) throw reason;
-            raw = await api.runAnalysis(
-              request.operation,
-              request.parameters,
-              input,
-              target?.features,
-              jobId,
-            );
-          }
-        } else {
-          raw = await api.runAnalysis(
-            request.operation,
-            request.parameters,
-            input,
-            target?.features,
-            jobId,
-          );
-        }
-      } else {
-        raw = await api.runAnalysis(
-          request.operation,
-          request.parameters,
-          input,
-          target?.features,
-          jobId,
-        );
-      }
-      if (!raw || typeof raw !== "object" || Array.isArray(raw))
-        throw new Error("分析结果结构无效");
-      const result = raw as Record<string, unknown>;
-      const explanation = explainAnalysisResult(result, {
-        ...request, inputCount: input.length, targetCount: target?.features.length,
-      });
-      if (
-        result.type === "FeatureCollection" &&
-        Array.isArray(result.features)
-      ) {
-        const restored = restoreAnalysisSourceIds(
-          request.operation,
-          result,
-          input,
-        );
-        const features = normalizeGeoFeatures(restored.features);
-        const layer = makeLayer(
-          /\.geojson$/i.test(name) ? name : `${name}.geojson`,
-          features,
-          "geojson",
-          {
-            displayName: name,
-            dirty: true,
-            warnings: [
-              ...analysisLayerNotes(explanation),
-              `${definition.label}结果；输入为当前已加载要素的独立副本，核对后可保存或导出。`,
-            ],
-          },
-        );
-        addLayers([layer]);
-        setLayersOpen(true);
-        setStatus(`${definition.label}完成：${features.length} 个结果要素`);
-        return {
-          explanation,
-          featureCount: features.length,
-          layerId: layer.id,
-          layerName: name,
-          durationMs: performance.now() - start,
-        };
-      }
-      if (!definition.report)
-        throw new Error("分析未返回矢量结果");
-      setStatus(`${definition.label}完成`);
-      return { report: result, explanation, location: request.operation === "topology_check" ? captureAnalysisLocation(source, input) : undefined, durationMs: performance.now() - start };
-    } catch (reason) {
-      setStatus(
-        errorText(reason).includes("取消") ||
-          errorText(reason).includes("CANCEL")
-          ? `${definition.label}已取消`
-          : `${definition.label}失败`,
-      );
-      throw reason;
-    } finally {
-      analysisJob.current = null;
-      setBusyKind(null);
-      setCancelling(false);
-      busyRef.current = false;
-      setBusy(false);
-    }
-  }
   function toggleToolbox() {
     if (busyRef.current) return;
     setToolboxMounted(true);
@@ -2238,7 +2156,7 @@ export default function App() {
         throw reason;
       } finally {
         setBusyKind(null);
-        setCancelling(false);
+        setParseCancelling(false);
       }
       addLayers(result);
       setPendingFiles([]);
@@ -3761,21 +3679,6 @@ export default function App() {
       />
     );
   }
-  useEffect(() => {
-    const timer = setTimeout(() => setSearchQuery(search), 120);
-    return () => clearTimeout(timer);
-  }, [search]);
-  const { filtered, searching } = useAttributeSearch(active?.features, searchQuery);
-  const pageSize = 100;
-  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
-  const effectivePage = searching ? page : Math.min(page, totalPages - 1);
-  const shown = filtered.slice(
-    effectivePage * pageSize,
-    (effectivePage + 1) * pageSize,
-  );
-  useEffect(() => {
-    if (!searching && page !== effectivePage) setPage(effectivePage);
-  }, [page, effectivePage, searching]);
   const selectedRow = useRef<HTMLTableRowElement>(null);
   useLayoutEffect(() => {
     document
@@ -3973,6 +3876,37 @@ export default function App() {
   const sketching =
     tool === "Point" || tool === "LineString" || tool === "Polygon";
   const inspectorLayer = layers.find(layer => layer.id === inspector?.layerId);
+  const mapCallbacksRef = useRef({ selectFeature, onGeometry, tool, busy, hasCellDraft: Boolean(cellDraft), activeId });
+  mapCallbacksRef.current = { selectFeature, onGeometry, tool, busy, hasCellDraft: Boolean(cellDraft), activeId };
+  const handleMapBounds = useCallback((next: number[]) => setBounds(next), []);
+  const handleMapNodeCount = useCallback((count: number) => setNodeCount(count), []);
+  const handleMapGestureState = useCallback((activeState: boolean) => setGestureActive(activeState), []);
+  const handleMapSelect = useCallback((id?: string) => {
+    setAnalysisFocus(undefined);
+    mapCallbacksRef.current.selectFeature(id, true);
+  }, [setAnalysisFocus]);
+  const handleMapEdit = useCallback(
+    (feature: GeoFeature, insert: boolean) => mapCallbacksRef.current.onGeometry(feature, insert),
+    [],
+  );
+  const handleMapContextMenu = useCallback(
+    (value: { x: number; y: number; coordinate: number[]; featureId?: string; returnFocus: HTMLElement }) => {
+      const { tool: currentTool, busy: isBusy, hasCellDraft, activeId: currentActiveId } = mapCallbacksRef.current;
+      const sketching = currentTool === "Point" || currentTool === "LineString" || currentTool === "Polygon";
+      if (value.featureId && !isBusy && !hasCellDraft && !sketching)
+        mapCallbacksRef.current.selectFeature(value.featureId, true);
+      setContext({
+        kind: "map",
+        anchor: { x: value.x, y: value.y, returnFocus: value.returnFocus },
+        coordinate: value.coordinate,
+        layerId: currentActiveId,
+        featureId: sketching ? undefined : value.featureId,
+      });
+    },
+    [],
+  );
+  const mapServices = useMemo(() => (configReady ? services : EMPTY_SERVICES), [configReady, services]);
+
   const displayMapLayers = useMemo(() => stylePreview && inspectorLayer
     ? mapLayers.map(layer => layer.id === inspectorLayer.id ? { ...layer, ...stylePreview } : layer)
     : mapLayers, [mapLayers, stylePreview, inspectorLayer]);
@@ -5049,30 +4983,25 @@ export default function App() {
               </div>
               {busy && busyKind && (
                 <button
-                  disabled={cancelling}
+                  disabled={isCancelling}
                   className="map-cancel"
                   onClick={async () => {
-                    setCancelling(true);
-                    if (busyKind === "parse") cancelParsing();
-                    else if (analysisJob.current) {
-                      try {
-                        const accepted = await api.cancelAnalysis(
-                          analysisJob.current,
-                        );
+                    if (busyKind === "parse") {
+                      setParseCancelling(true);
+                      cancelParsing();
+                    } else {
+                      const accepted = await cancelAnalysisJob();
+                      if (typeof accepted === "boolean") {
                         setStatus(
                           accepted
                             ? "已请求取消，等待计算结束…"
                             : "分析已结束或当前任务不可取消，等待结果…",
                         );
-                        if (!accepted) setCancelling(false);
-                      } catch (reason) {
-                        setError(errorText(reason));
-                        setCancelling(false);
                       }
                     }
                   }}
                 >
-                  {cancelling
+                  {isCancelling
                     ? t("正在取消…")
                     : busyKind === "analysis"
                       ? t("取消分析")
@@ -5081,25 +5010,7 @@ export default function App() {
               )}
 
               <MapView
-                onContextMenu={(value) => {
-                  const sketching =
-                    tool === "Point" ||
-                    tool === "LineString" ||
-                    tool === "Polygon";
-                  if (value.featureId && !busy && !cellDraft && !sketching)
-                    selectFeature(value.featureId, true);
-                  setContext({
-                    kind: "map",
-                    anchor: {
-                      x: value.x,
-                      y: value.y,
-                      returnFocus: value.returnFocus,
-                    },
-                    coordinate: value.coordinate,
-                    layerId: activeId,
-                    featureId: sketching ? undefined : value.featureId,
-                  });
-                }}
+                onContextMenu={handleMapContextMenu}
                 disabled={busy || Boolean(cellDraft) || Boolean(modal)}
                 editable={editable}
                 theme={theme}
@@ -5109,26 +5020,26 @@ export default function App() {
                 undoNodeNonce={undoNodeNonce}
                 drawDraft={drawDraft}
                 onDrawDraft={setDrawDraft}
-                onGestureState={setGestureActive}
+                onGestureState={handleMapGestureState}
                 featureFitNonce={featureFitNonce}
                 analysisFocus={analysisFocus}
-                onNodeCount={setNodeCount}
+                onNodeCount={handleMapNodeCount}
                 layers={displayMapLayers}
                 activeId={activeId}
                 selectedId={selectedId}
                 tool={tool}
-                services={configReady ? services : []}
+                services={mapServices}
                 basemap={basemap}
                 basemapVisible={configReady && basemapVisible}
                 fitNonce={fitNonce}
                 viewportCommand={viewportCommand}
-                onSelect={(id) => { setAnalysisFocus(undefined); selectFeature(id, true); }}
-                onEdit={onGeometry}
+                onSelect={handleMapSelect}
+                onEdit={handleMapEdit}
                 onPosition={updatePosition}
-                onBounds={setBounds}
+                onBounds={handleMapBounds}
               />
               <BasemapControl
-                services={configReady ? services : []}
+                services={mapServices}
                 value={basemap}
                 visible={basemapVisible}
                 onChange={setBasemap}
@@ -5217,10 +5128,7 @@ export default function App() {
                         value={search}
                         aria-busy={searching}
                         disabled={Boolean(cellDraft)}
-                        onChange={(e) => {
-                          setSearch(e.target.value);
-                          setPage(0);
-                        }}
+                        onChange={(e) => setSearch(e.target.value)}
                       />
                     </div>
                     <IconButton
@@ -6444,28 +6352,24 @@ export default function App() {
           </Modal>
         )}
         {modal === "delete" && (
-          <Modal title={t("删除选中要素")} onClose={() => openModal(null)}>
-            <p>{t("删除当前选中的 1 个要素？")}</p>
-            <div className="modal-actions">
-              <button onClick={() => openModal(null)}>{t("取消")}</button>
-              <button
-                className="danger"
-                disabled={
-                  !selected ||
-                  !editable ||
-                  busy ||
-                  Boolean(cellDraft) ||
-                  Boolean(drawDraft) ||
-                  gestureActive
-                }
-                onClick={() => {
+          <ConfirmDialog
+            title={t("删除选中要素")}
+            message={t("删除当前选中的 1 个要素？")}
+            onClose={() => openModal(null)}
+            actions={[
+              { label: t("取消"), variant: "secondary", disabled: false, onClick: () => openModal(null) },
+              {
+                label: t("删除"),
+                variant: "danger",
+                disabled: !selected || !editable || busy || Boolean(cellDraft) || Boolean(drawDraft) || gestureActive,
+                onClick: () => {
                   edit(active!.features.filter((f) => f.id !== selectedId));
                   setSelectedId(undefined);
                   openModal(null);
-                }}
-              >{t("删除")}</button>
-            </div>
-          </Modal>
+                },
+              },
+            ]}
+          />
         )}
         {modal === "db-load" && dbLayers[dbIndex] && (
           <Modal
@@ -6492,49 +6396,66 @@ export default function App() {
           </Modal>
         )}
         {modal === "close" && (
-          <Modal title={t("移除未保存图层")} onClose={() => setModal(null)}>
-            <p>{t("将移除“")}{layers.find((layer) => layer.id === closingLayerId)
-                ?.displayName ??
-                layers.find((layer) => layer.id === closingLayerId)?.name}{t("”，并丢弃该图层的全部未保存修改及未完成编辑。源文件或数据库不会写入这些修改。")}</p>
-            <div className="modal-actions">
-              <button disabled={busy} onClick={() => setModal(null)}>{t("取消")}</button>
-              <button
-                className="danger"
-                disabled={busy}
-                onClick={() => void closeLayer(closingLayerId)}
-              >{t("放弃并移除")}</button>
-            </div>
-          </Modal>
+          <ConfirmDialog
+            title={t("移除未保存图层")}
+            busy={busy}
+            onClose={() => setModal(null)}
+            message={
+              <>
+                {t("将移除“")}
+                {layers.find((layer) => layer.id === closingLayerId)?.displayName ??
+                  layers.find((layer) => layer.id === closingLayerId)?.name}
+                {t("”，并丢弃该图层的全部未保存修改及未完成编辑。源文件或数据库不会写入这些修改。")}
+              </>
+            }
+            actions={[
+              { label: t("取消"), variant: "secondary", onClick: () => setModal(null) },
+              { label: t("放弃并移除"), variant: "danger", onClick: () => void closeLayer(closingLayerId) },
+            ]}
+          />
         )}
         {modal === "exit-edit" && (
-          <Modal title={t("退出编辑")} onClose={() => setModal(null)}>
-            <p>{t("当前图层有未保存的编辑，是否保存后退出？")}</p>
+          <ConfirmDialog
+            title={t("退出编辑")}
+            busy={busy}
+            onClose={() => setModal(null)}
+            message={t("当前图层有未保存的编辑，是否保存后退出？")}
+            actions={[
+              { label: t("取消"), variant: "secondary", onClick: () => setModal(null) },
+              { label: t("不保存退出"), variant: "secondary", onClick: () => void task(discardEditingChanges) },
+              {
+                label: t("保存并退出"),
+                variant: "primary",
+                disabled: busy || Boolean(cellDraft) || Boolean(drawDraft),
+                onClick: () => void save(false, true),
+              },
+            ]}
+          >
             {(cellDraft || drawDraft) && (
               <p className="form-note">{t("请先完成或取消当前草稿，再保存并退出。")}</p>
             )}
-            <div className="modal-actions">
-              <button disabled={busy} onClick={() => setModal(null)}>{t("取消")}</button>
-              <button
-                disabled={busy}
-                onClick={() => void task(discardEditingChanges)}
-              >{t("不保存退出")}</button>
-              <button
-                disabled={busy || Boolean(cellDraft) || Boolean(drawDraft)}
-                onClick={() => void save(false, true)}
-              >{t("保存并退出")}</button>
-            </div>
-          </Modal>
+          </ConfirmDialog>
         )}
         {modal === "quit" && (
-          <Modal title={t("退出 zGIS")} onClose={cancelExit}>
-            <p>{t("当前图层仍处于编辑模式。")}</p>
-            <p className="form-note">{t("退出并保留工作区会保存修改和未完成草稿，下次启动继续编辑。源文件尚未保存；需要保存源文件时，请返回编辑完成保存。")}</p>
-            <div className="modal-actions">
-              <button disabled={busy} onClick={cancelExit}>{t("返回编辑")}</button>
-              <button disabled={busy} onClick={() => void processExit()}>
-                {busy ? <LoaderCircle className="spin" /> : <Check />}{t("退出并保留工作区")}</button>
-            </div>
-          </Modal>
+          <ConfirmDialog
+            title={t("退出 zGIS")}
+            busy={busy}
+            onClose={cancelExit}
+            message={t("当前图层仍处于编辑模式。")}
+            actions={[
+              { label: t("返回编辑"), variant: "secondary", onClick: cancelExit },
+              {
+                label: t("退出并保留工作区"),
+                variant: "primary",
+                icon: busy ? <LoaderCircle className="spin" /> : <Check />,
+                onClick: () => void processExit(),
+              },
+            ]}
+          >
+            <p className="form-note">
+              {t("退出并保留工作区会保存修改和未完成草稿，下次启动继续编辑。源文件尚未保存；需要保存源文件时，请返回编辑完成保存。")}
+            </p>
+          </ConfirmDialog>
         )}
       </div>
     </ErrorContext.Provider>

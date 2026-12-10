@@ -39,34 +39,86 @@ fn use_parallel(len: usize) -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-enum ParOutcome<T> {
-    Ok(T),
-    Err(String),
+type StopSignal<'a> = Option<&'a std::sync::atomic::AtomicBool>;
+#[cfg(target_arch = "wasm32")]
+type StopSignal<'a> = Option<&'a ()>;
+
+enum ChunkErr {
+    Msg(String),
+    #[cfg(not(target_arch = "wasm32"))]
     Aborted,
+}
+impl From<String> for ChunkErr {
+    fn from(s: String) -> Self {
+        Self::Msg(s)
+    }
+}
+impl From<&str> for ChunkErr {
+    fn from(s: &str) -> Self {
+        Self::Msg(s.into())
+    }
+}
+
+fn check_step(stop: StopSignal<'_>, iter: usize) -> Result<(), ChunkErr> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(flag) = stop {
+        if iter & 63 == 0 && flag.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(ChunkErr::Aborted);
+        }
+        return Ok(());
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (stop, iter);
+    crate::checkpoint().map_err(ChunkErr::Msg)
+}
+
+fn step_pair(
+    local_pairs: &mut usize,
+    remaining_pairs: usize,
+    stop: StopSignal<'_>,
+) -> Result<(), ChunkErr> {
+    check_step(stop, *local_pairs)?;
+    *local_pairs += 1;
+    if *local_pairs > remaining_pairs {
+        return Err("实际空间候选对超过 1000000，请缩小输入范围；未返回截断结果".into());
+    }
+    Ok(())
+}
+
+fn step_work(
+    local_work: &mut usize,
+    add: usize,
+    remaining_work: usize,
+) -> Result<(), ChunkErr> {
+    *local_work = local_work.saturating_add(add);
+    if *local_work > remaining_work {
+        return Err("空间计算累计处理顶点超过 10000000；未返回截断结果".into());
+    }
+    Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn par_map_chunk<T, F>(range: std::ops::Range<usize>, f: F) -> Result<Vec<T>, String>
 where
     T: Send,
-    F: Fn(usize, &std::sync::atomic::AtomicBool) -> ParOutcome<T> + Sync,
+    F: Fn(usize, &std::sync::atomic::AtomicBool) -> Result<T, ChunkErr> + Sync,
 {
     use rayon::prelude::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     let stop = AtomicBool::new(false);
-    let outcomes: Vec<ParOutcome<T>> = range
+    let outcomes: Vec<Result<T, ChunkErr>> = range
         .into_par_iter()
         .map(|i| {
             if stop.load(Ordering::Relaxed) {
-                return ParOutcome::Aborted;
+                return Err(ChunkErr::Aborted);
             }
             match f(i, &stop) {
-                ParOutcome::Ok(v) => ParOutcome::Ok(v),
-                ParOutcome::Err(e) => {
+                Ok(v) => Ok(v),
+                Err(ChunkErr::Msg(e)) => {
                     stop.store(true, Ordering::Relaxed);
-                    ParOutcome::Err(e)
+                    Err(ChunkErr::Msg(e))
                 }
-                ParOutcome::Aborted => ParOutcome::Aborted,
+                Err(ChunkErr::Aborted) => Err(ChunkErr::Aborted),
             }
         })
         .collect();
@@ -74,21 +126,63 @@ where
     let mut saw_aborted = false;
     for outcome in outcomes {
         match outcome {
-            ParOutcome::Ok(v) => {
+            Ok(v) => {
                 if !saw_aborted {
                     results.push(v);
                 }
             }
-            ParOutcome::Err(e) => return Err(e),
-            ParOutcome::Aborted => {
-                saw_aborted = true;
-            }
+            Err(ChunkErr::Msg(e)) => return Err(e),
+            Err(ChunkErr::Aborted) => saw_aborted = true,
         }
     }
     if saw_aborted {
         return Err("几何引擎拒绝此数据，分析未完成；请先检查几何有效性".into());
     }
     Ok(results)
+}
+
+fn run_chunked<S, Ctx, T, P, F, C>(
+    len: usize,
+    state: &mut S,
+    mut prep: P,
+    f: F,
+    mut commit: C,
+) -> Result<(), String>
+where
+    Ctx: Sync,
+    T: Send,
+    P: FnMut(&mut S, std::ops::Range<usize>) -> Result<Ctx, String>,
+    F: Fn(usize, &Ctx, StopSignal<'_>) -> Result<T, ChunkErr> + Sync,
+    C: FnMut(&mut S, usize, T) -> Result<(), String>,
+{
+    #[cfg(not(target_arch = "wasm32"))]
+    if use_parallel(len) {
+        for chunk_start in (0..len).step_by(PAR_CHUNK_SIZE) {
+            let chunk_end = (chunk_start + PAR_CHUNK_SIZE).min(len);
+            crate::checkpoint()?;
+            let ctx = prep(state, chunk_start..chunk_end)?;
+            let chunk_out =
+                par_map_chunk(chunk_start..chunk_end, |i, stop| f(i, &ctx, Some(stop)))?;
+            for (offset, item) in chunk_out.into_iter().enumerate() {
+                commit(state, chunk_start + offset, item)?;
+            }
+        }
+        return Ok(());
+    }
+    for i in 0..len {
+        crate::checkpoint()?;
+        let ctx = prep(state, i..i + 1)?;
+        let item = match f(i, &ctx, None) {
+            Ok(v) => v,
+            Err(ChunkErr::Msg(e)) => return Err(e),
+            #[cfg(not(target_arch = "wasm32"))]
+            Err(ChunkErr::Aborted) => {
+                return Err("几何引擎拒绝此数据，分析未完成；请先检查几何有效性".into());
+            }
+        };
+        commit(state, i, item)?;
+    }
+    Ok(())
 }
 
 // Only overlapping envelopes consume the expensive relation/overlay budget.
@@ -112,7 +206,6 @@ impl PairBudget {
         }
         Ok(())
     }
-    #[cfg(not(target_arch = "wasm32"))]
     fn consume_many(&mut self, count: usize) -> Result<(), String> {
         crate::checkpoint()?;
         self.0 = self.0.saturating_add(count);
@@ -157,6 +250,7 @@ impl SpatialIndex {
         self.query(bounds, Some(after), budget)
     }
     // 存在性查询不需要稳定目标顺序；命中后立即停止，避免构造和排序完整候选集。
+    #[cfg(test)]
     fn any_candidate(
         &self,
         bounds: Option<geo::Rect<f64>>,
@@ -1011,34 +1105,23 @@ fn unary(
             | Operation::Simplify
             | Operation::GeometryAttributes
     );
-    #[cfg(not(target_arch = "wasm32"))]
-    if is_single_output_op && use_parallel(geometries.len()) {
-        for chunk_start in (0..geometries.len()).step_by(PAR_CHUNK_SIZE) {
-            let chunk_end = (chunk_start + PAR_CHUNK_SIZE).min(geometries.len());
-            crate::checkpoint()?;
-            let proj_ref = projection.as_ref();
-            let chunk_out = par_map_chunk(chunk_start..chunk_end, |i, _| {
-                match unary_single_feature(operation, &source[i], &geometries[i], proj_ref, tolerance)
-                {
-                    Ok(v) => ParOutcome::Ok(v),
-                    Err(e) => ParOutcome::Err(e),
-                }
-            })?;
-            for (offset, result) in chunk_out.into_iter().enumerate() {
-                output_budget.repeated_properties(&source[chunk_start + offset], 1)?;
-                push_bounded(&mut out, &mut output_budget, result)?;
-            }
-        }
-        return Ok(collection(out, metric));
-    }
     if is_single_output_op {
-        for (i, g) in geometries.iter().enumerate() {
-            crate::checkpoint()?;
-            let f = &source[i];
-            output_budget.repeated_properties(f, 1)?;
-            let result = unary_single_feature(operation, f, g, projection.as_ref(), tolerance)?;
-            push_bounded(&mut out, &mut output_budget, result)?;
-        }
+        let proj_ref = projection.as_ref();
+        run_chunked(
+            geometries.len(),
+            &mut output_budget,
+            |ob, range| {
+                for idx in range {
+                    ob.repeated_properties(&source[idx], 1)?;
+                }
+                Ok(())
+            },
+            |i, (), _| {
+                unary_single_feature(operation, &source[i], &geometries[i], proj_ref, tolerance)
+                    .map_err(ChunkErr::Msg)
+            },
+            |ob, _, result| push_bounded(&mut out, ob, result),
+        )?;
         return Ok(collection(out, metric));
     }
     for (i, g) in geometries.iter().enumerate() {
@@ -1408,45 +1491,26 @@ fn analyze_registered(
         let mut work = OverlayBudget(0);
         let mut out = Vec::new();
         let mut output_budget = OutputBudget::new(output_limit);
-        #[cfg(not(target_arch = "wasm32"))]
-        if use_parallel(s.len()) {
-            for chunk_start in (0..s.len()).step_by(PAR_CHUNK_SIZE) {
-                let chunk_end = (chunk_start + PAR_CHUNK_SIZE).min(s.len());
-                crate::checkpoint()?;
-                for g in &s[chunk_start..chunk_end] {
-                    work.vertices(g.coords_count().saturating_mul(64))?;
+        run_chunked(
+            s.len(),
+            &mut work,
+            |w, range| {
+                for g in &s[range] {
+                    w.vertices(g.coords_count().saturating_mul(64))?;
                 }
-                let chunk_out = par_map_chunk(chunk_start..chunk_end, |i, _| {
-                    let projected = projection.map(&s[i], false);
-                    let result = Geometry::MultiPolygon(projected.buffer(distance));
-                    let feat = derived_feature(
-                        &source[i],
-                        Some(&projection.map(&result, true)),
-                        source[i]["properties"].clone(),
-                    );
-                    ParOutcome::Ok(feat)
-                })?;
-                for feat in chunk_out {
-                    push_bounded(&mut out, &mut output_budget, feat)?;
-                }
-            }
-            return Ok(collection(out, true));
-        }
-        for (i, g) in s.iter().enumerate() {
-            crate::checkpoint()?;
-            work.vertices(g.coords_count().saturating_mul(64))?;
-            let projected = projection.map(g, false);
-            let result = Geometry::MultiPolygon(projected.buffer(distance));
-            push_bounded(
-                &mut out,
-                &mut output_budget,
-                derived_feature(
+                Ok(())
+            },
+            |i, (), _| {
+                let projected = projection.map(&s[i], false);
+                let result = Geometry::MultiPolygon(projected.buffer(distance));
+                Ok(derived_feature(
                     &source[i],
                     Some(&projection.map(&result, true)),
                     source[i]["properties"].clone(),
-                ),
-            )?;
-        }
+                ))
+            },
+            |_, _, feat| push_bounded(&mut out, &mut output_budget, feat),
+        )?;
         return Ok(collection(out, true));
     }
     if operation == Operation::Dissolve {
@@ -1593,154 +1657,62 @@ fn analyze_registered(
                     .collect(),
             )
         });
-        #[cfg(not(target_arch = "wasm32"))]
-        if use_parallel(s.len()) {
-            use std::sync::atomic::Ordering;
-            for chunk_start in (0..s.len()).step_by(PAR_CHUNK_SIZE) {
-                let chunk_end = (chunk_start + PAR_CHUNK_SIZE).min(s.len());
-                crate::checkpoint()?;
-                let remaining_pairs = MAX_PAIRS.saturating_sub(pair_budget.0);
-                let chunk_out = par_map_chunk(chunk_start..chunk_end, |i, stop| {
-                    let g = &s[i];
-                    let mut best: Option<(usize, f64, bool)> = None;
-                    let mut local_evals = 0usize;
-                    if let (Some(tree), Geometry::Point(a)) = (&point_index, g) {
-                        let xyz = unit_sphere(*a);
-                        for candidate in tree.nearest_neighbor_iter(&xyz) {
-                            if local_evals & 63 == 0 && stop.load(Ordering::Relaxed) {
-                                return ParOutcome::Aborted;
-                            }
-                            let lower = candidate.distance_2(&xyz).sqrt() * 6_335_000.;
-                            if best.is_some_and(|(_, d, _)| lower > d + 1e-6) {
-                                break;
-                            }
-                            local_evals += 1;
-                            if local_evals > remaining_pairs {
-                                return ParOutcome::Err(
-                                    "实际空间候选对超过 1000000，请缩小输入范围；未返回截断结果"
-                                        .into(),
-                                );
-                            }
-                            let Geometry::Point(b) = &t[candidate.id] else {
-                                unreachable!()
-                            };
-                            let distance = Geodesic.distance(*a, *b);
-                            if best.is_none_or(|(id, d, _)| {
-                                distance < d || (distance == d && candidate.id < id)
-                            }) {
-                                best = Some((candidate.id, distance, true));
-                            }
+        run_chunked(
+            s.len(),
+            &mut pair_budget,
+            |pb, _| Ok(MAX_PAIRS.saturating_sub(pb.0)),
+            |i, &remaining_pairs, stop| {
+                let g = &s[i];
+                let mut best: Option<(usize, f64, bool)> = None;
+                let mut local_evals = 0usize;
+                if let (Some(tree), Geometry::Point(a)) = (&point_index, g) {
+                    let xyz = unit_sphere(*a);
+                    for candidate in tree.nearest_neighbor_iter(&xyz) {
+                        // Ellipsoid metric >= minimum WGS84 curvature radius times
+                        // angular distance >= radius times unit-sphere chord length.
+                        // 6,335,000 m is rounded DOWN from 6,335,439.327 m; the extra
+                        // epsilon also prevents floating-point pruning of exact ties.
+                        let lower = candidate.distance_2(&xyz).sqrt() * 6_335_000.;
+                        if best.is_some_and(|(_, d, _)| lower > d + 1e-6) {
+                            break;
                         }
-                    } else {
-                        for (j, b) in t.iter().enumerate() {
-                            if local_evals & 63 == 0 && stop.load(Ordering::Relaxed) {
-                                return ParOutcome::Aborted;
-                            }
-                            local_evals += 1;
-                            if local_evals > remaining_pairs {
-                                return ParOutcome::Err(
-                                    "实际空间候选对超过 1000000，请缩小输入范围；未返回截断结果"
-                                        .into(),
-                                );
-                            }
-                            let (distance, geodesic) = match (g, b) {
-                                (Geometry::Point(a), Geometry::Point(b)) => {
-                                    (Geodesic.distance(*a, *b), true)
-                                }
-                                _ => {
-                                    let projection =
-                                        match Projection::from_geometries([g, b].into_iter()) {
-                                            Ok(p) => p,
-                                            Err(e) => return ParOutcome::Err(e),
-                                        };
-                                    (
-                                        Euclidean.distance(
-                                            &projection.map(g, false),
-                                            &projection.map(b, false),
-                                        ),
-                                        false,
-                                    )
-                                }
-                            };
-                            if best.is_none_or(|(_, d, _)| distance < d) {
-                                best = Some((j, distance, geodesic));
-                            }
+                        step_pair(&mut local_evals, remaining_pairs, stop)?;
+                        let Geometry::Point(b) = &t[candidate.id] else {
+                            unreachable!()
+                        };
+                        let distance = Geodesic.distance(*a, *b);
+                        if best.is_none_or(|(id, d, _)| {
+                            distance < d || (distance == d && candidate.id < id)
+                        }) {
+                            best = Some((candidate.id, distance, true));
                         }
                     }
-                    let Some((index, distance, geodesic)) = best else {
-                        return ParOutcome::Err("目标为空".into());
-                    };
-                    let feat = derived_feature(
-                        &source[i],
-                        None,
-                        properties(
-                            &source[i],
-                            "_zgis_nearest",
-                            json!({"targetIndex":index,"distanceMeters":distance,"geodesic":geodesic,"distanceModel":if geodesic {"WGS84_ellipsoidal_geodesic"} else {"pair_local_equirectangular_approximation"}}),
-                        ),
-                    );
-                    ParOutcome::Ok((feat, local_evals))
-                })?;
-                for (feat, local_evals) in chunk_out {
-                    pair_budget.consume_many(local_evals)?;
-                    push_bounded(&mut out, &mut output_budget, feat)?;
-                }
-            }
-            let mut result = collection(out, false);
-            result["analysis"] = json!({"distanceModel":if all_points {"WGS84_ellipsoidal_geodesic"} else {"point_geodesic_other_pair_local_approximation"},"units":"meters","geodesic":all_points,"exactDistanceEvaluations":pair_budget.0});
-            return Ok(result);
-        }
-        for (i, g) in s.iter().enumerate() {
-            crate::checkpoint()?;
-            let mut best: Option<(usize, f64, bool)> = None;
-            if let (Some(tree), Geometry::Point(a)) = (&point_index, g) {
-                let xyz = unit_sphere(*a);
-                for candidate in tree.nearest_neighbor_iter(&xyz) {
-                    // Ellipsoid metric >= minimum WGS84 curvature radius times
-                    // angular distance >= radius times unit-sphere chord length.
-                    // 6,335,000 m is rounded DOWN from 6,335,439.327 m; the extra
-                    // epsilon also prevents floating-point pruning of exact ties.
-                    let lower = candidate.distance_2(&xyz).sqrt() * 6_335_000.;
-                    if best.is_some_and(|(_, d, _)| lower > d + 1e-6) {
-                        break;
-                    }
-                    pair_budget.consume()?;
-                    let Geometry::Point(b) = &t[candidate.id] else {
-                        unreachable!()
-                    };
-                    let distance = Geodesic.distance(*a, *b);
-                    if best.is_none_or(|(id, d, _)| {
-                        distance < d || (distance == d && candidate.id < id)
-                    }) {
-                        best = Some((candidate.id, distance, true));
+                } else {
+                    for (j, b) in t.iter().enumerate() {
+                        step_pair(&mut local_evals, remaining_pairs, stop)?;
+                        let (distance, geodesic) = match (g, b) {
+                            (Geometry::Point(a), Geometry::Point(b)) => {
+                                (Geodesic.distance(*a, *b), true)
+                            }
+                            _ => {
+                                let projection =
+                                    Projection::from_geometries([g, b].into_iter())?;
+                                (
+                                    Euclidean.distance(
+                                        &projection.map(g, false),
+                                        &projection.map(b, false),
+                                    ),
+                                    false,
+                                )
+                            }
+                        };
+                        if best.is_none_or(|(_, d, _)| distance < d) {
+                            best = Some((j, distance, geodesic));
+                        }
                     }
                 }
-            } else {
-                for (j, b) in t.iter().enumerate() {
-                    pair_budget.consume()?;
-                    let (distance, geodesic) = match (g, b) {
-                        (Geometry::Point(a), Geometry::Point(b)) => {
-                            (Geodesic.distance(*a, *b), true)
-                        }
-                        _ => {
-                            let projection = Projection::from_geometries([g, b].into_iter())?;
-                            (
-                                Euclidean
-                                    .distance(&projection.map(g, false), &projection.map(b, false)),
-                                false,
-                            )
-                        }
-                    };
-                    if best.is_none_or(|(_, d, _)| distance < d) {
-                        best = Some((j, distance, geodesic));
-                    }
-                }
-            }
-            let (index, distance, geodesic) = best.ok_or("目标为空")?;
-            push_bounded(
-                &mut out,
-                &mut output_budget,
-                derived_feature(
+                let (index, distance, geodesic) = best.ok_or("目标为空")?;
+                let feat = derived_feature(
                     &source[i],
                     None,
                     properties(
@@ -1748,9 +1720,14 @@ fn analyze_registered(
                         "_zgis_nearest",
                         json!({"targetIndex":index,"distanceMeters":distance,"geodesic":geodesic,"distanceModel":if geodesic {"WGS84_ellipsoidal_geodesic"} else {"pair_local_equirectangular_approximation"}}),
                     ),
-                ),
-            )?;
-        }
+                );
+                Ok((feat, local_evals))
+            },
+            |pb, _, (feat, local_evals)| {
+                pb.consume_many(local_evals)?;
+                push_bounded(&mut out, &mut output_budget, feat)
+            },
+        )?;
         let mut result = collection(out, false);
         result["analysis"] = json!({"distanceModel":if all_points {"WGS84_ellipsoidal_geodesic"} else {"point_geodesic_other_pair_local_approximation"},"units":"meters","geodesic":all_points,"exactDistanceEvaluations":pair_budget.0});
         return Ok(result);
@@ -1771,91 +1748,53 @@ fn analyze_registered(
         }
         let point_bounds: Vec<_> = points.iter().map(|p| Some(p.bounding_rect())).collect();
         let point_index = SpatialIndex::new(&point_bounds);
-        #[cfg(not(target_arch = "wasm32"))]
-        if use_parallel(s.len()) {
-            use std::sync::atomic::Ordering;
-            for chunk_start in (0..s.len()).step_by(PAR_CHUNK_SIZE) {
-                let chunk_end = (chunk_start + PAR_CHUNK_SIZE).min(s.len());
-                crate::checkpoint()?;
-                let remaining_pairs = MAX_PAIRS.saturating_sub(pair_budget.0);
-                let remaining_work = MAX_METRIC_WORK_VERTICES.saturating_sub(relation_work.0);
-                let chunk_out = par_map_chunk(chunk_start..chunk_end, |i, stop| {
-                    let g = &s[i];
-                    if !matches!(g, Geometry::Polygon(_) | Geometry::MultiPolygon(_)) {
-                        return ParOutcome::Err("此工具仅支持 Polygon/MultiPolygon".into());
-                    }
-                    let mut local_pairs = 0usize;
-                    let mut local_work = 0usize;
-                    let mut count = 0usize;
-                    let vertices = g.coords_count();
-                    if let Some(r) = source_bounds[i] {
-                        for entry in point_index
-                            .0
-                            .locate_in_envelope_intersecting(&SpatialIndex::envelope(r))
+        let mut budgets = (&mut pair_budget, &mut relation_work);
+        run_chunked(
+            s.len(),
+            &mut budgets,
+            |(pb, rw), _| {
+                Ok((
+                    MAX_PAIRS.saturating_sub(pb.0),
+                    MAX_METRIC_WORK_VERTICES.saturating_sub(rw.0),
+                ))
+            },
+            |i, &(remaining_pairs, remaining_work), stop| {
+                let g = &s[i];
+                if !matches!(g, Geometry::Polygon(_) | Geometry::MultiPolygon(_)) {
+                    return Err("此工具仅支持 Polygon/MultiPolygon".into());
+                }
+                let mut local_pairs = 0usize;
+                let mut local_work = 0usize;
+                let mut count = 0usize;
+                let vertices = g.coords_count();
+                if let Some(r) = source_bounds[i] {
+                    for entry in point_index
+                        .0
+                        .locate_in_envelope_intersecting(&SpatialIndex::envelope(r))
+                    {
+                        step_pair(&mut local_pairs, remaining_pairs, stop)?;
+                        step_work(&mut local_work, vertices.saturating_add(1), remaining_work)?;
+                        let j = entry.id;
+                        if bounds_overlap(source_bounds[i], point_bounds[j])
+                            && g.intersects(&points[j])
                         {
-                            if local_pairs & 63 == 0 && stop.load(Ordering::Relaxed) {
-                                return ParOutcome::Aborted;
-                            }
-                            local_pairs += 1;
-                            if local_pairs > remaining_pairs {
-                                return ParOutcome::Err(
-                                    "实际空间候选对超过 1000000，请缩小输入范围；未返回截断结果"
-                                        .into(),
-                                );
-                            }
-                            local_work = local_work.saturating_add(vertices.saturating_add(1));
-                            if local_work > remaining_work {
-                                return ParOutcome::Err(
-                                    "空间计算累计处理顶点超过 10000000；未返回截断结果".into(),
-                                );
-                            }
-                            let j = entry.id;
-                            if bounds_overlap(source_bounds[i], point_bounds[j])
-                                && g.intersects(&points[j])
-                            {
-                                count += 1;
-                            }
+                            count += 1;
                         }
                     }
-                    let feat = derived_feature(
-                        &source[i],
-                        None,
-                        properties(&source[i], "_zgis_point_count", json!(count)),
-                    );
-                    ParOutcome::Ok((feat, local_pairs, local_work))
-                })?;
-                for (feat, local_pairs, local_work) in chunk_out {
-                    pair_budget.consume_many(local_pairs)?;
-                    relation_work.vertices(local_work)?;
-                    push_bounded(&mut out, &mut output_budget, feat)?;
                 }
-            }
-            return Ok(collection(out, false));
-        }
-        for (i, g) in s.iter().enumerate() {
-            crate::checkpoint()?;
-            if !matches!(g, Geometry::Polygon(_) | Geometry::MultiPolygon(_)) {
-                return Err("此工具仅支持 Polygon/MultiPolygon".into());
-            }
-            let candidates = point_index.candidates(source_bounds[i], &mut pair_budget)?;
-            let mut count = 0;
-            let vertices = g.coords_count();
-            for j in candidates {
-                relation_work.vertices(vertices.saturating_add(1))?;
-                if bounds_overlap(source_bounds[i], point_bounds[j]) && g.intersects(&points[j]) {
-                    count += 1;
-                }
-            }
-            push_bounded(
-                &mut out,
-                &mut output_budget,
-                derived_feature(
+                let feat = derived_feature(
                     &source[i],
                     None,
                     properties(&source[i], "_zgis_point_count", json!(count)),
-                ),
-            )?;
-        }
+                );
+                Ok((feat, local_pairs, local_work))
+            },
+            |(pb, rw), _, (feat, local_pairs, local_work)| {
+                pb.consume_many(local_pairs)?;
+                rw.vertices(local_work)?;
+                push_bounded(&mut out, &mut output_budget, feat)
+            },
+        )?;
         return Ok(collection(out, false));
     }
     let target_bounds: Vec<_> = t.iter().map(BoundingRect::bounding_rect).collect();
@@ -2216,15 +2155,18 @@ fn analyze_registered(
     }
     let source_vertices: Vec<_> = s.iter().map(CoordsIter::coords_count).collect();
     let target_vertices: Vec<_> = t.iter().map(CoordsIter::coords_count).collect();
-    #[cfg(not(target_arch = "wasm32"))]
-    if operation == Operation::SpatialQuery && use_parallel(s.len()) {
-        use std::sync::atomic::Ordering;
-        for chunk_start in (0..s.len()).step_by(PAR_CHUNK_SIZE) {
-            let chunk_end = (chunk_start + PAR_CHUNK_SIZE).min(s.len());
-            crate::checkpoint()?;
-            let remaining_pairs = MAX_PAIRS.saturating_sub(pair_budget.0);
-            let remaining_work = MAX_METRIC_WORK_VERTICES.saturating_sub(relation_work.0);
-            let chunk_out = par_map_chunk(chunk_start..chunk_end, |i, stop| {
+    if operation == Operation::SpatialQuery {
+        let mut budgets = (&mut pair_budget, &mut relation_work);
+        run_chunked(
+            s.len(),
+            &mut budgets,
+            |(pb, rw), _| {
+                Ok((
+                    MAX_PAIRS.saturating_sub(pb.0),
+                    MAX_METRIC_WORK_VERTICES.saturating_sub(rw.0),
+                ))
+            },
+            |i, &(remaining_pairs, remaining_work), stop| {
                 let g = &s[i];
                 let mut local_pairs = 0usize;
                 let mut local_work = 0usize;
@@ -2234,24 +2176,13 @@ fn analyze_registered(
                         .0
                         .locate_in_envelope_intersecting(&SpatialIndex::envelope(r))
                     {
-                        if local_pairs & 63 == 0 && stop.load(Ordering::Relaxed) {
-                            return ParOutcome::Aborted;
-                        }
-                        local_pairs += 1;
-                        if local_pairs > remaining_pairs {
-                            return ParOutcome::Err(
-                                "实际空间候选对超过 1000000，请缩小输入范围；未返回截断结果"
-                                    .into(),
-                            );
-                        }
+                        step_pair(&mut local_pairs, remaining_pairs, stop)?;
                         let j = entry.id;
-                        local_work = local_work
-                            .saturating_add(source_vertices[i].saturating_add(target_vertices[j]));
-                        if local_work > remaining_work {
-                            return ParOutcome::Err(
-                                "空间计算累计处理顶点超过 10000000；未返回截断结果".into(),
-                            );
-                        }
+                        step_work(
+                            &mut local_work,
+                            source_vertices[i].saturating_add(target_vertices[j]),
+                            remaining_work,
+                        )?;
                         let current = bounded_relation(
                             g,
                             &t[j],
@@ -2259,11 +2190,7 @@ fn analyze_registered(
                             source_bounds[i],
                             target_bounds[j],
                         );
-                        let hit = if predicate == "disjoint" {
-                            !current
-                        } else {
-                            current
-                        };
+                        let hit = if predicate == "disjoint" { !current } else { current };
                         if hit {
                             found = true;
                             break;
@@ -2271,70 +2198,46 @@ fn analyze_registered(
                     }
                 }
                 let matched = if predicate == "disjoint" { !found } else { found };
-                ParOutcome::Ok((matched, local_pairs, local_work))
-            })?;
-            for (offset, (matched, local_pairs, local_work)) in chunk_out.into_iter().enumerate() {
-                pair_budget.consume_many(local_pairs)?;
-                relation_work.vertices(local_work)?;
+                Ok((matched, local_pairs, local_work))
+            },
+            |(pb, rw), i, (matched, local_pairs, local_work)| {
+                pb.consume_many(local_pairs)?;
+                rw.vertices(local_work)?;
                 if matched {
-                    push_bounded(
-                        &mut out,
-                        &mut output_budget,
-                        source[chunk_start + offset].clone(),
-                    )?;
+                    push_bounded(&mut out, &mut output_budget, source[i].clone())?;
                 }
-            }
-        }
+                Ok(())
+            },
+        )?;
         return Ok(collection(out, false));
     }
     for (i, g) in s.iter().enumerate() {
         crate::checkpoint()?;
-        if operation == Operation::SpatialQuery {
-            let found = target_index.any_candidate(source_bounds[i], &mut pair_budget, |j| {
-                relation_work.vertices(source_vertices[i].saturating_add(target_vertices[j]))?;
-                let current =
-                    bounded_relation(g, &t[j], predicate, source_bounds[i], target_bounds[j]);
-                Ok(if predicate == "disjoint" {
-                    !current
-                } else {
-                    current
-                })
-            })?;
-            let matched = if predicate == "disjoint" {
-                !found
-            } else {
-                found
-            };
-            if matched {
-                push_bounded(&mut out, &mut output_budget, source[i].clone())?;
-            }
+        let candidates = if predicate == "disjoint" {
+            (0..t.len()).collect()
         } else {
-            let candidates = if predicate == "disjoint" {
-                (0..t.len()).collect()
-            } else {
-                target_index.candidates(source_bounds[i], &mut pair_budget)?
-            };
-            let mut matches = Vec::new();
-            for j in candidates {
-                relation_work.vertices(source_vertices[i].saturating_add(target_vertices[j]))?;
-                if bounded_relation(g, &t[j], predicate, source_bounds[i], target_bounds[j]) {
-                    matches.push(j);
-                }
+            target_index.candidates(source_bounds[i], &mut pair_budget)?
+        };
+        let mut matches = Vec::new();
+        for j in candidates {
+            relation_work.vertices(source_vertices[i].saturating_add(target_vertices[j]))?;
+            if bounded_relation(g, &t[j], predicate, source_bounds[i], target_bounds[j]) {
+                matches.push(j);
             }
-            let mut joined_properties=properties(&source[i],"_zgis_join",json!({"count":matches.len(),"targetIndices":matches}));
-            if let Some(metrics)=&aggregations {
-                let mut accumulators=vec![crate::statistics::Accumulator::default();metrics.len()];
-                for j in &matches {
-                    for (metric,accumulator) in metrics.iter().zip(&mut accumulators) {
-                        accumulator.add(metric,&target.unwrap()[*j])?;
-                    }
-                }
-                for ((metric,accumulator),field) in metrics.iter().zip(accumulators).zip(&aggregation_fields) {
-                    joined_properties[field]=accumulator.value(metric);
-                }
-            }
-            push_bounded(&mut out,&mut output_budget,derived_feature(&source[i],None,joined_properties))?;
         }
+        let mut joined_properties=properties(&source[i],"_zgis_join",json!({"count":matches.len(),"targetIndices":matches}));
+        if let Some(metrics)=&aggregations {
+            let mut accumulators=vec![crate::statistics::Accumulator::default();metrics.len()];
+            for j in &matches {
+                for (metric,accumulator) in metrics.iter().zip(&mut accumulators) {
+                    accumulator.add(metric,&target.unwrap()[*j])?;
+                }
+            }
+            for ((metric,accumulator),field) in metrics.iter().zip(accumulators).zip(&aggregation_fields) {
+                joined_properties[field]=accumulator.value(metric);
+            }
+        }
+        push_bounded(&mut out,&mut output_budget,derived_feature(&source[i],None,joined_properties))?;
     }
     let mut result=collection(out,false);
     if let Some(metrics)=aggregations {
@@ -2773,81 +2676,42 @@ fn calculate_field(
     let mut out = Vec::with_capacity(source.len());
     let mut output_budget = OutputBudget::new(output_limit);
     let mut error_count = 0usize;
-    #[cfg(not(target_arch = "wasm32"))]
-    if use_parallel(source.len()) {
-        for chunk_start in (0..source.len()).step_by(PAR_CHUNK_SIZE) {
-            let chunk_end = (chunk_start + PAR_CHUNK_SIZE).min(source.len());
-            crate::checkpoint()?;
-            let chunk_out = par_map_chunk(chunk_start..chunk_end, |i, _| {
-                let f = &source[i];
-                let ctx = crate::expression::EvalContext {
-                    feature: f,
-                    geometry: geometries.get(i),
-                    feature_index: i,
-                };
-                let (value, had_error) = match compiled.eval_json(&ctx) {
-                    Ok(v) => (v, false),
-                    Err(e) => {
-                        if on_error == "null" {
-                            (Value::Null, true)
-                        } else {
-                            return ParOutcome::Err(format!("要素 {i}: {e}"));
-                        }
+    run_chunked(
+        source.len(),
+        &mut (),
+        |_, _| Ok(()),
+        |i, (), _| {
+            let f = &source[i];
+            let ctx = crate::expression::EvalContext {
+                feature: f,
+                geometry: geometries.get(i),
+                feature_index: i,
+            };
+            let (value, had_error) = match compiled.eval_json(&ctx) {
+                Ok(v) => (v, false),
+                Err(e) => {
+                    if on_error == "null" {
+                        (Value::Null, true)
+                    } else {
+                        return Err(format!("要素 {i}: {e}").into());
                     }
-                };
-                let mut props = f
-                    .get("properties")
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default();
-                props.insert(output_field.to_owned(), value);
-                let derived = derived_feature(f, None, Value::Object(props));
-                ParOutcome::Ok((derived, had_error))
-            })?;
-            for (derived, had_error) in chunk_out {
-                if had_error {
-                    error_count += 1;
                 }
-                push_bounded(&mut out, &mut output_budget, derived)?;
+            };
+            let mut props = f
+                .get("properties")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            props.insert(output_field.to_owned(), value);
+            Ok((derived_feature(f, None, Value::Object(props)), had_error))
+        },
+        |_, _, (derived, had_error)| {
+            if had_error {
+                error_count += 1;
             }
-        }
-        let mut result = collection(out, false);
-        result["analysis"] = json!({
-            "outputField": output_field,
-            "evaluatedCount": source.len(),
-            "errorCount": error_count,
-            "onError": on_error
-        });
-        return Ok(result);
-    }
-    for (i, f) in source.iter().enumerate() {
-        crate::checkpoint()?;
-        let ctx = crate::expression::EvalContext {
-            feature: f,
-            geometry: geometries.get(i),
-            feature_index: i,
-        };
-        let value = match compiled.eval_json(&ctx) {
-            Ok(v) => v,
-            Err(e) => {
-                crate::checkpoint()?;
-                if on_error == "null" {
-                    error_count += 1;
-                    Value::Null
-                } else {
-                    return Err(format!("要素 {i}: {e}"));
-                }
-            }
-        };
-        let mut props = f
-            .get("properties")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        props.insert(output_field.to_owned(), value);
-        let derived = derived_feature(f, None, Value::Object(props));
-        push_bounded(&mut out, &mut output_budget, derived)?;
-    }
+            push_bounded(&mut out, &mut output_budget, derived)
+        },
+    )?;
 
     let mut result = collection(out, false);
     result["analysis"] = json!({
@@ -3240,127 +3104,61 @@ fn fix_geometries(args: &Value, source: &[Value], output_limit: usize) -> Result
     let mut unfixable_count = 0usize;
     let mut dropped_count = 0usize;
 
-    #[cfg(not(target_arch = "wasm32"))]
-    if use_parallel(source.len()) {
-        for chunk_start in (0..source.len()).step_by(PAR_CHUNK_SIZE) {
-            let chunk_end = (chunk_start + PAR_CHUNK_SIZE).min(source.len());
-            crate::checkpoint()?;
-            let base_overlay = overlay_budget.0;
-            let chunk_out = par_map_chunk(chunk_start..chunk_end, |i, _| {
-                let f = &source[i];
-                let original_valid = decode(std::slice::from_ref(f), false).is_ok();
-                let mut local_budget = OverlayBudget(base_overlay);
-                let attempt = build_fixed_geometry(f, &mut local_budget).and_then(|new_geom| {
-                    let mut candidate = f.clone();
-                    let changed = new_geom != f["geometry"];
-                    if changed {
-                        candidate["geometry"] = new_geom;
-                        if let Some(obj) = candidate.as_object_mut() {
-                            obj.remove("bbox");
-                        }
+    run_chunked(
+        source.len(),
+        &mut overlay_budget,
+        |ob, _| Ok(ob.0),
+        |i, &base_overlay, _| {
+            let f = &source[i];
+            let original_valid = decode(std::slice::from_ref(f), false).is_ok();
+            let mut local_budget = OverlayBudget(base_overlay);
+            let attempt = build_fixed_geometry(f, &mut local_budget).and_then(|new_geom| {
+                let mut candidate = f.clone();
+                let changed = new_geom != f["geometry"];
+                if changed {
+                    candidate["geometry"] = new_geom;
+                    if let Some(obj) = candidate.as_object_mut() {
+                        obj.remove("bbox");
                     }
-                    decode(std::slice::from_ref(&candidate), false)?;
-                    Ok((candidate, changed))
-                });
-                let delta = local_budget.0.saturating_sub(base_overlay);
-                ParOutcome::Ok((original_valid, attempt, delta))
-            })?;
-            for (offset, (original_valid, attempt, delta)) in chunk_out.into_iter().enumerate() {
-                let i = chunk_start + offset;
-                let f = &source[i];
-                overlay_budget.vertices(delta)?;
-                match attempt {
-                    Ok((candidate, changed)) => {
-                        if original_valid && !changed {
-                            unchanged_count += 1;
-                            push_bounded(&mut out, &mut output_budget, f.clone())?;
-                        } else {
-                            repaired_count += 1;
-                            push_bounded(&mut out, &mut output_budget, candidate)?;
-                        }
+                }
+                decode(std::slice::from_ref(&candidate), false)?;
+                Ok((candidate, changed))
+            });
+            let delta = local_budget.0.saturating_sub(base_overlay);
+            Ok((original_valid, attempt, delta))
+        },
+        |ob, i, (original_valid, attempt, delta)| {
+            let f = &source[i];
+            ob.vertices(delta)?;
+            match attempt {
+                Ok((candidate, changed)) => {
+                    if original_valid && !changed {
+                        unchanged_count += 1;
+                        push_bounded(&mut out, &mut output_budget, f.clone())
+                    } else {
+                        repaired_count += 1;
+                        push_bounded(&mut out, &mut output_budget, candidate)
                     }
-                    Err(reason) => {
-                        crate::checkpoint()?;
-                        if reason.contains("跨日期变更线") {
-                            return Err(format!(
-                                "要素 {i}: {reason}；属于能力限制，未清理任何要素"
-                            ));
+                }
+                Err(reason) => {
+                    crate::checkpoint()?;
+                    if reason.contains("跨日期变更线") {
+                        return Err(format!("要素 {i}: {reason}；属于能力限制，未清理任何要素"));
+                    }
+                    unfixable_count += 1;
+                    match policy {
+                        "drop" => {
+                            dropped_count += 1;
+                            Ok(())
                         }
-                        unfixable_count += 1;
-                        match policy {
-                            "drop" => {
-                                dropped_count += 1;
-                            }
-                            "keep" => {
-                                push_bounded(&mut out, &mut output_budget, f.clone())?;
-                            }
-                            "fail" => {
-                                return Err(format!("要素 {i} 无法修复几何: {reason}"));
-                            }
-                            _ => return Err("不支持的参数枚举值".into()),
-                        }
+                        "keep" => push_bounded(&mut out, &mut output_budget, f.clone()),
+                        "fail" => Err(format!("要素 {i} 无法修复几何: {reason}")),
+                        _ => Err("不支持的参数枚举值".into()),
                     }
                 }
             }
-        }
-        let mut result = collection(out, false);
-        result["analysis"] = json!({
-            "repairedCount": repaired_count,
-            "unchangedCount": unchanged_count,
-            "unfixableCount": unfixable_count,
-            "droppedCount": dropped_count,
-            "invalidPolicy": policy
-        });
-        return Ok(result);
-    }
-
-    for (i, f) in source.iter().enumerate() {
-        crate::checkpoint()?;
-        let original_valid = decode(std::slice::from_ref(f), false).is_ok();
-        let attempt = build_fixed_geometry(f, &mut overlay_budget).and_then(|new_geom| {
-            let mut candidate = f.clone();
-            let changed = new_geom != f["geometry"];
-            if changed {
-                candidate["geometry"] = new_geom;
-                if let Some(obj) = candidate.as_object_mut() {
-                    obj.remove("bbox");
-                }
-            }
-            decode(std::slice::from_ref(&candidate), false)?;
-            Ok((candidate, changed))
-        });
-
-        match attempt {
-            Ok((candidate, changed)) => {
-                if original_valid && !changed {
-                    unchanged_count += 1;
-                    push_bounded(&mut out, &mut output_budget, f.clone())?;
-                } else {
-                    repaired_count += 1;
-                    push_bounded(&mut out, &mut output_budget, candidate)?;
-                }
-            }
-            Err(reason) => {
-                crate::checkpoint()?;
-                if reason.contains("跨日期变更线") {
-                    return Err(format!("要素 {i}: {reason}；属于能力限制，未清理任何要素"));
-                }
-                unfixable_count += 1;
-                match policy {
-                    "drop" => {
-                        dropped_count += 1;
-                    }
-                    "keep" => {
-                        push_bounded(&mut out, &mut output_budget, f.clone())?;
-                    }
-                    "fail" => {
-                        return Err(format!("要素 {i} 无法修复几何: {reason}"));
-                    }
-                    _ => return Err("不支持的参数枚举值".into()),
-                }
-            }
-        }
-    }
+        },
+    )?;
 
     let mut result = collection(out, false);
     result["analysis"] = json!({
@@ -3755,116 +3553,59 @@ pub(crate) fn spatial_query_columnar_indices(
         .map(|b| b.map(|v| geo::Rect::new((v[0], v[1]), (v[2], v[3]))))
         .collect();
 
-    #[cfg(not(target_arch = "wasm32"))]
-    if use_parallel(source.len()) {
-        use std::sync::atomic::Ordering;
-        let mut matched = Vec::new();
-        for chunk_start in (0..source.len()).step_by(PAR_CHUNK_SIZE) {
-            let chunk_end = (chunk_start + PAR_CHUNK_SIZE).min(source.len());
-            crate::checkpoint()?;
-            let remaining_pairs = MAX_PAIRS.saturating_sub(pair_budget.0);
-            let remaining_work = MAX_METRIC_WORK_VERTICES.saturating_sub(relation_work.0);
-            let chunk_out = par_map_chunk(chunk_start..chunk_end, |i, stop| {
-                let Some(sb) = source.bboxes()[i] else {
-                    return ParOutcome::Ok((predicate == "disjoint", 0usize, 0usize));
-                };
-                let Some(g) = source.to_geo_geometry(i) else {
-                    return ParOutcome::Ok((predicate == "disjoint", 0usize, 0usize));
-                };
-                let sr = Some(geo::Rect::new((sb[0], sb[1]), (sb[2], sb[3])));
-                let env = AABB::from_corners([sb[0], sb[1]], [sb[2], sb[3]]);
-                let src_verts = source.feature_coord_count(i);
-                let mut local_pairs = 0usize;
-                let mut local_work = 0usize;
-                let mut found = false;
-                for entry in target_tree.locate_in_envelope_intersecting(&env) {
-                    if local_pairs & 63 == 0 && stop.load(Ordering::Relaxed) {
-                        return ParOutcome::Aborted;
-                    }
-                    local_pairs += 1;
-                    if local_pairs > remaining_pairs {
-                        return ParOutcome::Err(
-                            "实际空间候选对超过 1000000，请缩小输入范围；未返回截断结果".into(),
-                        );
-                    }
-                    let j = entry.feature_index;
-                    local_work = local_work.saturating_add(
-                        src_verts.saturating_add(target_layer.feature_coord_count(j)),
-                    );
-                    if local_work > remaining_work {
-                        return ParOutcome::Err(
-                            "空间计算累计处理顶点超过 10000000；未返回截断结果".into(),
-                        );
-                    }
-                    if let Some(tg) = &target_geos[j] {
-                        let current = bounded_relation(&g, tg, predicate, sr, target_rects[j]);
-                        let hit = if predicate == "disjoint" {
-                            !current
-                        } else {
-                            current
-                        };
-                        if hit {
-                            found = true;
-                            break;
-                        }
-                    }
-                }
-                let is_match = if predicate == "disjoint" { !found } else { found };
-                ParOutcome::Ok((is_match, local_pairs, local_work))
-            })?;
-            for (offset, (is_match, local_pairs, local_work)) in chunk_out.into_iter().enumerate() {
-                pair_budget.consume_many(local_pairs)?;
-                relation_work.vertices(local_work)?;
-                if is_match {
-                    matched.push(chunk_start + offset);
-                }
-            }
-        }
-        return Ok(matched);
-    }
-
     let mut matched = Vec::new();
-    for i in 0..source.len() {
-        crate::checkpoint()?;
-        let Some(sb) = source.bboxes()[i] else {
-            if predicate == "disjoint" {
-                matched.push(i);
-            }
-            continue;
-        };
-        let Some(g) = source.to_geo_geometry(i) else {
-            if predicate == "disjoint" {
-                matched.push(i);
-            }
-            continue;
-        };
-        let sr = Some(geo::Rect::new((sb[0], sb[1]), (sb[2], sb[3])));
-        let env = AABB::from_corners([sb[0], sb[1]], [sb[2], sb[3]]);
-        let src_verts = source.feature_coord_count(i);
-        let mut found = false;
-        for entry in target_tree.locate_in_envelope_intersecting(&env) {
-            pair_budget.consume()?;
-            let j = entry.feature_index;
-            relation_work
-                .vertices(src_verts.saturating_add(target_layer.feature_coord_count(j)))?;
-            if let Some(tg) = &target_geos[j] {
-                let current = bounded_relation(&g, tg, predicate, sr, target_rects[j]);
-                let hit = if predicate == "disjoint" {
-                    !current
-                } else {
-                    current
-                };
-                if hit {
-                    found = true;
-                    break;
+    let mut budgets = (&mut pair_budget, &mut relation_work);
+    run_chunked(
+        source.len(),
+        &mut budgets,
+        |(pb, rw), _| {
+            Ok((
+                MAX_PAIRS.saturating_sub(pb.0),
+                MAX_METRIC_WORK_VERTICES.saturating_sub(rw.0),
+            ))
+        },
+        |i, &(remaining_pairs, remaining_work), stop| {
+            let Some(sb) = source.bboxes()[i] else {
+                return Ok((predicate == "disjoint", 0usize, 0usize));
+            };
+            let Some(g) = source.to_geo_geometry(i) else {
+                return Ok((predicate == "disjoint", 0usize, 0usize));
+            };
+            let sr = Some(geo::Rect::new((sb[0], sb[1]), (sb[2], sb[3])));
+            let env = AABB::from_corners([sb[0], sb[1]], [sb[2], sb[3]]);
+            let src_verts = source.feature_coord_count(i);
+            let mut local_pairs = 0usize;
+            let mut local_work = 0usize;
+            let mut found = false;
+            for entry in target_tree.locate_in_envelope_intersecting(&env) {
+                step_pair(&mut local_pairs, remaining_pairs, stop)?;
+                let j = entry.feature_index;
+                step_work(
+                    &mut local_work,
+                    src_verts.saturating_add(target_layer.feature_coord_count(j)),
+                    remaining_work,
+                )?;
+                if let Some(tg) = &target_geos[j] {
+                    let current = bounded_relation(&g, tg, predicate, sr, target_rects[j]);
+                    let hit = if predicate == "disjoint" { !current } else { current };
+                    if hit {
+                        found = true;
+                        break;
+                    }
                 }
             }
-        }
-        let is_match = if predicate == "disjoint" { !found } else { found };
-        if is_match {
-            matched.push(i);
-        }
-    }
+            let is_match = if predicate == "disjoint" { !found } else { found };
+            Ok((is_match, local_pairs, local_work))
+        },
+        |(pb, rw), i, (is_match, local_pairs, local_work)| {
+            pb.consume_many(local_pairs)?;
+            rw.vertices(local_work)?;
+            if is_match {
+                matched.push(i);
+            }
+            Ok(())
+        },
+    )?;
     Ok(matched)
 }
 

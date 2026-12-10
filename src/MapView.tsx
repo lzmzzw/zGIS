@@ -1,12 +1,21 @@
-import { createLayerDisplayStyle, geometryDisplayStyle as style } from "./mapDisplayStyle";
+import {
+  applyWebGLThematicColors,
+  canUseWebGLRenderer,
+  createLayerDisplayStyle,
+  createWebGLFlatStyle,
+  geometryDisplayStyle as style,
+  MAX_WEBGL_LAYERS,
+  supportsWebGL,
+} from "./mapDisplayStyle";
 import type { AnalysisFocus } from "./analysisLocation";
 import { t, useLocale } from "./i18n";
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import Map from "ol/Map";
 import MapBrowserEvent from "ol/MapBrowserEvent";
 import View from "ol/View";
 import TileLayer from "ol/layer/Tile";
 import VectorLayer from "ol/layer/Vector";
+import WebGLVectorLayer from "ol/layer/WebGLVector";
 import VectorSource from "ol/source/Vector";
 import XYZ from "ol/source/XYZ";
 import GeoJSON from "ol/format/GeoJSON";
@@ -95,12 +104,20 @@ function fitExtent(map: Map | null, extent: number[] | null | undefined) {
       duration: 200,
     });
 }
-export default function MapView(props: Props) {
+type ManagedVectorLayer =
+  | { kind: "canvas"; layer: VectorLayer<VectorSource>; source: VectorSource }
+  | {
+      kind: "webgl";
+      layer: WebGLVectorLayer<VectorSource>;
+      source: VectorSource;
+    };
+
+function MapView(props: Props) {
   const { locale } = useLocale();
   const element = useRef<HTMLDivElement>(null);
   const mapRef = useRef<Map | null>(null);
   const vectorRefs = useRef(
-    new globalThis.Map<string, VectorLayer<VectorSource>>(),
+    new globalThis.Map<string, ManagedVectorLayer>(),
   );
   const tileRef = useRef<TileLayer | null>(null);
   const selectionRef = useRef<VectorLayer<VectorSource> | null>(null);
@@ -124,9 +141,9 @@ export default function MapView(props: Props) {
   current.current = props;
   const syncSelection = (id: string | undefined) => {
     if (gestureRef.current) return;
-    const layer = vectorRefs.current.get(current.current.activeId ?? "");
-    const feature = layer?.getVisible()
-      ? layer.getSource()?.getFeatureById(id ?? "")
+    const entry = vectorRefs.current.get(current.current.activeId ?? "");
+    const feature = entry?.layer.getVisible()
+      ? entry.source.getFeatureById(id ?? "")
       : null;
     const collection = selectedFeatures.current;
     if (collection.item(0) !== feature || collection.getLength() > 1) {
@@ -143,7 +160,7 @@ export default function MapView(props: Props) {
   const syncAnalysisFocus = () => {
     const { analysisFocus: focus, activeId, selectedId } = current.current;
     if (!focus || focus.layerId !== activeId) { syncSelection(selectedId); return; }
-    const source = vectorRefs.current.get(focus.layerId)?.getSource();
+    const source = vectorRefs.current.get(focus.layerId)?.source;
     const features = focus.featureIds.flatMap(id => {
       const feature = source?.getFeatureById(id);
       return feature ? [feature] : [];
@@ -186,7 +203,7 @@ export default function MapView(props: Props) {
         viewportCommandAfterSync.current = command;
         return;
       }
-      const source = vectorRefs.current.get(targetLayerId)?.getSource();
+      const source = vectorRefs.current.get(targetLayerId)?.source;
       if (!source) return;
       const extent = createEmpty();
       for (const id of command.featureIds) {
@@ -201,14 +218,14 @@ export default function MapView(props: Props) {
         viewportCommandAfterSync.current = command;
         return;
       }
-      const source = vectorRefs.current.get(command.layerId)?.getSource();
+      const source = vectorRefs.current.get(command.layerId)?.source;
       if (source && !source.isEmpty()) fitExtent(mapRef.current, source.getExtent());
       return;
     }
     const extent = createEmpty();
     for (const item of current.current.layers) {
       if (!item.visible) continue;
-      const source = vectorRefs.current.get(item.id)?.getSource();
+      const source = vectorRefs.current.get(item.id)?.source;
       if (source && !source.isEmpty()) {
         const box = source.getExtent();
         if (box && box.every(Number.isFinite)) extend(extent, box);
@@ -312,7 +329,7 @@ export default function MapView(props: Props) {
         });
     });
     map.on("dblclick", (event) => {
-      const active = vectorRefs.current.get(current.current.activeId ?? "");
+      const active = vectorRefs.current.get(current.current.activeId ?? "")?.layer;
       const feature = map.forEachFeatureAtPixel(
         event.pixel,
         (candidate) => candidate,
@@ -355,11 +372,18 @@ export default function MapView(props: Props) {
       resize.disconnect();
       cancelAnimationFrame(positionFrame);
       map.getViewport().removeEventListener("pointerdown", pointerDown, true);
+      for (const entry of vectorRefs.current.values()) {
+        map.removeLayer(entry.layer);
+        entry.source.clear();
+        entry.layer.dispose();
+      }
+      vectorRefs.current.clear();
+      selectionRef.current?.getSource()?.clear();
+      selectionRef.current?.dispose();
+      selectionRef.current = null;
       map.setTarget(undefined);
       map.dispose();
       mapRef.current = null;
-      vectorRefs.current.clear();
-      selectionRef.current = null;
       selectedFeatures.current.clear();
     };
   }, []);
@@ -405,78 +429,217 @@ export default function MapView(props: Props) {
   useEffect(() => {
     const map = mapRef.current!;
     const layerIds = new Set(props.layers.map((item) => item.id));
-    for (const [id, layer] of vectorRefs.current)
+    for (const [id, entry] of vectorRefs.current)
       if (!layerIds.has(id)) {
         syncJobs.current.get(id)?.cancel();
         syncJobs.current.delete(id);
         fitAfterSync.current.delete(id);
-        map.removeLayer(layer);
-        layer.getSource()?.clear();
-        layer.dispose();
+        map.removeLayer(entry.layer);
+        entry.source.clear();
+        entry.layer.dispose();
         vectorRefs.current.delete(id);
       }
-    props.layers.forEach((item, index) => {
-      let layer = vectorRefs.current.get(item.id);
-      if (!layer) {
-        layer = new VectorLayer({ source: new VectorSource() });
-        map.addLayer(layer);
-        vectorRefs.current.set(item.id, layer);
+
+    // Prioritize the largest visible eligible layers within the WebGL context budget.
+    const webglSupported = supportsWebGL();
+    const webglLayerIds = new Set<string>();
+    if (webglSupported) {
+      const eligible = props.layers
+        .filter((item) => {
+          if (!item.visible) return false;
+          const isActiveEditable = Boolean(
+            props.editable && item.id === props.activeId,
+          );
+          return canUseWebGLRenderer(item, isActiveEditable, webglSupported);
+        })
+        .sort((a, b) => b.features.length - a.features.length);
+      for (const item of eligible.slice(0, MAX_WEBGL_LAYERS)) {
+        webglLayerIds.add(item.id);
       }
-      layer.setVisible(item.visible && !(syncJobs.current.has(item.id) && !layer.get("dataRef")));
-      layer.setOpacity(item.opacity ?? 1);
-      layer.setDeclutter(item.labels ? "zgis-labels" : false);
-      layer.setZIndex(props.layers.length - index + 10);
-      const styleKey = JSON.stringify([item.color, item.fillColor, item.strokeColor, item.fillOpacity, item.pointRadius, item.linePattern, item.strokeWidth, item.categorizedStyle, item.graduatedStyle, item.labels]);
-      if (layer.get("styleKey") !== styleKey || ((item.categorizedStyle || item.graduatedStyle || item.labels) && layer.get("dataRef") !== item.features)) {
-        layer.setStyle(
-          createLayerDisplayStyle(item),
+    }
+
+    // Release downgraded WebGL layers first so active WebGL contexts never exceed MAX_WEBGL_LAYERS.
+    for (const item of props.layers) {
+      const existing = vectorRefs.current.get(item.id);
+      if (existing && existing.kind === "webgl" && !webglLayerIds.has(item.id)) {
+        const reuseSource = existing.source;
+        const prevDataRef = existing.layer.get("dataRef");
+        existing.layer.setSource(null);
+        map.removeLayer(existing.layer);
+        existing.layer.dispose();
+        applyWebGLThematicColors(
+          { ...item, categorizedStyle: undefined, graduatedStyle: undefined },
+          reuseSource.getFeatures(),
         );
-        layer.set("styleKey", styleKey);
+        const canvasLayer = new VectorLayer({ source: reuseSource });
+        canvasLayer.set("dataRef", prevDataRef);
+        map.addLayer(canvasLayer);
+        vectorRefs.current.set(item.id, {
+          kind: "canvas",
+          layer: canvasLayer,
+          source: reuseSource,
+        });
       }
-      const source = layer.getSource()!;
+    }
+
+    props.layers.forEach((item, index) => {
+      const desiredKind: ManagedVectorLayer["kind"] = webglLayerIds.has(item.id)
+        ? "webgl"
+        : "canvas";
+      const styleKey = JSON.stringify([
+        item.color,
+        item.fillColor,
+        item.strokeColor,
+        item.fillOpacity,
+        item.pointRadius,
+        item.linePattern,
+        item.strokeWidth,
+        item.categorizedStyle,
+        item.graduatedStyle,
+        item.labels,
+      ]);
+
+      let entry = vectorRefs.current.get(item.id);
+      if (!entry) {
+        const source = new VectorSource();
+        if (desiredKind === "webgl") {
+          const webglLayer = new WebGLVectorLayer({
+            source,
+            style: createWebGLFlatStyle(item),
+            disableHitDetection: false,
+          });
+          webglLayer.set("styleKey", styleKey);
+          map.addLayer(webglLayer);
+          entry = { kind: "webgl", layer: webglLayer, source };
+        } else {
+          const canvasLayer = new VectorLayer({ source });
+          map.addLayer(canvasLayer);
+          entry = { kind: "canvas", layer: canvasLayer, source };
+        }
+        vectorRefs.current.set(item.id, entry);
+      } else if (entry.kind !== desiredKind && desiredKind === "webgl") {
+        const reuseSource = entry.source;
+        const prevDataRef = entry.layer.get("dataRef");
+        entry.layer.setSource(null);
+        map.removeLayer(entry.layer);
+        entry.layer.dispose();
+        applyWebGLThematicColors(item, reuseSource.getFeatures());
+        const webglLayer = new WebGLVectorLayer({
+          source: reuseSource,
+          style: createWebGLFlatStyle(item),
+          disableHitDetection: false,
+        });
+        webglLayer.set("dataRef", prevDataRef);
+        webglLayer.set("styleKey", styleKey);
+        map.addLayer(webglLayer);
+        entry = { kind: "webgl", layer: webglLayer, source: reuseSource };
+        vectorRefs.current.set(item.id, entry);
+      }
+
+      const source = entry.source;
+      const prevDataRef = entry.layer.get("dataRef");
+      entry.layer.setVisible(
+        item.visible && !(syncJobs.current.has(item.id) && !prevDataRef),
+      );
+      entry.layer.setOpacity(item.opacity ?? 1);
+      if (entry.kind === "canvas") {
+        entry.layer.setDeclutter(item.labels ? "zgis-labels" : false);
+      }
+      entry.layer.setZIndex(props.layers.length - index + 10);
+
       const pending = syncJobs.current.get(item.id);
-      if ((pending && pending.features !== item.features) || (!pending && layer.get("dataRef") !== item.features)) {
+      let syncedSynchronously = false;
+      if (
+        (pending && pending.features !== item.features) ||
+        (!pending && prevDataRef !== item.features)
+      ) {
         pending?.cancel();
         syncJobs.current.delete(item.id);
         if (item.features.length <= 2000) {
           syncMapFeatures(source, item.features, geometryRefs.current, gestureRef.current);
-          layer.set("dataRef", item.features);
+          entry.layer.set("dataRef", item.features);
+          syncedSynchronously = true;
         } else {
-          const target = layer;
-          if (!target.get("dataRef")) target.setVisible(false);
-          const cancel = scheduleMapFeatures(source, item.features, geometryRefs.current, () => {
-            target.set("dataRef", item.features);
-            target.setVisible(current.current.layers.find(layer => layer.id === item.id)?.visible ?? false);
-            syncJobs.current.delete(item.id);
-            setSyncing(syncJobs.current.size > 0);
-            syncSelection(current.current.selectedId);
-            if (fitAfterSync.current.delete(item.id) && current.current.activeId === item.id)
-              fitExtent(mapRef.current, source.getExtent());
-            const pendingFeature = featureFitAfterSync.current;
-            if (pendingFeature?.layerId === item.id) {
-              featureFitAfterSync.current = undefined;
-              if (current.current.activeId === item.id && current.current.selectedId === pendingFeature.featureId) {
-                const geometry = source.getFeatureById(pendingFeature.featureId)?.getGeometry();
-                if (geometry) fitExtent(mapRef.current, geometry.getExtent());
+          if (!prevDataRef) entry.layer.setVisible(false);
+          const cancel = scheduleMapFeatures(
+            source,
+            item.features,
+            geometryRefs.current,
+            () => {
+              const latestEntry = vectorRefs.current.get(item.id);
+              const latestItem = current.current.layers.find(
+                (candidate) => candidate.id === item.id,
+              );
+              if (!latestEntry || latestEntry.source !== source) return;
+              latestEntry.layer.set("dataRef", item.features);
+              if (latestEntry.kind === "webgl" && latestItem) {
+                if (applyWebGLThematicColors(latestItem, source.getFeatures())) {
+                  source.changed();
+                }
               }
-            }
-            syncAnalysisFocus();
-            const pendingViewport = viewportCommandAfterSync.current;
-            if (
-              pendingViewport &&
-              (pendingViewport.layerId ?? current.current.activeId) === item.id
-            ) {
-              viewportCommandAfterSync.current = undefined;
-              executeViewportCommand(pendingViewport);
-            }
-          }, () => gestureRef.current);
+              latestEntry.layer.setVisible(latestItem?.visible ?? false);
+              syncJobs.current.delete(item.id);
+              setSyncing(syncJobs.current.size > 0);
+              syncSelection(current.current.selectedId);
+              if (
+                fitAfterSync.current.delete(item.id) &&
+                current.current.activeId === item.id
+              )
+                fitExtent(mapRef.current, source.getExtent());
+              const pendingFeature = featureFitAfterSync.current;
+              if (pendingFeature?.layerId === item.id) {
+                featureFitAfterSync.current = undefined;
+                if (
+                  current.current.activeId === item.id &&
+                  current.current.selectedId === pendingFeature.featureId
+                ) {
+                  const geometry = source
+                    .getFeatureById(pendingFeature.featureId)
+                    ?.getGeometry();
+                  if (geometry) fitExtent(mapRef.current, geometry.getExtent());
+                }
+              }
+              syncAnalysisFocus();
+              const pendingViewport = viewportCommandAfterSync.current;
+              if (
+                pendingViewport &&
+                (pendingViewport.layerId ?? current.current.activeId) === item.id
+              ) {
+                viewportCommandAfterSync.current = undefined;
+                executeViewportCommand(pendingViewport);
+              }
+            },
+            () => gestureRef.current,
+          );
           syncJobs.current.set(item.id, { features: item.features, cancel });
+        }
+      }
+
+      const dataChanged = prevDataRef !== item.features;
+      const needsStyleUpdate =
+        entry.layer.get("styleKey") !== styleKey ||
+        ((item.categorizedStyle || item.graduatedStyle || item.labels) &&
+          dataChanged) ||
+        (entry.kind === "webgl" &&
+          Boolean(item.strokeColor && item.strokeColor !== item.color) &&
+          dataChanged);
+      if (needsStyleUpdate) {
+        if (entry.kind === "webgl") {
+          applyWebGLThematicColors(item, source.getFeatures());
+          entry.layer.setStyle(createWebGLFlatStyle(item));
+        } else {
+          entry.layer.setStyle(createLayerDisplayStyle(item));
+        }
+        entry.layer.set("styleKey", styleKey);
+      } else if (syncedSynchronously && entry.kind === "webgl") {
+        if (applyWebGLThematicColors(item, source.getFeatures())) {
+          source.changed();
         }
       }
     });
     setSyncing(syncJobs.current.size > 0);
     syncSelection(current.current.selectedId);
-  }, [props.layers]);
+  }, [props.layers, props.activeId, props.editable]);
   useEffect(() => {
     syncSelection(current.current.selectedId);
   }, [props.selectedId, props.activeId, props.theme]);
@@ -485,7 +648,7 @@ export default function MapView(props: Props) {
       fitAfterSync.current.add(props.activeId);
       return;
     }
-    const source = vectorRefs.current.get(props.activeId ?? "")?.getSource();
+    const source = vectorRefs.current.get(props.activeId ?? "")?.source;
     const extent = source?.getExtent();
     if (source && !source.isEmpty() && extent)
       fitExtent(mapRef.current, extent);
@@ -498,8 +661,7 @@ export default function MapView(props: Props) {
     }
     const feature = vectorRefs.current
       .get(props.activeId ?? "")
-      ?.getSource()
-      ?.getFeatureById(props.selectedId ?? "");
+      ?.source.getFeatureById(props.selectedId ?? "");
     const geometry = feature?.getGeometry();
     if (geometry) fitExtent(mapRef.current, geometry.getExtent());
   }, [props.featureFitNonce]);
@@ -522,8 +684,8 @@ export default function MapView(props: Props) {
   }, [props.undoNodeNonce]);
   useEffect(() => {
     const map = mapRef.current!;
-    const layer = vectorRefs.current.get(props.activeId ?? "");
-    if (!layer || props.disabled) return;
+    const entry = vectorRefs.current.get(props.activeId ?? "");
+    if (!entry || props.disabled) return;
     const keys: EventsKey[] = [];
     const interactions: (Draw | Modify | Select | Snap | Translate)[] = [];
     const snapshots = new globalThis.Map<
@@ -533,6 +695,8 @@ export default function MapView(props: Props) {
     let disposed = false;
     let gestureEvent: MapBrowserEvent | null = null;
     const collection = selectedFeatures.current;
+    const isActiveLayer = (candidate: unknown) =>
+      candidate === vectorRefs.current.get(current.current.activeId ?? "")?.layer;
     const select = new Select({
       features: collection,
       condition: (event) =>
@@ -540,7 +704,7 @@ export default function MapView(props: Props) {
         !gestureRef.current &&
         !event.originalEvent.altKey &&
         event.originalEvent.timeStamp !== suppressedSelectionTime.current,
-      layers: [layer],
+      layers: isActiveLayer,
       style: null,
       hitTolerance: 12,
       toggleCondition: never,
@@ -670,7 +834,7 @@ export default function MapView(props: Props) {
       interactions.push(modify);
     } else if (props.editable && props.tool === "move") {
       const translate = new Translate({
-        layers: [layer],
+        layers: isActiveLayer,
         hitTolerance: 12,
         condition: (event) => primaryAction(event) && noModifierKeys(event),
       });
@@ -785,7 +949,7 @@ export default function MapView(props: Props) {
       interactions.push(draw);
     }
     if (props.editable && props.snapping && props.tool !== "pan")
-      interactions.push(new Snap({ source: layer.getSource()! }));
+      interactions.push(new Snap({ source: entry.source }));
     interactions.forEach((item) => map.addInteraction(item));
     const initialDraft = current.current.drawDraft;
     if (
@@ -864,7 +1028,7 @@ export default function MapView(props: Props) {
         const map = mapRef.current;
         if (!map) return;
         const pixel = map.getEventPixel(event.nativeEvent);
-        const active = vectorRefs.current.get(current.current.activeId ?? "");
+        const active = vectorRefs.current.get(current.current.activeId ?? "")?.layer;
         const feature = active?.getVisible()
           ? map.forEachFeatureAtPixel(pixel, (candidate) => candidate, {
               layerFilter: (layer) => layer === active,
@@ -940,3 +1104,5 @@ export default function MapView(props: Props) {
     />
   );
 }
+
+export default memo(MapView);
