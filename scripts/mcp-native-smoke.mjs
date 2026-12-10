@@ -9,7 +9,7 @@ const ipc = (page, command, args = {}) =>
 const button = (scope, name) => scope.getByRole('button', { name, exact: true });
 const cliLabels = { codex: 'Codex CLI', claudeCode: 'Claude Code CLI' };
 const claudeFiles = ['zgis-instructions.txt', 'zgis-mcp.json', 'zgis-settings.json'];
-const toolCount = /\b(?:33\s+tools|tools:\s*33)\b/i;
+const toolCount = /\b(?:(?:9|53)\s+tools|tools:\s*(?:9|53))\b/i;
 const mcpCompletion = /^[ \t]*[›❯]?[ \t]*\/mcp[ \t]+(?:list|manage|show|view)\b[^\n]*\bMCP\b/im;
 
 async function waitFor(label, check, timeout = 30_000) {
@@ -193,7 +193,7 @@ export async function mcpNativeSmoke(page, nativeDialog, fileAction) {
   assert.equal((await fetch(status.endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})).status,401);
   assert.equal((await fetch(status.endpoint,{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${status.token}`,Origin:'https://evil.invalid'},body:'{}'})).status,403);
   await rpc('initialize',{protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'zgis-smoke',version:'1'}});
-  assert.equal((await rpc('tools/list')).tools.length,33);
+  assert.equal((await rpc('tools/list')).tools.length,9);
   let layers;
   for(let i=0;i<40;i++) { layers=await call('list_layers'); if(layers.layers.length===1)break; await page.waitForTimeout(100); }
   assert.equal(layers.layers.length,1);
@@ -220,5 +220,5 @@ export async function mcpNativeSmoke(page, nativeDialog, fileAction) {
   await page.locator('[data-node-kind="layer"]').first().click();
   await fileAction('移除图层');
   await page.waitForFunction(() => document.querySelectorAll('[data-node-kind="layer"]').length===0);
-  console.log('PASS: native authenticated MCP, 33 tools, chained buffer/publication, source preservation, direct external-file loading/Chinese SHP ZIP, live Codex PTY and shutdown');
+  console.log('PASS: native authenticated MCP v2, Adaptive 9 / Full 53 tools, chained buffer/publication, source preservation, direct external-file loading/Chinese SHP ZIP, live Codex PTY and shutdown');
 }

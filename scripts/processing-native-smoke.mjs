@@ -168,7 +168,7 @@ try {
   const catalog = await page.evaluate(() =>
     window.__TAURI_INTERNALS__.invoke("gis_mcp_tool_catalog"),
   );
-  assert.equal(catalog.length, 33);
+  assert.equal(catalog.length, 53);
   for (const name of ["list_results", "release_result", "clean_geometries", "extract_by_attribute", "field_statistics"]) {
     assert.ok(catalog.some(tool => tool.name === name), `Missing ${name}`);
   }
@@ -443,7 +443,7 @@ try {
           "centroid-buffer-measure chain",
           "topology report",
           "source preservation",
-          "33 tool native catalog including cache lifecycle, cleaning, attribute extraction and field statistics",
+          "53 tool native catalog including cache lifecycle, cleaning, attribute extraction, field statistics, and Phase 1B/1C tools",
           "native IPC cleaning count, strict typed extraction, XYZ and grouped statistics",
           "optional spatial aggregation, globally collision-safe fields, MultiPoint counted once, unmatched null and legacy default",
           "native toolbox cleaning and attribute extraction preserve source geometry",
