@@ -15,7 +15,7 @@
     "version:check": "node scripts/check-version.mjs",
     "build": "pnpm i18n:check && tsc --noEmit && vite build",
     "build:wasm": "node scripts/build-wasm.mjs",
-    "build:web": "pnpm gdb:wasm:check && pnpm build:wasm && pnpm i18n:check && tsc --noEmit && vite build --mode web && node scripts/finalize-web.mjs",
+    "build:web": "pnpm gdb:wasm:check && pnpm build:wasm && pnpm web:boundary:check && pnpm i18n:check && tsc --noEmit && vite build --mode web && node scripts/finalize-web.mjs",
     "build:desktop": "tauri build -- --locked",
     "gdal:prepare": "node scripts/prepare-gdal.mjs",
     "gdal:verify": "node scripts/verify-gdal-runtime.mjs",
@@ -27,6 +27,7 @@
     "tauri": "tauri",
     "smoke": "playwright test",
     "i18n:check": "node scripts/check-i18n.mjs",
+    "web:boundary:check": "node scripts/check-web-boundary.mjs",
     "analysis:generate": "node scripts/analysis-catalog.mjs",
     "analysis:check": "node scripts/analysis-catalog.mjs --check"
   },
