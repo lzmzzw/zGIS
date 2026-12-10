@@ -36,9 +36,9 @@ fn extract_by_attribute_schema_is_compact_and_complete() {
 }
 
 #[test]
-fn default_catalog_covers_all_43_tools_without_duplicates() {
+fn default_catalog_covers_all_53_tools_without_duplicates() {
     let entries = default_tool_entries();
-    assert_eq!(entries.len(), 43, "expected 13 host + 30 spatial tools");
+    assert_eq!(entries.len(), 53, "expected 23 host + 30 spatial tools");
 
     let mut names = HashSet::new();
     for entry in &entries {
@@ -67,8 +67,35 @@ fn default_catalog_covers_all_43_tools_without_duplicates() {
         "inspect_gdb_layers",
         "inspect_excel_sheets",
         "export_split_by_attribute",
+        "set_layer_visibility",
+        "set_layer_style",
+        "zoom_to_layer",
+        "select_features",
+        "set_basemap",
+        "rename_layer",
+        "update_feature_attributes",
+        "delete_features",
+        "split_layer_to_memory",
+        "export_layer",
     ] {
         assert!(names.contains(host_tool), "missing host tool {host_tool}");
+    }
+    for (tool, expected_cat, expected_level) in [
+        ("set_layer_visibility", "view", "L1"),
+        ("set_layer_style", "style", "L1"),
+        ("zoom_to_layer", "view", "L1"),
+        ("select_features", "view", "L1"),
+        ("set_basemap", "view", "L1"),
+        ("rename_layer", "view", "L1"),
+        ("update_feature_attributes", "edit", "L2"),
+        ("delete_features", "edit", "L2"),
+        ("split_layer_to_memory", "edit", "L2"),
+        ("export_layer", "export", "L3"),
+        ("export_split_by_attribute", "export", "L3"),
+    ] {
+        let entry = entries.iter().find(|e| e.name == tool).unwrap();
+        assert_eq!(entry.category, expected_cat, "category mismatch for {tool}");
+        assert_eq!(entry.risk_level, expected_level, "risk_level mismatch for {tool}");
     }
     for spec in registry::ANALYSES {
         assert!(names.contains(spec.id()), "missing spatial tool {}", spec.id());
@@ -183,12 +210,57 @@ fn filters_empty_query_and_geometry_kind_boosting_work() {
             category: None,
             level: Some("L1".into()),
             active_geometry_kind: None,
-            limit: 10,
+            limit: 20,
         },
     );
     let l1_names: Vec<&str> = l1.iter().map(|h| h.name.as_str()).collect();
-    assert_eq!(l1_names, vec!["publish_result", "release_result"]);
+    assert_eq!(
+        l1_names,
+        vec![
+            "publish_result",
+            "release_result",
+            "set_layer_visibility",
+            "set_layer_style",
+            "zoom_to_layer",
+            "select_features",
+            "set_basemap",
+            "rename_layer",
+        ]
+    );
     assert!(l1.iter().all(|h| h.score == 0 && h.matched_terms.is_empty()));
+
+    let l2 = search_tools(
+        &entries,
+        &SearchRequest {
+            query: "".into(),
+            category: None,
+            level: Some("L2".into()),
+            active_geometry_kind: None,
+            limit: 10,
+        },
+    );
+    let l2_names: Vec<&str> = l2.iter().map(|h| h.name.as_str()).collect();
+    assert_eq!(
+        l2_names,
+        vec![
+            "update_feature_attributes",
+            "delete_features",
+            "split_layer_to_memory",
+        ]
+    );
+
+    let l3 = search_tools(
+        &entries,
+        &SearchRequest {
+            query: "".into(),
+            category: None,
+            level: Some("L3".into()),
+            active_geometry_kind: None,
+            limit: 10,
+        },
+    );
+    let l3_names: Vec<&str> = l3.iter().map(|h| h.name.as_str()).collect();
+    assert_eq!(l3_names, vec!["export_split_by_attribute", "export_layer"]);
 
     // Category filter narrows results
     let cache_hits = search_tools(
@@ -244,4 +316,57 @@ fn filters_empty_query_and_geometry_kind_boosting_work() {
     let serialized = serde_json::to_value(&as_polygon[0]).unwrap();
     assert!(serialized["score"].as_u64().unwrap() > 0);
     assert!(serialized["matched_terms"].is_array());
+}
+
+#[test]
+fn phase1c_bilingual_queries_hit_l1_l2_l3_tools() {
+    let entries = default_tool_entries();
+    let cases: [(&str, Option<&str>, &str); 22] = [
+        // Chinese queries
+        ("隐藏图层", None, "set_layer_visibility"),
+        ("按字段分类配色", Some("polygon"), "set_layer_style"),
+        ("缩放到图层", None, "zoom_to_layer"),
+        ("选中要素", Some("point"), "select_features"),
+        ("切换底图", None, "set_basemap"),
+        ("重命名图层", None, "rename_layer"),
+        ("批量修改属性", Some("polygon"), "update_feature_attributes"),
+        ("删除要素", Some("point"), "delete_features"),
+        ("拆分为内存图层", Some("polygon"), "split_layer_to_memory"),
+        ("导出GeoPackage", Some("polygon"), "export_layer"),
+        ("按属性拆分导出", Some("polygon"), "export_split_by_attribute"),
+        // English queries
+        ("hide layer visibility", None, "set_layer_visibility"),
+        ("categorized choropleth style labels", Some("polygon"), "set_layer_style"),
+        ("zoom fit viewport bbox", None, "zoom_to_layer"),
+        ("highlight select features", Some("point"), "select_features"),
+        ("switch osm basemap tile", None, "set_basemap"),
+        ("rename layer display name", None, "rename_layer"),
+        ("batch update feature attributes", Some("polygon"), "update_feature_attributes"),
+        ("delete features from working copy", Some("point"), "delete_features"),
+        ("split layer to memory layers", Some("polygon"), "split_layer_to_memory"),
+        ("export layer to gpkg geopackage", Some("polygon"), "export_layer"),
+        ("export split by attribute directory", Some("polygon"), "export_split_by_attribute"),
+    ];
+
+    let mut misses = Vec::new();
+    for (query, geom, expected) in cases {
+        let hits = search_tools(
+            &entries,
+            &SearchRequest {
+                query: query.to_owned(),
+                category: None,
+                level: None,
+                active_geometry_kind: geom.map(str::to_owned),
+                limit: 3,
+            },
+        );
+        let top3: Vec<String> = hits.iter().map(|h| h.name.clone()).collect();
+        if !top3.iter().any(|name| name == expected) {
+            misses.push((query, expected, top3));
+        }
+    }
+    assert!(
+        misses.is_empty(),
+        "Phase 1C bilingual search misses: {misses:?}"
+    );
 }

@@ -135,6 +135,8 @@ import {
   desktop,
   download,
   onFilesDropped,
+  onL3ConfirmUpdate,
+  onMcpUiCommand,
   type DroppedFiles,
   readNativeFiles,
   type InputFile,
@@ -142,6 +144,20 @@ import {
   type DbConnection,
   type AnalysisLayer,
 } from "./bridge";
+import L3ConfirmBar from "./components/L3ConfirmBar";
+import {
+  applyFeatureAttributeUpdates,
+  applyFeatureDeletions,
+  buildLayerStylePatch,
+  extractLayerDisplayPatch,
+  summarizeLayerForAgent,
+  type AgentContextSnapshot,
+  type AiTimelineEntry,
+  type FeatureAttributeUpdate,
+  type McpUiCommand,
+  type PendingL3Action,
+  type ViewportCommand,
+} from "./mcpUiBridge";
 
 type WorkspaceContext =
   | {
@@ -373,6 +389,10 @@ export default function App() {
   const [finishNonce, setFinishNonce] = useState(0);
   const [nodeCount, setNodeCount] = useState(0);
   const [fitNonce, setFitNonce] = useState(0);
+  const [viewportCommand, setViewportCommand] = useState<ViewportCommand>();
+  const [pendingL3, setPendingL3] = useState<PendingL3Action[]>([]);
+  const [aiTimeline, setAiTimeline] = useState<AiTimelineEntry[]>([]);
+  const aiUndoCallbacks = useRef(new Map<string, () => void>());
   const coordsRef = useRef<HTMLDivElement>(null);
   const updatePosition = useCallback((coords: number[]) => {
     if (coordsRef.current && coords.length >= 2) {
@@ -508,6 +528,642 @@ export default function App() {
     () => layers.find((layer) => layer.id === activeId),
     [layers, activeId],
   );
+  const activeIdRef = useRef(activeId);
+  activeIdRef.current = activeId;
+  const selectedIdRef = useRef(selectedId);
+  selectedIdRef.current = selectedId;
+  const analysisFocusRef = useRef(analysisFocus);
+  analysisFocusRef.current = analysisFocus;
+  const basemapRef = useRef(basemap);
+  basemapRef.current = basemap;
+  const basemapVisibleRef = useRef(basemapVisible);
+  basemapVisibleRef.current = basemapVisible;
+  const servicesRef = useRef(services);
+  servicesRef.current = services;
+  const boundsRef = useRef(bounds);
+  boundsRef.current = bounds;
+  const inspectorRef = useRef(inspector);
+  inspectorRef.current = inspector;
+  const editingLayerIdRef = useRef(editingLayerId);
+  editingLayerIdRef.current = editingLayerId;
+
+  const recordAiTimeline = useCallback(
+    (cmd: McpUiCommand, undo?: () => void) => {
+      const entryId = cmd.requestId || crypto.randomUUID();
+      if (undo) {
+        aiUndoCallbacks.current.set(entryId, undo);
+      }
+      const entry: AiTimelineEntry = {
+        id: entryId,
+        requestId: cmd.requestId,
+        tool: cmd.tool,
+        level: cmd.level,
+        summary: cmd.summary || cmd.tool,
+        timestampMs: Date.now(),
+        undoable: Boolean(undo),
+        undone: false,
+      };
+      setAiTimeline((prev) => {
+        const next = [entry, ...prev];
+        if (next.length > 50) {
+          for (const dropped of next.slice(50)) {
+            aiUndoCallbacks.current.delete(dropped.id);
+          }
+          return next.slice(0, 50);
+        }
+        return next;
+      });
+    },
+    [],
+  );
+
+  const handleUndoAiEntry = useCallback((entryId: string) => {
+    const rollback = aiUndoCallbacks.current.get(entryId);
+    if (!rollback) return;
+    aiUndoCallbacks.current.delete(entryId);
+    try {
+      rollback();
+      setAiTimeline((prev) =>
+        prev.map((item) =>
+          item.id === entryId ? { ...item, undone: true } : item,
+        ),
+      );
+      setStatus("已撤销 AI 操作");
+    } catch (reason) {
+      setError(errorText(reason));
+    }
+  }, []);
+
+  const handleClearAiTimeline = useCallback(() => {
+    aiUndoCallbacks.current.clear();
+    setAiTimeline([]);
+  }, []);
+
+  const handleL3Decide = useCallback(
+    async (requestId: string, approve: boolean) => {
+      try {
+        await api.l3ConfirmDecide(requestId, approve);
+        setPendingL3((prev) =>
+          prev.filter((item) => item.requestId !== requestId),
+        );
+        setStatus(approve ? "已允许本次磁盘写入" : "已拒绝本次磁盘写入");
+      } catch (reason) {
+        setError(errorText(reason));
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!desktop) return;
+    let disposed = false;
+    let cleanup: (() => void) | undefined;
+    void api
+      .l3PendingList()
+      .then((list) => {
+        if (!disposed && Array.isArray(list)) setPendingL3(list);
+      })
+      .catch(() => {});
+    void onL3ConfirmUpdate((list) => {
+      if (!disposed && Array.isArray(list)) setPendingL3(list);
+    })
+      .then((unlisten) => {
+        if (disposed) unlisten();
+        else cleanup = unlisten;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      cleanup?.();
+    };
+  }, []);
+
+  const pushLayerHistory = (layer: DocumentLayer) => {
+    const h = histories.current.get(layer.id) ?? { past: [], future: [] };
+    h.pastFields ??= h.past.map(() => layer.fieldNames ?? []);
+    h.pastSchemas ??= h.past.map(() => layer.schemaChanges ?? []);
+    h.past.push(layer.features);
+    h.pastFields.push(layer.fieldNames ?? []);
+    h.pastSchemas.push(layer.schemaChanges ?? []);
+    if (h.past.length > 30) {
+      h.past.shift();
+      h.pastFields.shift();
+      h.pastSchemas.shift();
+    }
+    h.future = [];
+    h.futureFields = [];
+    h.futureSchemas = [];
+    histories.current.set(layer.id, h);
+    refreshHistory((n) => n + 1);
+  };
+
+  const mcpUiCommandHandler = useRef<(cmd: McpUiCommand) => void>(() => {});
+  mcpUiCommandHandler.current = (cmd) => {
+    const finish = (ok: boolean, result?: unknown, err?: string) => {
+      void api.mcpUiAck(cmd.requestId, ok, result, err).catch(() => {});
+    };
+    try {
+      const payload = cmd.payload ?? {};
+      const findLayer = (rawLayerId: unknown): DocumentLayer => {
+        if (typeof rawLayerId !== "string" || !rawLayerId.trim()) {
+          throw new Error("缺少有效的 layerId 参数");
+        }
+        const found = currentLayers.current.find((l) => l.id === rawLayerId);
+        if (!found) throw new Error("未找到指定图层");
+        return found;
+      };
+
+      switch (cmd.tool) {
+        case "set_layer_visibility": {
+          const layer = findLayer(payload.layerId);
+          if (typeof payload.visible !== "boolean") {
+            throw new Error("visible 必须为布尔值");
+          }
+          const visible = payload.visible;
+          const previousVisible = layer.visible;
+          const next = currentLayers.current.map((l) =>
+            l.id === layer.id ? { ...l, visible } : l,
+          );
+          currentLayers.current = next;
+          setLayers(next);
+          recordAiTimeline(cmd, () => {
+            setLayers((old) => {
+              const restored = old.map((l) =>
+                l.id === layer.id ? { ...l, visible: previousVisible } : l,
+              );
+              currentLayers.current = restored;
+              return restored;
+            });
+          });
+          setStatus(visible ? "已显示图层" : "已隐藏图层");
+          finish(true, { layerId: layer.id, visible, previousVisible });
+          return;
+        }
+
+        case "set_layer_style": {
+          const layer = findLayer(payload.layerId);
+          const previousPatch = extractLayerDisplayPatch(layer);
+          const nextPatch = buildLayerStylePatch(layer, payload);
+          const next = currentLayers.current.map((l) =>
+            l.id === layer.id ? { ...l, ...nextPatch } : l,
+          );
+          currentLayers.current = next;
+          setLayers(next);
+          if (inspectorRef.current?.layerId === layer.id) {
+            setStylePreview(undefined);
+            setInspector((old) =>
+              old && old.layerId === layer.id
+                ? { ...old, nonce: old.nonce + 1 }
+                : old,
+            );
+          }
+          recordAiTimeline(cmd, () => {
+            setLayers((old) => {
+              const restored = old.map((l) =>
+                l.id === layer.id ? { ...l, ...previousPatch } : l,
+              );
+              currentLayers.current = restored;
+              return restored;
+            });
+            if (inspectorRef.current?.layerId === layer.id) {
+              setStylePreview(undefined);
+              setInspector((old) =>
+                old && old.layerId === layer.id
+                  ? { ...old, nonce: old.nonce + 1 }
+                  : old,
+              );
+            }
+          });
+          setStatus("图层样式已更新");
+          finish(true, { layerId: layer.id, applied: true });
+          return;
+        }
+
+        case "zoom_to_layer": {
+          let layerId: string | undefined;
+          if (payload.layerId !== undefined && payload.layerId !== null) {
+            layerId = findLayer(payload.layerId).id;
+          }
+          let bbox: [number, number, number, number] | undefined;
+          if (payload.bbox !== undefined && payload.bbox !== null) {
+            if (
+              !Array.isArray(payload.bbox) ||
+              payload.bbox.length !== 4 ||
+              payload.bbox.some(
+                (v) => typeof v !== "number" || !Number.isFinite(v),
+              )
+            ) {
+              throw new Error("bbox 必须为 4 个有限经纬度数值");
+            }
+            const [w, s, e, n] = payload.bbox as [
+              number,
+              number,
+              number,
+              number,
+            ];
+            if (w > e || s > n) {
+              throw new Error("bbox 最小坐标不能大于最大坐标");
+            }
+            bbox = [w, s, e, n];
+          }
+          let featureIds: string[] | undefined;
+          if (payload.featureIds !== undefined && payload.featureIds !== null) {
+            if (
+              !Array.isArray(payload.featureIds) ||
+              payload.featureIds.some((id) => typeof id !== "string" || !id)
+            ) {
+              throw new Error("featureIds 必须为非空字符串数组");
+            }
+            featureIds = payload.featureIds as string[];
+          }
+          const prevBounds =
+            boundsRef.current.length === 4 &&
+            boundsRef.current.every(Number.isFinite)
+              ? ([...boundsRef.current] as [number, number, number, number])
+              : undefined;
+          setViewportCommand((old) => ({
+            nonce: (old?.nonce ?? 0) + 1,
+            layerId,
+            bbox,
+            featureIds,
+          }));
+          recordAiTimeline(
+            cmd,
+            prevBounds
+              ? () => {
+                  setViewportCommand((old) => ({
+                    nonce: (old?.nonce ?? 0) + 1,
+                    bbox: prevBounds,
+                  }));
+                }
+              : undefined,
+          );
+          finish(true, {
+            zoomed: true,
+            layerId: layerId ?? null,
+            bbox: bbox ?? null,
+            featureCount: featureIds?.length ?? null,
+          });
+          return;
+        }
+
+        case "select_features": {
+          const layer = findLayer(payload.layerId);
+          if (
+            editingLayerIdRef.current &&
+            editingLayerIdRef.current !== layer.id
+          ) {
+            throw new Error("当前正在编辑其他图层，请先退出编辑再切换图层");
+          }
+          if (
+            !Array.isArray(payload.featureIds) ||
+            payload.featureIds.length > 5000 ||
+            payload.featureIds.some((id) => typeof id !== "string" || !id)
+          ) {
+            throw new Error("featureIds 必须为不超过 5000 项的字符串数组");
+          }
+          const requested = payload.featureIds as string[];
+          const existing = new Set(layer.features.map((f) => f.id));
+          const matched: string[] = [];
+          const missingIds: string[] = [];
+          const seen = new Set<string>();
+          for (const id of requested) {
+            if (seen.has(id)) continue;
+            seen.add(id);
+            if (existing.has(id)) matched.push(id);
+            else missingIds.push(id);
+          }
+          const fit = Boolean(payload.fit);
+          const prevActiveId = activeIdRef.current;
+          const prevSelectedId = selectedIdRef.current;
+          const prevFocus = analysisFocusRef.current;
+          setActiveId(layer.id);
+          setSelectedId(matched[0]);
+          setAnalysisFocus(
+            matched.length > 0
+              ? { layerId: layer.id, featureIds: matched, fit }
+              : undefined,
+          );
+          recordAiTimeline(cmd, () => {
+            setActiveId(prevActiveId);
+            setSelectedId(prevSelectedId);
+            setAnalysisFocus(prevFocus);
+          });
+          finish(true, {
+            layerId: layer.id,
+            selectedCount: matched.length,
+            missingIds,
+          });
+          return;
+        }
+
+        case "set_basemap": {
+          const hasBasemapId =
+            payload.basemapId !== undefined && payload.basemapId !== null;
+          const hasVisible =
+            payload.visible !== undefined && payload.visible !== null;
+          if (!hasBasemapId && !hasVisible) {
+            throw new Error("请提供 basemapId 或 visible 参数");
+          }
+          let nextBasemapId = basemapRef.current;
+          if (hasBasemapId) {
+            if (typeof payload.basemapId !== "string" || !payload.basemapId.trim()) {
+              throw new Error("basemapId 必须为非空字符串");
+            }
+            const targetId = payload.basemapId.trim();
+            if (targetId !== "none") {
+              const service = servicesRef.current.find(
+                (s) => s.id === targetId && s.enabled !== false,
+              );
+              if (!service) {
+                throw new Error("未找到指定的可用底图服务");
+              }
+            }
+            nextBasemapId = targetId;
+          }
+          if (hasVisible && typeof payload.visible !== "boolean") {
+            throw new Error("visible 必须为布尔值");
+          }
+          const prevBasemap = basemapRef.current;
+          const prevVisible = basemapVisibleRef.current;
+          const nextVisible = hasVisible
+            ? (payload.visible as boolean)
+            : nextBasemapId === "none"
+              ? false
+              : prevVisible;
+          if (hasBasemapId) setBasemap(nextBasemapId);
+          if (hasVisible || nextBasemapId === "none")
+            setBasemapVisible(nextVisible);
+          recordAiTimeline(cmd, () => {
+            setBasemap(prevBasemap);
+            setBasemapVisible(prevVisible);
+          });
+          finish(true, { basemapId: nextBasemapId, visible: nextVisible });
+          return;
+        }
+
+        case "rename_layer": {
+          const layer = findLayer(payload.layerId);
+          if (typeof payload.displayName !== "string") {
+            throw new Error("displayName 必须为字符串");
+          }
+          const trimmed = payload.displayName.trim();
+          if (!trimmed || trimmed.length > 120) {
+            throw new Error("图层显示名称须为 1 至 120 个字符");
+          }
+          const prevDisplayName = layer.displayName;
+          const nextDisplayName = trimmed === layer.name ? undefined : trimmed;
+          const next = currentLayers.current.map((l) =>
+            l.id === layer.id ? { ...l, displayName: nextDisplayName } : l,
+          );
+          currentLayers.current = next;
+          setLayers(next);
+          recordAiTimeline(cmd, () => {
+            setLayers((old) => {
+              const restored = old.map((l) =>
+                l.id === layer.id
+                  ? { ...l, displayName: prevDisplayName }
+                  : l,
+              );
+              currentLayers.current = restored;
+              return restored;
+            });
+          });
+          setStatus("图层别名已设置");
+          finish(true, { layerId: layer.id, displayName: trimmed });
+          return;
+        }
+
+        case "update_feature_attributes": {
+          const layer = findLayer(payload.layerId);
+          if (isGdbLayer(layer)) {
+            throw new Error("GDB 图层只读，不能直接修改属性");
+          }
+          const res = applyFeatureAttributeUpdates(
+            layer,
+            payload.updates as FeatureAttributeUpdate[],
+          );
+          const prevFeatures = layer.features;
+          const prevFieldNames = layer.fieldNames;
+          const prevDirty = layer.dirty;
+          pushLayerHistory(layer);
+          const next = currentLayers.current.map((l) =>
+            l.id === layer.id
+              ? {
+                  ...l,
+                  features: res.features,
+                  fieldNames: res.fieldNames,
+                  dirty: true,
+                }
+              : l,
+          );
+          currentLayers.current = next;
+          setLayers(next);
+          recordAiTimeline(cmd, () => {
+            setLayers((old) => {
+              const restored = old.map((l) =>
+                l.id === layer.id
+                  ? {
+                      ...l,
+                      features: prevFeatures,
+                      fieldNames: prevFieldNames,
+                      dirty: prevDirty,
+                    }
+                  : l,
+              );
+              currentLayers.current = restored;
+              return restored;
+            });
+          });
+          setStatus("属性已更新");
+          finish(true, {
+            layerId: layer.id,
+            updatedCount: res.updatedCount,
+            missingIds: res.missingIds,
+          });
+          return;
+        }
+
+        case "delete_features": {
+          const layer = findLayer(payload.layerId);
+          if (isGdbLayer(layer)) {
+            throw new Error("GDB 图层只读，不能直接删除要素");
+          }
+          const res = applyFeatureDeletions(
+            layer,
+            payload.featureIds as string[],
+          );
+          const prevFeatures = layer.features;
+          const prevDirty = layer.dirty;
+          const prevSelectedId = selectedIdRef.current;
+          pushLayerHistory(layer);
+          const next = currentLayers.current.map((l) =>
+            l.id === layer.id
+              ? { ...l, features: res.features, dirty: true }
+              : l,
+          );
+          currentLayers.current = next;
+          setLayers(next);
+          if (
+            activeIdRef.current === layer.id &&
+            selectedIdRef.current &&
+            !res.features.some((f) => f.id === selectedIdRef.current)
+          ) {
+            setSelectedId(undefined);
+          }
+          recordAiTimeline(cmd, () => {
+            setLayers((old) => {
+              const restored = old.map((l) =>
+                l.id === layer.id
+                  ? { ...l, features: prevFeatures, dirty: prevDirty }
+                  : l,
+              );
+              currentLayers.current = restored;
+              return restored;
+            });
+            if (activeIdRef.current === layer.id) {
+              setSelectedId(prevSelectedId);
+            }
+          });
+          setStatus("已删除要素，可撤销或保存编辑");
+          finish(true, {
+            layerId: layer.id,
+            deletedCount: res.deletedCount,
+            remainingCount: res.features.length,
+            missingIds: res.missingIds,
+          });
+          return;
+        }
+
+        case "split_layer_to_memory": {
+          const rawLayers = payload.layers;
+          if (!Array.isArray(rawLayers) || rawLayers.length === 0) {
+            throw new Error("拆分结果图层列表为空");
+          }
+          const added: DocumentLayer[] = rawLayers.map((raw, index) => {
+            if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+              throw new Error("拆分图层数据格式无效");
+            }
+            const item = raw as {
+              name?: unknown;
+              features?: unknown;
+            };
+            const name =
+              typeof item.name === "string" && item.name.trim()
+                ? item.name.trim()
+                : `split_${index + 1}.geojson`;
+            const featureList = Array.isArray(item.features)
+              ? item.features
+              : [];
+            const geoFeatures = importGeoJSON(
+              JSON.stringify({
+                type: "FeatureCollection",
+                features: featureList,
+              }),
+            );
+            return makeLayer(name, geoFeatures, "geojson", {
+              dirty: true,
+              warnings: ["按属性拆分的内存副本，核对后可保存或导出。"],
+            });
+          });
+          const prevActiveId = activeIdRef.current;
+          const addedIds = added.map((l) => l.id);
+          const next = [...currentLayers.current, ...added];
+          currentLayers.current = next;
+          setLayers(next);
+          setActiveId(added[0].id);
+          setLayersOpen(true);
+          setViewportCommand((old) => ({
+            nonce: (old?.nonce ?? 0) + 1,
+            layerId: added[0].id,
+          }));
+          recordAiTimeline(cmd, () => {
+            const idSet = new Set(addedIds);
+            setLayers((old) => {
+              const remaining = old.filter((l) => !idSet.has(l.id));
+              currentLayers.current = remaining;
+              setActiveId((curr) => {
+                if (!curr || !idSet.has(curr)) return curr;
+                if (
+                  prevActiveId &&
+                  remaining.some((l) => l.id === prevActiveId)
+                ) {
+                  return prevActiveId;
+                }
+                return remaining[0]?.id;
+              });
+              return remaining;
+            });
+          });
+          setStatus(`已拆分为 ${added.length} 个内存图层`);
+          finish(true, {
+            layerIds: addedIds,
+            layerCount: added.length,
+            layers: added.map((l) => ({
+              id: l.id,
+              name: l.name,
+              featureCount: l.features.length,
+            })),
+          });
+          return;
+        }
+
+        default: {
+          throw new Error("不支持的界面控制指令");
+        }
+      }
+    } catch (reason) {
+      finish(false, undefined, errorText(reason));
+    }
+  };
+
+  useEffect(() => {
+    if (!desktop) return;
+    let disposed = false;
+    let cleanup: (() => void) | undefined;
+    void onMcpUiCommand((cmd) => {
+      if (!disposed) mcpUiCommandHandler.current(cmd);
+    })
+      .then((unlisten) => {
+        if (disposed) unlisten();
+        else cleanup = unlisten;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      cleanup?.();
+    };
+  }, []);
+
+  const agentContextSnapshot = useMemo<AgentContextSnapshot>(() => {
+    const layerSummaries = layers.map(summarizeLayerForAgent);
+    const activeSummary = activeId
+      ? layerSummaries.find((item) => item.id === activeId)
+      : undefined;
+    const selectedFeatureIds =
+      analysisFocus &&
+      analysisFocus.layerId === activeId &&
+      analysisFocus.featureIds.length > 0
+        ? analysisFocus.featureIds
+        : selectedId
+          ? [selectedId]
+          : [];
+    const viewportBbox =
+      bounds.length === 4 && bounds.every(Number.isFinite)
+        ? ([bounds[0], bounds[1], bounds[2], bounds[3]] as [
+            number,
+            number,
+            number,
+            number,
+          ])
+        : undefined;
+    return {
+      activeLayer: activeSummary,
+      selectedFeatureIds,
+      viewportBbox,
+      layers: layerSummaries,
+    };
+  }, [layers, activeId, selectedId, analysisFocus, bounds]);
   useMcpSync(layers, activeId, recoveryReady, setError);
   const pendingAnalysis = useRef<AnalysisLayer[]>([]);
   const analysisInFlight = useRef<Promise<void> | null>(null);
@@ -3513,6 +4169,9 @@ export default function App() {
             e.target.value = "";
           }}
         />
+        {desktop && pendingL3.length > 0 && (
+          <L3ConfirmBar actions={pendingL3} onDecide={handleL3Decide} />
+        )}
         <main
           hidden={
             modal === "settings" ||
@@ -4109,6 +4768,7 @@ export default function App() {
                 basemap={basemap}
                 basemapVisible={configReady && basemapVisible}
                 fitNonce={fitNonce}
+                viewportCommand={viewportCommand}
                 onSelect={(id) => { setAnalysisFocus(undefined); selectFeature(id, true); }}
                 onEdit={onGeometry}
                 onPosition={updatePosition}
@@ -4736,7 +5396,14 @@ export default function App() {
               )}
               {agentMounted && desktop && (
                 <div className="processing-toolbox-host" hidden={!agentOpen}>
-                  <AgentPanel onClose={() => setAgentOpen(false)} />
+                  <AgentPanel
+                    onClose={() => setAgentOpen(false)}
+                    contextSnapshot={agentContextSnapshot}
+                    aiTimeline={aiTimeline}
+                    pendingL3Count={pendingL3.length}
+                    onUndoAiEntry={handleUndoAiEntry}
+                    onClearAiTimeline={handleClearAiTimeline}
+                  />
                 </div>
               )}
               </Suspense>

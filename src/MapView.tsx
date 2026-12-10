@@ -33,6 +33,7 @@ import { defaults as defaultControls } from "ol/control";
 import type Feature from "ol/Feature";
 import type Geometry from "ol/geom/Geometry";
 import type { DocumentLayer, GeoFeature } from "./domain/types";
+import type { ViewportCommand } from "./mcpUiBridge";
 import { scheduleMapFeatures, syncMapFeatures } from "./mapLayerSync";
 import { validateXyzUrl, type BasemapService } from "./basemaps";
 import {
@@ -68,6 +69,7 @@ interface Props {
   basemap: string;
   basemapVisible: boolean;
   fitNonce: number;
+  viewportCommand?: ViewportCommand;
   onSelect: (id?: string) => void;
   onEdit: (feature: GeoFeature, insert: boolean) => boolean | void;
   onPosition: (xy: number[]) => void;
@@ -116,6 +118,7 @@ export default function MapView(props: Props) {
   const syncJobs = useRef(new globalThis.Map<string, { features: GeoFeature[]; cancel: () => void }>());
   const fitAfterSync = useRef(new Set<string>());
   const featureFitAfterSync = useRef<{ layerId: string; featureId: string } | undefined>(undefined);
+  const viewportCommandAfterSync = useRef<ViewportCommand | undefined>(undefined);
   const [syncing, setSyncing] = useState(false);
   const current = useRef(props);
   current.current = props;
@@ -156,6 +159,62 @@ export default function MapView(props: Props) {
       }
       fitExtent(mapRef.current, extent);
     }
+  };
+  const executeViewportCommand = (command: ViewportCommand) => {
+    if (
+      command.bbox &&
+      command.bbox.length === 4 &&
+      command.bbox.every(Number.isFinite)
+    ) {
+      const [rawWest, rawSouth, rawEast, rawNorth] = command.bbox;
+      const west = Math.max(-180, Math.min(180, rawWest));
+      const east = Math.max(-180, Math.min(180, rawEast));
+      const south = Math.max(-85.05112878, Math.min(85.05112878, rawSouth));
+      const north = Math.max(-85.05112878, Math.min(85.05112878, rawNorth));
+      const extent = transformExtent(
+        [west, south, east, north],
+        "EPSG:4326",
+        "EPSG:3857",
+      );
+      fitExtent(mapRef.current, extent);
+      return;
+    }
+    if (command.featureIds?.length) {
+      const targetLayerId = command.layerId ?? current.current.activeId ?? "";
+      if (!targetLayerId) return;
+      if (syncJobs.current.has(targetLayerId)) {
+        viewportCommandAfterSync.current = command;
+        return;
+      }
+      const source = vectorRefs.current.get(targetLayerId)?.getSource();
+      if (!source) return;
+      const extent = createEmpty();
+      for (const id of command.featureIds) {
+        const box = source.getFeatureById(id)?.getGeometry()?.getExtent();
+        if (box?.every(Number.isFinite)) extend(extent, box);
+      }
+      fitExtent(mapRef.current, extent);
+      return;
+    }
+    if (command.layerId) {
+      if (syncJobs.current.has(command.layerId)) {
+        viewportCommandAfterSync.current = command;
+        return;
+      }
+      const source = vectorRefs.current.get(command.layerId)?.getSource();
+      if (source && !source.isEmpty()) fitExtent(mapRef.current, source.getExtent());
+      return;
+    }
+    const extent = createEmpty();
+    for (const item of current.current.layers) {
+      if (!item.visible) continue;
+      const source = vectorRefs.current.get(item.id)?.getSource();
+      if (source && !source.isEmpty()) {
+        const box = source.getExtent();
+        if (box && box.every(Number.isFinite)) extend(extent, box);
+      }
+    }
+    fitExtent(mapRef.current, extent);
   };
   useEffect(() => {
     const base = new TileLayer();
@@ -402,6 +461,14 @@ export default function MapView(props: Props) {
               }
             }
             syncAnalysisFocus();
+            const pendingViewport = viewportCommandAfterSync.current;
+            if (
+              pendingViewport &&
+              (pendingViewport.layerId ?? current.current.activeId) === item.id
+            ) {
+              viewportCommandAfterSync.current = undefined;
+              executeViewportCommand(pendingViewport);
+            }
           }, () => gestureRef.current);
           syncJobs.current.set(item.id, { features: item.features, cancel });
         }
@@ -436,6 +503,11 @@ export default function MapView(props: Props) {
     const geometry = feature?.getGeometry();
     if (geometry) fitExtent(mapRef.current, geometry.getExtent());
   }, [props.featureFitNonce]);
+  useEffect(() => {
+    if (props.viewportCommand?.nonce) {
+      executeViewportCommand(props.viewportCommand);
+    }
+  }, [props.viewportCommand?.nonce]);
   useEffect(() => { syncAnalysisFocus(); }, [props.analysisFocus, props.activeId, props.layers]);
   useEffect(() => {
     if (props.finishNonce) finishDrawingRef.current?.();

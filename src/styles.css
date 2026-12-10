@@ -2090,3 +2090,128 @@ textarea {
   overflow: auto;
   font-size: 12px;
 }
+
+/* L3 磁盘写入非阻塞顶部确认条 */
+.l3-confirm-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 12px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  box-shadow: inset 0 2px 0 0 var(--warning);
+  color: var(--text);
+  font-size: var(--font-size-sm);
+  flex-shrink: 0;
+  z-index: 4;
+  flex-wrap: wrap;
+}
+.l3-confirm-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 420px;
+  flex-wrap: wrap;
+}
+.l3-confirm-icon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--warning);
+  flex-shrink: 0;
+}
+.l3-confirm-queue {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--warning-fill);
+  color: var(--warning);
+  border: 1px solid var(--border);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-semibold);
+  flex-shrink: 0;
+}
+.l3-confirm-title {
+  font-weight: var(--font-weight-semibold);
+  color: var(--text);
+  flex-shrink: 0;
+}
+.l3-confirm-path {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text);
+  max-width: 360px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.l3-confirm-meta {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  font-size: var(--font-size-xs);
+  white-space: nowrap;
+}
+.l3-confirm-overwrite {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--danger-fill);
+  color: var(--danger);
+  border: 1px solid var(--danger);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-medium);
+  white-space: nowrap;
+}
+.l3-confirm-summary {
+  color: var(--muted);
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.l3-confirm-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.l3-confirm-countdown {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--font-size-xs);
+  white-space: nowrap;
+}
+.l3-confirm-approve {
+  height: 28px;
+  padding: 0 10px;
+  font-size: var(--font-size-sm);
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--primary-text);
+  font-weight: var(--font-weight-medium);
+}
+.l3-confirm-approve:hover:not(:disabled) {
+  background: var(--primary-hover);
+  border-color: var(--primary-hover);
+}
+.l3-confirm-reject {
+  height: 28px;
+  padding: 0 10px;
+  font-size: var(--font-size-sm);
+  background: var(--surface);
+  border-color: var(--border);
+  color: var(--text);
+}
+.l3-confirm-reject:hover:not(:disabled) {
+  background: var(--danger-fill);
+  border-color: var(--danger);
+  color: var(--danger);
+}

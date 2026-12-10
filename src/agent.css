@@ -12,7 +12,7 @@
   color: var(--muted);
 }
 .gis-agent-toolbar {
-  padding: 12px 16px 0;
+  padding: 12px 16px 8px;
 }
 .gis-agent-choices {
   display: flex;
@@ -27,6 +27,59 @@
 .gis-agent-launch:hover:not(:disabled) {
   background: var(--primary-hover);
 }
+.gis-agent-context-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 16px 10px;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  flex-shrink: 0;
+}
+.gis-agent-context-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.gis-agent-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  font-size: var(--font-size-xs);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.gis-agent-badge-accent {
+  color: var(--accent);
+  background: var(--selected);
+}
+.gis-agent-badge-warning {
+  color: var(--warning);
+  background: var(--warning-fill);
+  border-color: var(--warning);
+  font-weight: var(--font-weight-medium);
+}
+.gis-agent-context-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.gis-agent-inject-btn {
+  height: 26px;
+  padding: 0 8px;
+  font-size: var(--font-size-xs);
+  gap: 4px;
+}
 .gis-agent-hint {
   font-size: var(--font-size-sm);
   line-height: 1.6;
@@ -40,12 +93,125 @@
   color: var(--danger);
   background: var(--danger-fill);
   padding: 9px;
-  margin: 0 14px 10px;
+  margin: 8px 14px 10px;
   overflow-wrap: anywhere;
 }
 .gis-agent-terminal {
   flex: 1;
   min-height: 0;
   overflow: hidden;
-  padding: 0 8px 8px;
+  padding: 4px 8px 8px;
+}
+.gis-ai-timeline {
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+}
+.gis-ai-timeline-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 10px;
+  gap: 8px;
+}
+.gis-ai-timeline-toggle {
+  height: 26px;
+  padding: 0 6px;
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-medium);
+  color: var(--text);
+  gap: 6px;
+}
+.gis-ai-timeline-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+}
+.gis-ai-timeline-clear {
+  height: 24px;
+  padding: 0 6px;
+  font-size: var(--font-size-xs);
+  color: var(--muted);
+  gap: 4px;
+}
+.gis-ai-timeline-body {
+  max-height: 180px;
+  overflow-y: auto;
+  border-top: 1px solid var(--border);
+  background: var(--panel);
+}
+.gis-ai-timeline-empty {
+  margin: 0;
+  padding: 10px 14px;
+  font-size: var(--font-size-xs);
+  color: var(--muted);
+}
+.gis-ai-timeline-list {
+  list-style: none;
+  margin: 0;
+  padding: 4px 0;
+}
+.gis-ai-timeline-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  font-size: var(--font-size-xs);
+  border-bottom: 1px solid var(--border);
+}
+.gis-ai-timeline-item:last-child {
+  border-bottom: none;
+}
+.gis-ai-timeline-item.undone {
+  opacity: 0.6;
+}
+.gis-ai-level {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: var(--font-weight-semibold);
+  font-family: var(--font-mono);
+  flex-shrink: 0;
+}
+.gis-ai-level-l1 {
+  background: var(--selected);
+  color: var(--accent);
+}
+.gis-ai-level-l2 {
+  background: var(--warning-fill);
+  color: var(--warning);
+}
+.gis-ai-summary {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+.gis-ai-time {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  flex-shrink: 0;
+}
+.gis-ai-undo-btn {
+  height: 22px;
+  padding: 0 6px;
+  font-size: var(--font-size-xs);
+  gap: 3px;
+  flex-shrink: 0;
 }

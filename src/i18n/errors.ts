@@ -1259,6 +1259,47 @@ BATCH_STEP_FAILED: 步骤 {0} ({1}, index={2}) 执行失败：{3}|BATCH_STEP_FAI
 累计坐标超过 2000000 预算|Total coordinates exceed the 2,000,000 budget
 经度|Longitude
 纬度|Latitude
+UI_CONTROL_UNAVAILABLE: 桌面窗口未就绪，无法执行界面控制操作|UI_CONTROL_UNAVAILABLE: Desktop window is not ready to execute UI commands
+UI_CONTROL_UNAVAILABLE: 桌面窗口未就绪，无法确认磁盘写入操作|UI_CONTROL_UNAVAILABLE: Desktop window is not ready to confirm disk write operations
+UI_CONTROL_UNAVAILABLE: 桌面窗口已关闭，界面控制已取消|UI_CONTROL_UNAVAILABLE: Desktop window closed; UI control command cancelled
+UI_CONTROL_UNAVAILABLE: 该工具仅支持通过异步 MCP 通道执行|UI_CONTROL_UNAVAILABLE: This tool can only run via the async MCP channel
+UI_CONTROL_TIMEOUT: 桌面界面控制响应超时|UI_CONTROL_TIMEOUT: Desktop UI control command timed out
+桌面界面执行失败|Desktop UI command failed
+CONFIRM_QUEUE_FULL: 待确认的磁盘写入请求已达上限，请先处理当前确认条|CONFIRM_QUEUE_FULL: Pending disk write confirmations reached the limit; resolve existing prompts first
+USER_REJECTED: 用户已拒绝本次磁盘写入操作|USER_REJECTED: Disk write operation was rejected by the user
+USER_REJECTED: 磁盘写入确认已取消，未写入任何文件|USER_REJECTED: Disk write confirmation was cancelled; no files were written
+CONFIRM_TIMEOUT: 磁盘写入确认已超时，未写入任何文件|CONFIRM_TIMEOUT: Disk write confirmation timed out; no files were written
+BATCH_L3_FORBIDDEN: 落盘导出工具不能在 zgis_batch 中执行，请单独调用并经桌面确认|BATCH_L3_FORBIDDEN: Disk export tools cannot run inside zgis_batch; invoke them individually with desktop confirmation
+后台工具执行任务异常|Background tool execution task failed
+bbox 必须为 4 个有效 WGS84 数值|bbox must be 4 valid WGS84 numbers
+bbox 坐标必须为有限数值|bbox coordinates must be finite numbers
+bbox 坐标超出 WGS84 经纬度有效范围|bbox coordinates are out of valid WGS84 range
+bbox 最小值不能大于最大值|bbox minimum values cannot exceed maximum values
+导出路径不能为空|Export path cannot be empty
+导出路径包含非法字符|Export path contains invalid characters
+导出路径必须为绝对路径|Export path must be an absolute path
+导出路径不能包含上级目录跳转|Export path cannot contain parent directory traversal
+导出路径缺少有效文件名|Export path is missing a valid filename
+导出目标路径不能是目录|Export target path cannot be a directory
+工作区同步失败，旧图层快照不可用于当前操作|Workspace sync failed; stale layer snapshot cannot be used for this operation
+set_basemap 至少需要提供 basemapId 或 visible 之一|set_basemap requires at least basemapId or visible
+图层显示名称不能为空且不能超过 120 个字符|Layer display name must be 1 to 120 characters
+updates 数量必须为 1 至 5000 条|updates count must be between 1 and 5000
+每条属性更新至少需要指定 set 或 unset 字段|Each attribute update must specify set or unset
+featureIds 数量必须为 1 至 5000 条|featureIds count must be between 1 and 5000
+内存拆分任务异常|In-memory split task failed
+导出数据超过 256 MiB 上限|Export data exceeds the 256 MiB limit
+目标文件已存在，如需覆盖请显式传 overwrite=true 并经桌面确认|Target file already exists; pass overwrite=true explicitly and confirm on desktop
+导出执行任务异常|Export execution task failed
+目标目录已存在 {0} 个同名文件，已中止整批导出且未写入任何文件|Target directory already has {0} existing file(s); batch export aborted with no files written
+序列化拆分导出结果失败|Failed to serialize split export result
+创建导出目录失败：{0}|Failed to create export directory: {0}
+替换目标 GeoPackage 文件失败：{0}|Failed to replace target GeoPackage file: {0}
+不支持的导出格式|Unsupported export format
+创建临时导出文件失败：{0}|Failed to create temporary export file: {0}
+写入临时导出文件失败：{0}|Failed to write temporary export file: {0}
+同步导出文件落盘失败：{0}|Failed to flush temporary export file: {0}
+{0} 必须二选一指定 layerId 或 resultId|{0} requires either layerId or resultId
 `.trim().split('\n').map((line) => {
   const separator = line.indexOf('|');
   return [line.slice(0, separator), line.slice(separator + 1)];

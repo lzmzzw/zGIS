@@ -17,6 +17,7 @@ mod spatial;
 mod processing;
 mod analysis_runtime;
 mod gis_mcp;
+mod mcp_ui_bridge;
 mod mcp_v2;
 mod mcp_batch;
 mod mcp_onboarding;
@@ -898,6 +899,7 @@ pub fn run() {
             macos_menu::install(app)?;
             // 完成启动尝试后再显示前端；失败详情由设置页状态呈现，不阻止地图工作区。
             let mcp = app.state::<gis_mcp::GisMcp>().inner().clone();
+            mcp.attach_app_handle(app.handle().clone());
             let _ = tauri::async_runtime::block_on(mcp.enable());
             let app_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -920,6 +922,9 @@ pub fn run() {
             gis_mcp::gis_results_drain,
             gis_mcp::gis_results_ack,
             gis_mcp::gis_mcp_audit,
+            mcp_ui_bridge::gis_mcp_ui_ack,
+            mcp_ui_bridge::gis_l3_pending_list,
+            mcp_ui_bridge::gis_l3_confirm_decide,
             mcp_onboarding::gis_mcp_onboarding_status,
             mcp_onboarding::gis_mcp_configure_client,
             mcp_onboarding::gis_mcp_test_bridge,

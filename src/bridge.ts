@@ -5,6 +5,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { GeoFeature } from "./domain/types";
 import type { GdbCatalog, GdbReadOptions, GdbReadResult } from "./gdb";
+import type { McpUiCommand, PendingL3Action } from "./mcpUiBridge";
 export const desktop = isTauri();
 export interface InputFile {
   name: string;
@@ -74,6 +75,10 @@ export async function readNativeFiles(files: NativeInputFile[]): Promise<InputFi
 }
 export const onFilesDropped = (handler: (payload: DroppedFiles) => void) =>
   listen<DroppedFiles>("gis-files-dropped", (event) => handler(event.payload));
+export const onMcpUiCommand = (handler: (payload: McpUiCommand) => void) =>
+  listen<McpUiCommand>("zgis-mcp-ui-command", (event) => handler(event.payload));
+export const onL3ConfirmUpdate = (handler: (payload: PendingL3Action[]) => void) =>
+  listen<PendingL3Action[]>("zgis-l3-confirm-update", (event) => handler(event.payload));
 export interface DbLayer {
   engine?: "postgis" | "mysql";
   schema: string;
@@ -221,6 +226,21 @@ export const api = {
     invoke<boolean>("gis_cancel_analysis", { jobId }),
   mcpResultsAck: (resultIds: string[]) =>
     invoke<void>("gis_results_ack", { resultIds }),
+  mcpUiAck: (
+    requestId: string,
+    ok: boolean,
+    result?: unknown,
+    error?: string,
+  ) =>
+    invoke<boolean>("gis_mcp_ui_ack", {
+      requestId,
+      ok,
+      result: result ?? null,
+      error: error ?? null,
+    }),
+  l3PendingList: () => invoke<PendingL3Action[]>("gis_l3_pending_list"),
+  l3ConfirmDecide: (requestId: string, approve: boolean) =>
+    invoke<boolean>("gis_l3_confirm_decide", { requestId, approve }),
   mcpStatus: () => invoke<McpStatus>("gis_mcp_status"),
   mcpSetMode: (mode: McpMode) =>
     invoke<McpStatus>("gis_mcp_set_mode", { mode }),

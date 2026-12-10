@@ -1,4 +1,5 @@
 //! 仅绑定 loopback 的会话 MCP v2；支持 Adaptive/Full 双模、动态端口注册表、会话隔离 LRU、FIFO 排队与幂等保护。
+use crate::mcp_ui_bridge::{L3RequestInput, McpUiBridge};
 use crate::mcp_v2::{self, HintStore, IdempotencyStore, McpMode};
 use axum::{
     body::Bytes,
@@ -23,10 +24,17 @@ pub struct GisMcp {
     start_lock: Arc<tokio::sync::Mutex<()>>,
     sync_lock: Arc<tokio::sync::Mutex<()>>,
     instance_id: Arc<str>,
+    ui_bridge: Arc<McpUiBridge>,
 }
 impl Default for GisMcp {
     fn default() -> Self {
-        Self { inner: Arc::default(), start_lock: Arc::default(), sync_lock: Arc::default(), instance_id: uuid::Uuid::new_v4().to_string().into() }
+        Self {
+            inner: Arc::default(),
+            start_lock: Arc::default(),
+            sync_lock: Arc::default(),
+            instance_id: uuid::Uuid::new_v4().to_string().into(),
+            ui_bridge: Arc::default(),
+        }
     }
 }
 #[derive(Default)]
@@ -189,7 +197,14 @@ impl GisMcp {
             i.token.clone().ok_or("MCP未启动")?,
         ))
     }
+    pub fn ui_bridge(&self) -> &Arc<McpUiBridge> {
+        &self.ui_bridge
+    }
+    pub fn attach_app_handle(&self, app: tauri::AppHandle) {
+        self.ui_bridge.attach_app_handle(app);
+    }
     pub fn shutdown(&self) {
+        self.ui_bridge.shutdown();
         let _ = self.stop_listener();
     }
     pub async fn disable(&self) {
@@ -201,6 +216,7 @@ impl GisMcp {
         }
     }
     fn stop_listener(&self) -> Option<JoinHandle<()>> {
+        self.ui_bridge.cancel_pending();
         let mut i = self.lock_inner();
         crate::analysis_runtime::global().cancel_owner(&self.owner(i.generation));
         i.generation += 1;
@@ -265,8 +281,76 @@ impl GisMcp {
         } else {
             "unknown_tool"
         };
+        let risk = match safe_name {
+            "publish_result" => "local_layer_add",
+            "release_result" => "transient_cache_release",
+            "zgis_call" | "zgis_jobs" | "zgis_batch" => "delegated_mcp_action",
+            "set_layer_visibility"
+            | "set_layer_style"
+            | "zoom_to_layer"
+            | "select_features"
+            | "set_basemap"
+            | "rename_layer" => "ui_view_control",
+            "update_feature_attributes" | "delete_features" | "split_layer_to_memory" => {
+                "working_copy_edit"
+            }
+            "export_layer" | "export_split_by_attribute" => "disk_write_export",
+            _ => "read_only",
+        };
+        let domain = match safe_name {
+            "release_result" => "analysis_cache",
+            "set_layer_visibility"
+            | "set_layer_style"
+            | "zoom_to_layer"
+            | "select_features"
+            | "set_basemap"
+            | "rename_layer" => "ui",
+            "export_layer" | "export_split_by_attribute" => "filesystem",
+            _ => "gis",
+        };
         let mut i = self.lock_inner();
-        i.audit.push_back(json!({"tool":safe_name,"risk":match name {"publish_result"=>"local_layer_add","release_result"=>"transient_cache_release","zgis_call"|"zgis_jobs"=>"delegated_mcp_action",_=>"read_only"},"affectedDomain":if name=="release_result"{"analysis_cache"}else{"gis"},"status":if ok{"ok"}else{"error"},"summary":if ok{"完成"}else{"拒绝或执行失败"}}));
+        i.audit.push_back(json!({
+            "tool": safe_name,
+            "risk": risk,
+            "affectedDomain": domain,
+            "status": if ok { "ok" } else { "error" },
+            "summary": if ok { "完成" } else { "拒绝或执行失败" }
+        }));
+        while i.audit.len() > 200 {
+            i.audit.pop_front();
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn log_l3_audit(
+        &self,
+        tool: &str,
+        status: &str,
+        approved: bool,
+        target_name: &str,
+        format: &str,
+        file_count: usize,
+        bytes_written: u64,
+        summary: &str,
+    ) {
+        let safe_tool = if is_l3_tool(tool) { tool } else { "unknown_tool" };
+        let clean_target: String = target_name
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(128)
+            .collect();
+        let mut i = self.lock_inner();
+        i.audit.push_back(json!({
+            "tool": safe_tool,
+            "risk": "disk_write_export",
+            "affectedDomain": "filesystem",
+            "status": status,
+            "approved": approved,
+            "targetName": clean_target,
+            "format": format,
+            "fileCount": file_count,
+            "bytesWritten": bytes_written,
+            "summary": summary,
+        }));
         while i.audit.len() > 200 {
             i.audit.pop_front();
         }
@@ -471,7 +555,7 @@ fn router(mcp: GisMcp, generation: u64) -> Router {
         .with_state(HttpState {
             mcp,
             // Transport/control capacity is independent of the two global computation slots.
-            limit: Arc::new(Semaphore::new(8)),
+            limit: Arc::new(Semaphore::new(16)),
             generation,
         })
 }
@@ -621,24 +705,24 @@ async fn handle(
             let runtime_owner = owner.clone();
             let runtime_job_id = job_id.clone();
             let mut cancellation = CancelHttpJob { owner, id: job_id, armed: heavy };
-            let r = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                if heavy {
-                    let job = crate::analysis_runtime::global().start_queued(
-                        &runtime_owner,
-                        &runtime_job_id,
-                        8,
-                        Duration::from_secs(15),
-                    )?;
-                    job.run(|| call_expected_session(&m, &n, &call_args, generation, &call_session))
-                } else {
-                    call_expected_session(&m, &n, &call_args, generation, &call_session)
-                }
-            })
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let r = dispatch_mcp_tool(
+                &m,
+                &n,
+                &call_args,
+                generation,
+                &call_session,
+                &runtime_owner,
+                &runtime_job_id,
+                heavy,
+            )
+            .await;
+            drop(permit);
             cancellation.armed = false;
-            s.mcp.log(&name, r.is_ok());
+            let delegated_l3 = name == "zgis_call"
+                && args["tool"].as_str().is_some_and(is_l3_tool);
+            if !is_l3_tool(&name) && !delegated_l3 {
+                s.mcp.log(&name, r.is_ok());
+            }
             Ok(match r {
                 Ok(v) => {
                     let summary_text = mcp_v2::compact_text_summary(&name, &v);
@@ -680,7 +764,33 @@ fn request_job_id(id: &Value) -> Option<String> {
     let id = id.to_string();
     (id.len() <= 200).then_some(id)
 }
+fn is_l1_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "set_layer_visibility"
+            | "set_layer_style"
+            | "zoom_to_layer"
+            | "select_features"
+            | "set_basemap"
+            | "rename_layer"
+    )
+}
+fn is_l2_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "update_feature_attributes" | "delete_features" | "split_layer_to_memory"
+    )
+}
+fn is_l3_tool(name: &str) -> bool {
+    matches!(name, "export_layer" | "export_split_by_attribute")
+}
+fn is_bridge_tool(name: &str) -> bool {
+    is_l1_tool(name) || is_l2_tool(name) || is_l3_tool(name)
+}
 fn is_heavy_tool(name: &str, args: &Value) -> bool {
+    if is_bridge_tool(name) {
+        return false;
+    }
     match name {
         "zgis_context"
         | "zgis_discover_tools"
@@ -703,8 +813,20 @@ fn is_heavy_tool(name: &str, args: &Value) -> bool {
     }
 }
 fn classify_error_code(e: &str) -> &'static str {
-    if e.starts_with("BATCH_STEP_FAILED:") {
+    if e.starts_with("BATCH_L3_FORBIDDEN:") {
+        "BATCH_L3_FORBIDDEN"
+    } else if e.starts_with("BATCH_STEP_FAILED:") {
         "BATCH_STEP_FAILED"
+    } else if e.starts_with("UI_CONTROL_UNAVAILABLE:") {
+        "UI_CONTROL_UNAVAILABLE"
+    } else if e.starts_with("UI_CONTROL_TIMEOUT:") {
+        "UI_CONTROL_TIMEOUT"
+    } else if e.starts_with("CONFIRM_QUEUE_FULL:") {
+        "CONFIRM_QUEUE_FULL"
+    } else if e.starts_with("CONFIRM_TIMEOUT:") {
+        "CONFIRM_TIMEOUT"
+    } else if e.starts_with("USER_REJECTED:") {
+        "USER_REJECTED"
     } else if e.starts_with("REVISION_CONFLICT:") {
         "REVISION_CONFLICT"
     } else if e.starts_with("IDEMPOTENCY_CONFLICT:") {
@@ -733,6 +855,34 @@ impl Drop for CancelHttpJob {
 }
 fn def(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
     json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false},"annotations":{"readOnlyHint":!matches!(name,"publish_result"|"release_result"),"destructiveHint":name=="release_result","idempotentHint":true,"openWorldHint":!matches!(name,"list_layers"|"describe_layer"|"read_features"|"read_result"|"publish_result"|"list_results"|"release_result")}})
+}
+#[allow(clippy::too_many_arguments)]
+fn def_with_hints(
+    name: &str,
+    description: &str,
+    properties: Value,
+    required: &[&str],
+    read_only: bool,
+    destructive: bool,
+    idempotent: bool,
+    open_world: bool,
+) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": {
+            "type": "object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false
+        },
+        "annotations": {
+            "readOnlyHint": read_only,
+            "destructiveHint": destructive,
+            "idempotentHint": idempotent,
+            "openWorldHint": open_world
+        }
+    })
 }
 #[tauri::command]
 pub fn gis_mcp_tool_catalog() -> Vec<Value> {
@@ -836,6 +986,205 @@ fn build_definitions() -> Vec<Value> {
             "prefix":{"type":"string","maxLength":64}
         }),
         &["source", "field", "outputDir"],
+    ));
+    // === Phase 1C L1 视图与样式控制（6 个工具） ===
+    d.push(def_with_hints(
+        "set_layer_visibility",
+        "显示或隐藏工作区中的指定图层（L1 视图操作，支持一键撤销）",
+        json!({
+            "layerId": {"type": "string", "minLength": 1, "maxLength": 128},
+            "visible": {"type": "boolean"}
+        }),
+        &["layerId", "visible"],
+        false,
+        false,
+        true,
+        false,
+    ));
+    d.push(def_with_hints(
+        "set_layer_style",
+        "设置图层单一/分类/分级符号样式、透明度、线型、点半径及标注（L1 样式操作，支持一键撤销）",
+        json!({
+            "layerId": {"type": "string", "minLength": 1, "maxLength": 128},
+            "mode": {"type": "string", "enum": ["single", "categorized", "graduated", "clear"]},
+            "color": {"type": "string", "minLength": 1, "maxLength": 32},
+            "fillColor": {"type": "string", "minLength": 1, "maxLength": 32},
+            "strokeColor": {"type": "string", "minLength": 1, "maxLength": 32},
+            "fillOpacity": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+            "opacity": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+            "strokeWidth": {"type": "number", "minimum": 0.5, "maximum": 20.0},
+            "pointRadius": {"type": "number", "minimum": 1.0, "maximum": 30.0},
+            "linePattern": {"type": "string", "enum": ["solid", "dashed", "dotted"]},
+            "field": {"type": "string", "minLength": 1, "maxLength": 256},
+            "method": {"type": "string", "enum": ["equal_interval", "quantile", "manual"]},
+            "classes": {"type": "integer", "minimum": 1, "maximum": 32},
+            "breaks": {"type": "array", "maxItems": 31, "items": {"type": "number"}},
+            "labels": {
+                "type": "object",
+                "properties": {
+                    "enabled": {"type": "boolean"},
+                    "field": {"type": "string", "minLength": 1, "maxLength": 256},
+                    "fontSize": {"type": "number", "minimum": 8.0, "maximum": 48.0},
+                    "color": {"type": "string", "minLength": 1, "maxLength": 32},
+                    "haloColor": {"type": "string", "minLength": 1, "maxLength": 32},
+                    "haloWidth": {"type": "number", "minimum": 0.0, "maximum": 10.0}
+                },
+                "additionalProperties": false
+            }
+        }),
+        &["layerId"],
+        false,
+        false,
+        true,
+        false,
+    ));
+    d.push(def_with_hints(
+        "zoom_to_layer",
+        "缩放地图视窗至指定图层、指定要素集或 WGS84 矩形范围（L1 视图操作）",
+        json!({
+            "layerId": {"type": "string", "minLength": 1, "maxLength": 128},
+            "bbox": {"type": "array", "minItems": 4, "maxItems": 4, "items": {"type": "number"}},
+            "featureIds": {"type": "array", "minItems": 1, "maxItems": 5000, "items": {"type": "string", "minLength": 1, "maxLength": 256}}
+        }),
+        &[],
+        false,
+        false,
+        true,
+        false,
+    ));
+    d.push(def_with_hints(
+        "select_features",
+        "在工作区中高亮选中指定图层的要素集合（最多 5000 个）并可选自动缩放定位（L1 视图操作）",
+        json!({
+            "layerId": {"type": "string", "minLength": 1, "maxLength": 128},
+            "featureIds": {"type": "array", "maxItems": 5000, "items": {"type": "string", "minLength": 1, "maxLength": 256}},
+            "fit": {"type": "boolean"}
+        }),
+        &["layerId", "featureIds"],
+        false,
+        false,
+        true,
+        false,
+    ));
+    d.push(def_with_hints(
+        "set_basemap",
+        "切换地图底图服务或控制底图显隐（L1 视图操作，支持一键撤销）",
+        json!({
+            "basemapId": {"type": "string", "minLength": 1, "maxLength": 128},
+            "visible": {"type": "boolean"}
+        }),
+        &[],
+        false,
+        false,
+        true,
+        false,
+    ));
+    d.push(def_with_hints(
+        "rename_layer",
+        "修改图层在工作区中的显示名称（仅改内存显示名，不重命名磁盘文件，支持一键撤销）",
+        json!({
+            "layerId": {"type": "string", "minLength": 1, "maxLength": 128},
+            "displayName": {"type": "string", "minLength": 1, "maxLength": 120}
+        }),
+        &["layerId", "displayName"],
+        false,
+        false,
+        true,
+        false,
+    ));
+    // === Phase 1C L2 工作副本编辑（3 个工具） ===
+    d.push(def_with_hints(
+        "update_feature_attributes",
+        "批量设置或删除图层工作副本中指定要素的属性字段（1 至 5000 条，不写磁盘，支持撤销）",
+        json!({
+            "layerId": {"type": "string", "minLength": 1, "maxLength": 128},
+            "updates": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 5000,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "featureId": {"type": "string", "minLength": 1, "maxLength": 256},
+                        "set": {"type": "object"},
+                        "unset": {"type": "array", "maxItems": 256, "items": {"type": "string", "minLength": 1, "maxLength": 256}}
+                    },
+                    "required": ["featureId"],
+                    "additionalProperties": false
+                }
+            }
+        }),
+        &["layerId", "updates"],
+        false,
+        false,
+        false,
+        false,
+    ));
+    d.push(def_with_hints(
+        "delete_features",
+        "从图层内存工作副本中删除指定要素（1 至 5000 条，不修改磁盘源文件，支持撤销）",
+        json!({
+            "layerId": {"type": "string", "minLength": 1, "maxLength": 128},
+            "featureIds": {"type": "array", "minItems": 1, "maxItems": 5000, "items": {"type": "string", "minLength": 1, "maxLength": 256}}
+        }),
+        &["layerId", "featureIds"],
+        false,
+        false,
+        false,
+        false,
+    ));
+    d.push(def_with_hints(
+        "split_layer_to_memory",
+        "按属性字段将图层或分析结果拆分为多个可撤销的独立内存图层加入地图（默认上限 20 个，不写磁盘）",
+        json!({
+            "layerId": {"type": "string", "minLength": 1, "maxLength": 128},
+            "resultId": {"type": "string", "minLength": 1, "maxLength": 128},
+            "field": {"type": "string", "minLength": 1, "maxLength": 256},
+            "maxLayers": {"type": "integer", "minimum": 1, "maximum": 500}
+        }),
+        &["field"],
+        false,
+        false,
+        false,
+        false,
+    ));
+    // === Phase 1C L3 落盘导出（2 个工具，每次强制经过桌面顶部单次确认条） ===
+    d.push(def_with_hints(
+        "export_layer",
+        "将图层或分析结果导出为本地矢量文件（GeoJSON/GPKG/SHP ZIP/CSV WKT/CSV XY）；L3 落盘操作每次均须经桌面确认条显式批准",
+        json!({
+            "layerId": {"type": "string", "minLength": 1, "maxLength": 128},
+            "resultId": {"type": "string", "minLength": 1, "maxLength": 128},
+            "path": {"type": "string", "minLength": 1, "maxLength": 1024},
+            "format": {"type": "string", "enum": ["geojson", "gpkg", "shp_zip", "csv_wkt", "csv_xy"]},
+            "layerName": {"type": "string", "minLength": 1, "maxLength": 128},
+            "crs": {"type": "string", "minLength": 1, "maxLength": 2048},
+            "overwrite": {"type": "boolean"}
+        }),
+        &["path", "format"],
+        false,
+        true,
+        false,
+        true,
+    ));
+    d.push(def_with_hints(
+        "export_split_by_attribute",
+        "按属性字段将图层或结果批量拆分导出为本地多文件（GeoJSON/CSV WKT/CSV XY/SHP ZIP）；L3 落盘操作每次均须经桌面确认条显式批准",
+        json!({
+            "layerId": {"type": "string", "minLength": 1, "maxLength": 128},
+            "resultId": {"type": "string", "minLength": 1, "maxLength": 128},
+            "field": {"type": "string", "minLength": 1, "maxLength": 256},
+            "outputDir": {"type": "string", "minLength": 1, "maxLength": 1024},
+            "format": {"type": "string", "enum": ["geojson", "csv_wkt", "csv_xy", "shp_zip"]},
+            "prefix": {"type": "string", "maxLength": 64},
+            "conflictPolicy": {"type": "string", "enum": ["abort", "skip", "overwrite"]},
+            "crs": {"type": "string", "minLength": 1, "maxLength": 2048}
+        }),
+        &["field", "outputDir", "format"],
+        false,
+        true,
+        false,
+        true,
     ));
     let mut spatial = analysis_definitions();
     for tool in &mut spatial {
@@ -1270,6 +1619,7 @@ fn check_if_revision(i: &Inner, args: &Value) -> Result<(), String> {
     }
     Ok(())
 }
+#[cfg(test)]
 fn call_expected_session(
     m: &GisMcp,
     name: &str,
@@ -1782,6 +2132,9 @@ fn call_expected_with_sample(
             }
             Ok(resp)
         }
+        _ if is_bridge_tool(name) => {
+            Err("UI_CONTROL_UNAVAILABLE: 该工具仅支持通过异步 MCP 通道执行".into())
+        }
         _ => {
             let (s, mut versions) = source_for_session(m, &args["source"], generation, session_id)?;
             let target = if !args["target"].is_null() {
@@ -2009,6 +2362,1571 @@ fn rollback_batch(
     }
     drop(dropped_results);
     drop(dropped_pubs);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_mcp_tool(
+    m: &GisMcp,
+    name: &str,
+    args: &Value,
+    generation: u64,
+    session_id: &str,
+    runtime_owner: &str,
+    runtime_job_id: &str,
+    heavy: bool,
+) -> Result<Value, String> {
+    if m.lock_inner().generation != generation {
+        return Err("会话授权已改变".into());
+    }
+    if name == "zgis_call" {
+        let adaptive = mcp_v2::adaptive_definitions()
+            .iter()
+            .find(|d| d["name"] == "zgis_call")
+            .ok_or("未知工具")?;
+        validate(args, &adaptive["inputSchema"])?;
+        prune_expired(m);
+        let target_tool = args["tool"].as_str().unwrap().to_owned();
+        if matches!(
+            target_tool.as_str(),
+            "zgis_call" | "zgis_context" | "zgis_discover_tools" | "zgis_read" | "zgis_jobs"
+        ) {
+            return Err("zgis_call 仅用于调用目录中的具体分析或管理工具，禁止嵌套调用自身".into());
+        }
+        let inner_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        let sample_limit = args["sampleLimit"].as_u64().unwrap_or(0) as usize;
+        let is_l3 = is_l3_tool(&target_tool);
+        let idem_key = if is_l3 {
+            None
+        } else {
+            args["idempotencyKey"].as_str().map(str::to_owned)
+        };
+        let args_hash = idem_key
+            .as_ref()
+            .map(|_| IdempotencyStore::hash_args(&target_tool, &inner_args));
+        {
+            let mut i = current_inner(m, generation)?;
+            check_if_revision(&i, args)?;
+            if let (Some(key), Some(hash)) = (&idem_key, &args_hash) {
+                if let Some(replayed) = i.idempotency.lookup(session_id, key, hash)? {
+                    return Ok(replayed);
+                }
+            }
+        }
+        let response = if is_bridge_tool(&target_tool) {
+            call_bridge_tool(m, &target_tool, &inner_args, generation, session_id).await?
+        } else if target_tool == "zgis_batch" {
+            execute_zgis_batch_dispatch(
+                m,
+                &inner_args,
+                generation,
+                session_id,
+                runtime_owner,
+                runtime_job_id,
+            )
+            .await?
+        } else {
+            run_sync_tool_on_blocking(
+                m,
+                &target_tool,
+                &inner_args,
+                generation,
+                session_id,
+                sample_limit,
+                runtime_owner,
+                runtime_job_id,
+                is_heavy_tool(&target_tool, &inner_args),
+            )
+            .await?
+        };
+        if let (Some(key), Some(hash)) = (idem_key, args_hash) {
+            if let Ok(mut i) = current_inner(m, generation) {
+                i.idempotency
+                    .insert(session_id, key, hash, response.clone());
+            }
+        }
+        return Ok(response);
+    }
+
+    if is_bridge_tool(name) {
+        return call_bridge_tool(m, name, args, generation, session_id).await;
+    }
+
+    if name == "zgis_batch" {
+        return execute_zgis_batch_dispatch(
+            m,
+            args,
+            generation,
+            session_id,
+            runtime_owner,
+            runtime_job_id,
+        )
+        .await;
+    }
+
+    run_sync_tool_on_blocking(
+        m,
+        name,
+        args,
+        generation,
+        session_id,
+        0,
+        runtime_owner,
+        runtime_job_id,
+        heavy,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_sync_tool_on_blocking(
+    m: &GisMcp,
+    name: &str,
+    args: &Value,
+    generation: u64,
+    session_id: &str,
+    sample_limit: usize,
+    runtime_owner: &str,
+    runtime_job_id: &str,
+    heavy: bool,
+) -> Result<Value, String> {
+    let m = m.clone();
+    let name = name.to_owned();
+    let args = args.clone();
+    let session_id = session_id.to_owned();
+    let runtime_owner = runtime_owner.to_owned();
+    let runtime_job_id = runtime_job_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        if heavy {
+            let job = crate::analysis_runtime::global().start_queued(
+                &runtime_owner,
+                &runtime_job_id,
+                8,
+                Duration::from_secs(15),
+            )?;
+            job.run(|| {
+                call_expected_with_sample(
+                    &m,
+                    &name,
+                    &args,
+                    generation,
+                    &session_id,
+                    sample_limit,
+                )
+            })
+        } else {
+            call_expected_with_sample(&m, &name, &args, generation, &session_id, sample_limit)
+        }
+    })
+    .await
+    .map_err(|_| "后台工具执行任务异常".to_owned())?
+}
+
+async fn execute_zgis_batch_dispatch(
+    m: &GisMcp,
+    args: &Value,
+    generation: u64,
+    session_id: &str,
+    runtime_owner: &str,
+    runtime_job_id: &str,
+) -> Result<Value, String> {
+    let adaptive = mcp_v2::adaptive_definitions()
+        .iter()
+        .find(|d| d["name"] == "zgis_batch")
+        .ok_or("未知工具")?;
+    validate(args, &adaptive["inputSchema"])?;
+    prune_expired(m);
+    let parsed = crate::mcp_batch::parse_batch_request(args)?;
+    let has_bridge_steps = parsed.steps.iter().any(|s| is_bridge_tool(&s.tool));
+    if !has_bridge_steps || parsed.dry_run {
+        return run_sync_tool_on_blocking(
+            m,
+            "zgis_batch",
+            args,
+            generation,
+            session_id,
+            0,
+            runtime_owner,
+            runtime_job_id,
+            !parsed.dry_run,
+        )
+        .await;
+    }
+
+    let args_hash = parsed
+        .idempotency_key
+        .as_ref()
+        .map(|_| IdempotencyStore::hash_args("zgis_batch", args));
+    let initial_revision = {
+        let mut i = current_inner(m, generation)?;
+        if let Some(expected) = parsed.if_revision {
+            if i.workspace_revision != expected {
+                return Err(format!(
+                    "REVISION_CONFLICT: 预期工作区版本 {expected}，当前为 {}，请重新调用 zgis_context",
+                    i.workspace_revision
+                ));
+            }
+        }
+        if let (Some(key), Some(hash)) = (&parsed.idempotency_key, &args_hash) {
+            if let Some(replayed) = i.idempotency.lookup(session_id, key, hash)? {
+                return Ok(replayed);
+            }
+        }
+        i.workspace_revision
+    };
+
+    let mut outputs: HashMap<String, Value> = HashMap::new();
+    let mut step_summaries: Vec<Value> = Vec::with_capacity(parsed.steps.len());
+    let mut created_results: Vec<String> = Vec::new();
+    let mut created_publications: Vec<String> = Vec::new();
+
+    for (idx, step) in parsed.steps.iter().enumerate() {
+        let resolved_args = match crate::mcp_batch::resolve_refs(&step.args, &outputs) {
+            Ok(v) => v,
+            Err(err) => {
+                if parsed.atomic {
+                    rollback_batch(
+                        m,
+                        generation,
+                        session_id,
+                        &created_results,
+                        &created_publications,
+                        initial_revision,
+                    );
+                }
+                return Err(format!(
+                    "BATCH_STEP_FAILED: 步骤 {} ({}, index={idx}) 引用解析失败：{err}",
+                    step.id, step.tool
+                ));
+            }
+        };
+        let step_result = if is_bridge_tool(&step.tool) {
+            call_bridge_tool(m, &step.tool, &resolved_args, generation, session_id).await
+        } else {
+            let step_job = format!("{runtime_job_id}:{}", step.id);
+            run_sync_tool_on_blocking(
+                m,
+                &step.tool,
+                &resolved_args,
+                generation,
+                session_id,
+                0,
+                runtime_owner,
+                &step_job,
+                is_heavy_tool(&step.tool, &resolved_args),
+            )
+            .await
+        };
+        let step_out = match step_result {
+            Ok(v) => v,
+            Err(err) => {
+                if parsed.atomic {
+                    rollback_batch(
+                        m,
+                        generation,
+                        session_id,
+                        &created_results,
+                        &created_publications,
+                        initial_revision,
+                    );
+                }
+                return Err(format!(
+                    "BATCH_STEP_FAILED: 步骤 {} ({}, index={idx}) 执行失败：{err}",
+                    step.id, step.tool
+                ));
+            }
+        };
+        if step.tool == "publish_result" {
+            if step_out["published"].as_bool() == Some(true)
+                && step_out["alreadyPublished"].as_bool() != Some(true)
+            {
+                if let Some(pid) = step_out["resultId"].as_str() {
+                    created_publications.push(pid.to_owned());
+                }
+            }
+        } else if let Some(rid) = step_out["resultId"].as_str() {
+            created_results.push(rid.to_owned());
+        }
+        step_summaries.push(crate::mcp_batch::summarize_step_output(step, &step_out));
+        outputs.insert(step.id.clone(), step_out);
+    }
+
+    let last_step = parsed.steps.last().unwrap();
+    let final_output = outputs.get(&last_step.id).cloned().unwrap_or(Value::Null);
+    let keep_result_id = final_output["resultId"].as_str().map(str::to_owned);
+    if parsed.capture != crate::mcp_batch::CaptureMode::All {
+        let mut evicted = Vec::new();
+        if let Ok(mut i) = current_inner(m, generation) {
+            for rid in &created_results {
+                if keep_result_id.as_deref() == Some(rid.as_str()) {
+                    continue;
+                }
+                if i.results
+                    .get(rid)
+                    .is_some_and(|r| r.session_id == session_id && !r.pinned)
+                {
+                    if let Some(removed) = i.results.remove(rid) {
+                        evicted.push(removed);
+                    }
+                }
+            }
+        }
+        drop(evicted);
+    }
+
+    let mut resp = json!({
+        "completedSteps": parsed.steps.len(),
+        "capture": parsed.capture.as_str(),
+        "atomic": parsed.atomic,
+        "rolledBack": false,
+        "finalResult": final_output,
+        "steps": match parsed.capture {
+            crate::mcp_batch::CaptureMode::All => parsed
+                .steps
+                .iter()
+                .map(|s| json!({"id": s.id, "tool": s.tool, "output": outputs.get(&s.id).cloned().unwrap_or(Value::Null)}))
+                .collect::<Vec<_>>(),
+            _ => step_summaries,
+        },
+    });
+    if let Some(rid) = keep_result_id {
+        resp["resultId"] = json!(rid);
+    }
+    if let Some(count) = final_output["featureCount"].as_u64() {
+        resp["featureCount"] = json!(count);
+    }
+    if let (Some(key), Some(hash)) = (parsed.idempotency_key, args_hash) {
+        if let Ok(mut i) = current_inner(m, generation) {
+            i.idempotency.insert(session_id, key, hash, resp.clone());
+        }
+    }
+    Ok(resp)
+}
+
+fn layer_display_label(m: &GisMcp, layer_id: &str) -> String {
+    m.lock_inner()
+        .layers
+        .iter()
+        .find(|l| l.id == layer_id)
+        .map(|l| l.name.clone())
+        .unwrap_or_else(|| layer_id.to_owned())
+}
+
+fn validate_wgs84_bbox(raw: &Value) -> Result<[f64; 4], String> {
+    let arr = raw
+        .as_array()
+        .filter(|a| a.len() == 4)
+        .ok_or("bbox 必须为 4 个有效 WGS84 数值")?;
+    let mut vals = [0.0_f64; 4];
+    for (idx, item) in arr.iter().enumerate() {
+        let v = item
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .ok_or("bbox 坐标必须为有限数值")?;
+        vals[idx] = v;
+    }
+    let [min_x, min_y, max_x, max_y] = vals;
+    if !(-180.0..=180.0).contains(&min_x)
+        || !(-180.0..=180.0).contains(&max_x)
+        || !(-90.0..=90.0).contains(&min_y)
+        || !(-90.0..=90.0).contains(&max_y)
+    {
+        return Err("bbox 坐标超出 WGS84 经纬度有效范围".into());
+    }
+    if min_x > max_x || min_y > max_y {
+        return Err("bbox 最小值不能大于最大值".into());
+    }
+    Ok(vals)
+}
+
+fn validate_export_path(raw: &str, allow_dir: bool) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("导出路径不能为空".into());
+    }
+    if trimmed.contains('\0') {
+        return Err("导出路径包含非法字符".into());
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_absolute() {
+        return Err("导出路径必须为绝对路径".into());
+    }
+    for comp in path.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err("导出路径不能包含上级目录跳转".into());
+        }
+        if comp
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case("_credentials")
+        {
+            return Err("禁止导出至凭据目录".into());
+        }
+    }
+    if allow_dir {
+        if path.exists() && !path.is_dir() {
+            return Err("指定的输出路径已存在且不是目录".into());
+        }
+    } else {
+        if path.file_name().is_none() {
+            return Err("导出路径缺少有效文件名".into());
+        }
+        if path.is_dir() {
+            return Err("导出目标路径不能是目录".into());
+        }
+    }
+    Ok(path)
+}
+
+fn extract_source_features(
+    m: &GisMcp,
+    args: &Value,
+    generation: u64,
+    session_id: &str,
+    tool_name: &str,
+) -> Result<(Arc<Vec<Value>>, String), String> {
+    let layer_id = args["layerId"].as_str();
+    let result_id = args["resultId"].as_str();
+    match (layer_id, result_id) {
+        (Some(lid), None) => {
+            let i = current_inner(m, generation)?;
+            if i.sync_error.is_some() {
+                return Err("工作区同步失败，旧图层快照不可用于当前操作".into());
+            }
+            let l = i
+                .layers
+                .iter()
+                .find(|l| l.id == lid)
+                .ok_or("图层不存在")?;
+            Ok((l.features.clone(), l.name.clone()))
+        }
+        (None, Some(rid)) => {
+            let mut i = current_inner(m, generation)?;
+            let snapshot = {
+                let r = i
+                    .results
+                    .get(rid)
+                    .filter(|r| r.session_id == session_id)
+                    .ok_or("缓存不存在或已过期")?;
+                if !r.publishable || stale(&i, r) || r.created.elapsed() >= Duration::from_secs(1800)
+                {
+                    return Err("缓存不是矢量结果或已过期，请重新分析".into());
+                }
+                r.features.clone()
+            };
+            if let Some(r) = i.results.get_mut(rid) {
+                r.last_accessed = Instant::now();
+            }
+            let short = &rid[..rid.len().min(8)];
+            Ok((snapshot, format!("result_{short}")))
+        }
+        _ => Err(format!("{tool_name} 必须二选一指定 layerId 或 resultId")),
+    }
+}
+
+async fn call_bridge_tool(
+    m: &GisMcp,
+    name: &str,
+    args: &Value,
+    generation: u64,
+    session_id: &str,
+) -> Result<Value, String> {
+    if m.lock_inner().generation != generation {
+        return Err("会话授权已改变".into());
+    }
+    let d = definition_catalog()
+        .iter()
+        .find(|d| d["name"] == name)
+        .ok_or("未知工具")?;
+    if let Err(err) = validate(args, &d["inputSchema"]) {
+        if is_l3_tool(name) {
+            m.log_l3_audit(name, "error", false, "", "", 0, 0, "参数校验失败");
+        }
+        return Err(err);
+    }
+    prune_expired(m);
+
+    match name {
+        "set_layer_visibility" => {
+            let layer_id = args["layerId"].as_str().unwrap();
+            let visible = args["visible"].as_bool().unwrap();
+            let label = layer_display_label(m, layer_id);
+            let summary = if visible {
+                format!("显示图层「{label}」")
+            } else {
+                format!("隐藏图层「{label}」")
+            };
+            m.ui_bridge
+                .ui
+                .send_command("set_layer_visibility", "L1", summary, args.clone())
+                .await
+        }
+        "set_layer_style" => {
+            let layer_id = args["layerId"].as_str().unwrap();
+            let label = layer_display_label(m, layer_id);
+            let mode = args["mode"].as_str().unwrap_or("style");
+            let summary = format!("调整图层「{label}」样式（{mode}）");
+            let res = m
+                .ui_bridge
+                .ui
+                .send_command("set_layer_style", "L1", summary, args.clone())
+                .await?;
+            if let Ok(mut i) = current_inner(m, generation) {
+                i.style_revision = i.style_revision.saturating_add(1);
+            }
+            Ok(res)
+        }
+        "zoom_to_layer" => {
+            if let Some(bbox) = args.get("bbox") {
+                validate_wgs84_bbox(bbox)?;
+            }
+            let summary = if let Some(lid) = args["layerId"].as_str() {
+                let label = layer_display_label(m, lid);
+                format!("缩放到图层「{label}」")
+            } else if args.get("bbox").is_some() {
+                "缩放到指定经纬度范围".to_owned()
+            } else {
+                "缩放至全部可见图层".to_owned()
+            };
+            m.ui_bridge
+                .ui
+                .send_command("zoom_to_layer", "L1", summary, args.clone())
+                .await
+        }
+        "select_features" => {
+            let layer_id = args["layerId"].as_str().unwrap();
+            let count = args["featureIds"].as_array().map(Vec::len).unwrap_or(0);
+            let label = layer_display_label(m, layer_id);
+            let summary = if count == 0 {
+                format!("清除图层「{label}」要素选择")
+            } else {
+                format!("在图层「{label}」中选中 {count} 个要素")
+            };
+            m.ui_bridge
+                .ui
+                .send_command("select_features", "L1", summary, args.clone())
+                .await
+        }
+        "set_basemap" => {
+            if args.get("basemapId").is_none() && args.get("visible").is_none() {
+                return Err("set_basemap 至少需要提供 basemapId 或 visible 之一".into());
+            }
+            let summary = match (args["basemapId"].as_str(), args["visible"].as_bool()) {
+                (Some(id), Some(vis)) => {
+                    format!("切换底图为「{id}」并设置为{}", if vis { "显示" } else { "隐藏" })
+                }
+                (Some(id), None) => format!("切换底图为「{id}」"),
+                (None, Some(vis)) => {
+                    if vis {
+                        "显示底图".to_owned()
+                    } else {
+                        "隐藏底图".to_owned()
+                    }
+                }
+                (None, None) => unreachable!(),
+            };
+            m.ui_bridge
+                .ui
+                .send_command("set_basemap", "L1", summary, args.clone())
+                .await
+        }
+        "rename_layer" => {
+            let layer_id = args["layerId"].as_str().unwrap();
+            let trimmed = args["displayName"].as_str().unwrap().trim();
+            if trimmed.is_empty() || trimmed.chars().count() > 120 {
+                return Err("图层显示名称不能为空且不能超过 120 个字符".into());
+            }
+            let old_label = layer_display_label(m, layer_id);
+            let summary = format!("重命名图层「{old_label}」为「{trimmed}」");
+            let payload = json!({
+                "layerId": layer_id,
+                "displayName": trimmed,
+            });
+            m.ui_bridge
+                .ui
+                .send_command("rename_layer", "L1", summary, payload)
+                .await
+        }
+        "update_feature_attributes" => {
+            let layer_id = args["layerId"].as_str().unwrap();
+            let updates = args["updates"].as_array().unwrap();
+            if updates.is_empty() || updates.len() > 5000 {
+                return Err("updates 数量必须为 1 至 5000 条".into());
+            }
+            for item in updates {
+                let has_set = item
+                    .get("set")
+                    .and_then(Value::as_object)
+                    .is_some_and(|o| !o.is_empty());
+                let has_unset = item
+                    .get("unset")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty());
+                if !has_set && !has_unset {
+                    return Err("每条属性更新至少需要指定 set 或 unset 字段".into());
+                }
+            }
+            let label = layer_display_label(m, layer_id);
+            let summary = format!("更新图层「{label}」中 {} 条要素属性", updates.len());
+            m.ui_bridge
+                .ui
+                .send_command("update_feature_attributes", "L2", summary, args.clone())
+                .await
+        }
+        "delete_features" => {
+            let layer_id = args["layerId"].as_str().unwrap();
+            let ids = args["featureIds"].as_array().unwrap();
+            if ids.is_empty() || ids.len() > 5000 {
+                return Err("featureIds 数量必须为 1 至 5000 条".into());
+            }
+            let label = layer_display_label(m, layer_id);
+            let summary = format!("从图层「{label}」工作副本删除 {} 个要素", ids.len());
+            m.ui_bridge
+                .ui
+                .send_command("delete_features", "L2", summary, args.clone())
+                .await
+        }
+        "split_layer_to_memory" => {
+            let (features, source_label) =
+                extract_source_features(m, args, generation, session_id, "split_layer_to_memory")?;
+            let field = args["field"].as_str().unwrap().to_owned();
+            let max_layers = args["maxLayers"].as_u64().map(|n| n as usize);
+            let field_for_split = field.clone();
+            let layers = tokio::task::spawn_blocking(move || {
+                crate::split_export::split_to_memory_layers(
+                    &features,
+                    &field_for_split,
+                    max_layers,
+                )
+            })
+            .await
+            .map_err(|_| "内存拆分任务异常".to_owned())??;
+            let layer_count = layers.len();
+            let summary = format!("按字段「{field}」将「{source_label}」拆分为 {layer_count} 个内存图层");
+            let payload = json!({
+                "layers": layers,
+                "sourceLabel": source_label,
+            });
+            let ack = m
+                .ui_bridge
+                .ui
+                .send_command("split_layer_to_memory", "L2", summary, payload)
+                .await?;
+            Ok(json!({
+                "split": true,
+                "field": field,
+                "sourceLabel": source_label,
+                "layerCount": layer_count,
+                "uiResult": ack,
+            }))
+        }
+        "export_layer" => export_layer_tool(m, args, generation, session_id).await,
+        "export_split_by_attribute" => {
+            export_split_by_attribute_tool(m, args, generation, session_id).await
+        }
+        _ => Err("未知工具".into()),
+    }
+}
+
+async fn export_layer_tool(
+    m: &GisMcp,
+    args: &Value,
+    generation: u64,
+    session_id: &str,
+) -> Result<Value, String> {
+    let path_str = args["path"].as_str().unwrap();
+    let format = args["format"].as_str().unwrap();
+    let overwrite = args["overwrite"].as_bool().unwrap_or(false);
+    let layer_name_arg = args["layerName"].as_str().map(str::to_owned);
+    let crs_arg = args["crs"].as_str().map(str::to_owned);
+
+    let target_path = match validate_export_path(path_str, false) {
+        Ok(p) => p,
+        Err(err) => {
+            m.log_l3_audit("export_layer", "error", false, "", format, 0, 0, "路径校验失败");
+            return Err(err);
+        }
+    };
+    let target_name = target_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    let (features, default_label) =
+        match extract_source_features(m, args, generation, session_id, "export_layer") {
+            Ok(pair) => pair,
+            Err(err) => {
+                m.log_l3_audit(
+                    "export_layer",
+                    "error",
+                    false,
+                    &target_name,
+                    format,
+                    0,
+                    0,
+                    "来源无效",
+                );
+                return Err(err);
+            }
+        };
+
+    let feature_count = features.len();
+    let estimated_bytes = match crate::bounded_json_size(features.as_ref(), 256 * 1024 * 1024) {
+        Ok(b) => b,
+        Err(_) => {
+            m.log_l3_audit(
+                "export_layer",
+                "error",
+                false,
+                &target_name,
+                format,
+                0,
+                0,
+                "导出数据超过 256 MiB 上限",
+            );
+            return Err("导出数据超过 256 MiB 上限".into());
+        }
+    };
+
+    let exists = match target_path.try_exists() {
+        Ok(flag) => flag,
+        Err(e) => {
+            m.log_l3_audit(
+                "export_layer",
+                "error",
+                false,
+                &target_name,
+                format,
+                0,
+                0,
+                "检查目标文件状态失败",
+            );
+            return Err(format!("检查目标文件状态失败：{e}"));
+        }
+    };
+
+    if exists && !overwrite {
+        m.log_l3_audit(
+            "export_layer",
+            "rejected",
+            false,
+            &target_name,
+            format,
+            0,
+            0,
+            "目标文件已存在且未传 overwrite",
+        );
+        return Err("目标文件已存在，如需覆盖请显式传 overwrite=true 并经桌面确认".into());
+    }
+
+    let req = L3RequestInput {
+        session_id: session_id.to_owned(),
+        tool: "export_layer".into(),
+        title: format!("导出图层「{default_label}」"),
+        target_path: target_path.to_string_lossy().into_owned(),
+        format: format.to_owned(),
+        summary: format!("将 {feature_count} 个要素导出为 {format} 文件"),
+        file_count: 1,
+        estimated_bytes,
+        overwrite_warning: exists,
+    };
+
+    if let Err(err) = m.ui_bridge.l3.request_approval(req).await {
+        let status = if err.starts_with("USER_REJECTED:") {
+            "rejected"
+        } else {
+            "error"
+        };
+        m.log_l3_audit(
+            "export_layer",
+            status,
+            false,
+            &target_name,
+            format,
+            0,
+            0,
+            "未获批准或确认超时",
+        );
+        return Err(err);
+    }
+
+    if m.lock_inner().generation != generation {
+        m.log_l3_audit(
+            "export_layer",
+            "error",
+            false,
+            &target_name,
+            format,
+            0,
+            0,
+            "会话授权已改变",
+        );
+        return Err("会话授权已改变".into());
+    }
+
+    let gdal_root = resolve_gdal_root_opt(m);
+    let format_owned = format.to_owned();
+    let target_clone = target_path.clone();
+    let export_result = tokio::task::spawn_blocking(move || {
+        export_layer_blocking(
+            gdal_root.as_deref(),
+            &features,
+            &target_clone,
+            &format_owned,
+            layer_name_arg.as_deref(),
+            &default_label,
+            crs_arg.as_deref(),
+            overwrite,
+        )
+    })
+    .await
+    .map_err(|_| "导出执行任务异常".to_owned())?;
+
+    match export_result {
+        Ok(bytes_written) => {
+            m.log_l3_audit(
+                "export_layer",
+                "ok",
+                true,
+                &target_name,
+                format,
+                1,
+                bytes_written,
+                "导出完成",
+            );
+            Ok(json!({
+                "exported": true,
+                "path": target_path.to_string_lossy(),
+                "format": format,
+                "featureCount": feature_count,
+                "fileCount": 1,
+                "bytesWritten": bytes_written,
+            }))
+        }
+        Err(err) => {
+            m.log_l3_audit(
+                "export_layer",
+                "error",
+                true,
+                &target_name,
+                format,
+                0,
+                0,
+                "导出落盘失败",
+            );
+            Err(err)
+        }
+    }
+}
+
+async fn export_split_by_attribute_tool(
+    m: &GisMcp,
+    args: &Value,
+    generation: u64,
+    session_id: &str,
+) -> Result<Value, String> {
+    let field = args["field"].as_str().unwrap().to_owned();
+    let output_dir_str = args["outputDir"].as_str().unwrap().to_owned();
+    let format = args["format"].as_str().unwrap().to_owned();
+    let prefix = args["prefix"].as_str().map(str::to_owned);
+    let conflict_policy = args["conflictPolicy"].as_str().map(str::to_owned);
+    let crs = args["crs"].as_str().map(str::to_owned);
+
+    let output_dir = match validate_export_path(&output_dir_str, true) {
+        Ok(p) => p,
+        Err(err) => {
+            m.log_l3_audit(
+                "export_split_by_attribute",
+                "error",
+                false,
+                "",
+                &format,
+                0,
+                0,
+                "输出目录校验失败",
+            );
+            return Err(err);
+        }
+    };
+    let dir_name = output_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| output_dir.to_string_lossy().into_owned());
+
+    let (features, _default_label) = match extract_source_features(
+        m,
+        args,
+        generation,
+        session_id,
+        "export_split_by_attribute",
+    ) {
+        Ok(pair) => pair,
+        Err(err) => {
+            m.log_l3_audit(
+                "export_split_by_attribute",
+                "error",
+                false,
+                &dir_name,
+                &format,
+                0,
+                0,
+                "来源无效",
+            );
+            return Err(err);
+        }
+    };
+
+    let features_for_plan = features.clone();
+    let field_for_plan = field.clone();
+    let output_dir_for_plan = output_dir.clone();
+    let format_for_plan = format.clone();
+    let prefix_for_plan = prefix.clone();
+    let plan = match tokio::task::spawn_blocking(move || {
+        crate::split_export::plan_split_export(
+            &features_for_plan,
+            &field_for_plan,
+            &output_dir_for_plan,
+            &format_for_plan,
+            prefix_for_plan.as_deref(),
+        )
+    })
+    .await
+    .map_err(|_| "拆分预检任务异常".to_owned())?
+    {
+        Ok(p) => p,
+        Err(err) => {
+            m.log_l3_audit(
+                "export_split_by_attribute",
+                "error",
+                false,
+                &dir_name,
+                &format,
+                0,
+                0,
+                "拆分预检失败",
+            );
+            return Err(err);
+        }
+    };
+
+    let policy_str = conflict_policy.as_deref().unwrap_or("abort");
+    if policy_str == "abort" && !plan.conflicts.is_empty() {
+        m.log_l3_audit(
+            "export_split_by_attribute",
+            "rejected",
+            false,
+            &dir_name,
+            &format,
+            0,
+            0,
+            "目标目录存在同名文件冲突",
+        );
+        return Err(format!(
+            "目标目录已存在 {} 个同名文件，已中止整批导出且未写入任何文件",
+            plan.conflicts.len()
+        ));
+    }
+
+    let req = L3RequestInput {
+        session_id: session_id.to_owned(),
+        tool: "export_split_by_attribute".into(),
+        title: format!("按字段「{field}」拆分导出"),
+        target_path: output_dir.to_string_lossy().into_owned(),
+        format: format.clone(),
+        summary: format!(
+            "将 {} 个要素按「{field}」拆分为 {} 个 {format} 文件",
+            plan.total_features, plan.total_groups
+        ),
+        file_count: plan.total_groups,
+        estimated_bytes: plan.estimated_bytes,
+        overwrite_warning: !plan.conflicts.is_empty(),
+    };
+
+    if let Err(err) = m.ui_bridge.l3.request_approval(req).await {
+        let status = if err.starts_with("USER_REJECTED:") {
+            "rejected"
+        } else {
+            "error"
+        };
+        m.log_l3_audit(
+            "export_split_by_attribute",
+            status,
+            false,
+            &dir_name,
+            &format,
+            0,
+            0,
+            "未获批准或确认超时",
+        );
+        return Err(err);
+    }
+
+    if m.lock_inner().generation != generation {
+        m.log_l3_audit(
+            "export_split_by_attribute",
+            "error",
+            false,
+            &dir_name,
+            &format,
+            0,
+            0,
+            "会话授权已改变",
+        );
+        return Err("会话授权已改变".into());
+    }
+
+    let gdal_root = resolve_gdal_root_opt(m);
+    let options = crate::split_export::SplitExportOptions {
+        field,
+        output_dir: output_dir.to_string_lossy().into_owned(),
+        format: format.clone(),
+        prefix,
+        conflict_policy,
+        crs: crs.clone(),
+    };
+    let exec_result = tokio::task::spawn_blocking(move || {
+        let export_features = if format != "shp_zip" {
+            if let Some(target_crs) = crs
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case("EPSG:4326"))
+            {
+                let root = match gdal_root {
+                    Some(path) => path,
+                    None => crate::proj_crs::default_runtime_root()?,
+                };
+                Some(crate::proj_crs::reproject_features(
+                    &root,
+                    &features,
+                    "EPSG:4326",
+                    target_crs,
+                )?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let slice = export_features.as_deref().unwrap_or(features.as_slice());
+        crate::split_export::execute_split_export(slice, &options)
+    })
+    .await
+    .map_err(|_| "拆分导出任务异常".to_owned())?;
+
+    match exec_result {
+        Ok(res) => {
+            let bytes_written: u64 = res.written_files.iter().map(|f| f.bytes as u64).sum();
+            m.log_l3_audit(
+                "export_split_by_attribute",
+                "ok",
+                true,
+                &dir_name,
+                &res.format,
+                res.written_files.len(),
+                bytes_written,
+                "批量拆分导出完成",
+            );
+            serde_json::to_value(&res).map_err(|_| "序列化拆分导出结果失败".into())
+        }
+        Err(err) => {
+            m.log_l3_audit(
+                "export_split_by_attribute",
+                "error",
+                true,
+                &dir_name,
+                args["format"].as_str().unwrap_or(""),
+                0,
+                0,
+                "批量拆分导出失败",
+            );
+            Err(err)
+        }
+    }
+}
+
+fn resolve_gdal_root_opt(m: &GisMcp) -> Option<PathBuf> {
+    #[cfg(not(test))]
+    {
+        let app = m.ui_bridge().app_handle();
+        crate::proj_crs::resolve_runtime_root(app.as_ref()).ok()
+    }
+    #[cfg(test)]
+    {
+        let _ = m;
+        crate::proj_crs::default_runtime_root().ok()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn export_layer_blocking(
+    gdal_root: Option<&std::path::Path>,
+    features: &[Value],
+    target: &std::path::Path,
+    format: &str,
+    layer_name: Option<&str>,
+    default_label: &str,
+    crs: Option<&str>,
+    overwrite: bool,
+) -> Result<u64, String> {
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建导出目录失败：{e}"))?;
+        }
+    }
+    let normalized_crs = crs
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("EPSG:4326");
+    let get_root = || -> Result<PathBuf, String> {
+        match gdal_root {
+            Some(path) => Ok(path.to_path_buf()),
+            None => crate::proj_crs::default_runtime_root(),
+        }
+    };
+
+    match format {
+        "geojson" => {
+            let reprojected = if !normalized_crs.eq_ignore_ascii_case("EPSG:4326") {
+                let root = get_root()?;
+                Some(crate::proj_crs::reproject_features(
+                    &root,
+                    features,
+                    "EPSG:4326",
+                    normalized_crs,
+                )?)
+            } else {
+                None
+            };
+            let slice = reprojected.as_deref().unwrap_or(features);
+            let fc = json!({
+                "type": "FeatureCollection",
+                "features": slice,
+            });
+            let bytes =
+                serde_json::to_vec(&fc).map_err(|e| format!("GeoJSON 序列化失败：{e}"))?;
+            atomic_export_bytes(target, &bytes, overwrite)?;
+            Ok(bytes.len() as u64)
+        }
+        "gpkg" => {
+            let root = get_root()?;
+            let reprojected = if !normalized_crs.eq_ignore_ascii_case("EPSG:4326") {
+                Some(crate::proj_crs::reproject_features(
+                    &root,
+                    features,
+                    "EPSG:4326",
+                    normalized_crs,
+                )?)
+            } else {
+                None
+            };
+            let slice = reprojected.as_deref().unwrap_or(features);
+            let resolved_layer = layer_name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| crate::split_export::sanitize_filename_stem(default_label));
+
+            if overwrite && target.exists() {
+                let temp = target.with_file_name(format!(
+                    ".zgis-export-{}.gpkg",
+                    uuid::Uuid::new_v4()
+                ));
+                let write_res = crate::proj_crs::write_gpkg_layer(
+                    &root,
+                    &temp,
+                    &resolved_layer,
+                    normalized_crs,
+                    slice,
+                );
+                if let Err(err) = write_res {
+                    let _ = std::fs::remove_file(&temp);
+                    return Err(err);
+                }
+                if let Err(err) = crate::replace_file(&temp, target) {
+                    let _ = std::fs::remove_file(&temp);
+                    return Err(format!("替换目标 GeoPackage 文件失败：{err}"));
+                }
+            } else {
+                crate::proj_crs::write_gpkg_layer(
+                    &root,
+                    target,
+                    &resolved_layer,
+                    normalized_crs,
+                    slice,
+                )?;
+            }
+            let len = std::fs::metadata(target).map(|m| m.len()).unwrap_or(0);
+            Ok(len)
+        }
+        "shp_zip" => {
+            let stem = layer_name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(crate::split_export::sanitize_filename_stem)
+                .or_else(|| {
+                    target
+                        .file_stem()
+                        .map(|s| crate::split_export::sanitize_filename_stem(&s.to_string_lossy()))
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "layer".to_owned());
+            let bytes = crate::shapefile_export::build_zip_crs(features, &stem, normalized_crs)?;
+            atomic_export_bytes(target, &bytes, overwrite)?;
+            Ok(bytes.len() as u64)
+        }
+        "csv_wkt" => {
+            let reprojected = if !normalized_crs.eq_ignore_ascii_case("EPSG:4326") {
+                let root = get_root()?;
+                Some(crate::proj_crs::reproject_features(
+                    &root,
+                    features,
+                    "EPSG:4326",
+                    normalized_crs,
+                )?)
+            } else {
+                None
+            };
+            let slice = reprojected.as_deref().unwrap_or(features);
+            let bytes = serialize_features_csv_wkt(slice)?;
+            atomic_export_bytes(target, &bytes, overwrite)?;
+            Ok(bytes.len() as u64)
+        }
+        "csv_xy" => {
+            let reprojected = if !normalized_crs.eq_ignore_ascii_case("EPSG:4326") {
+                let root = get_root()?;
+                Some(crate::proj_crs::reproject_features(
+                    &root,
+                    features,
+                    "EPSG:4326",
+                    normalized_crs,
+                )?)
+            } else {
+                None
+            };
+            let slice = reprojected.as_deref().unwrap_or(features);
+            let bytes = serialize_features_csv_xy(slice)?;
+            atomic_export_bytes(target, &bytes, overwrite)?;
+            Ok(bytes.len() as u64)
+        }
+        _ => Err("不支持的导出格式".into()),
+    }
+}
+
+fn atomic_export_bytes(target: &std::path::Path, bytes: &[u8], overwrite: bool) -> Result<(), String> {
+    use std::io::Write;
+    let temp = target.with_file_name(format!(".zgis-export-{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(|e| format!("创建临时导出文件失败：{e}"))?;
+        file.write_all(bytes)
+            .map_err(|e| format!("写入临时导出文件失败：{e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("同步导出文件落盘失败：{e}"))?;
+        drop(file);
+        if overwrite {
+            crate::replace_file(&temp, target)?;
+        } else {
+            crate::publish_new(&temp, target)?;
+            #[cfg(not(windows))]
+            let _ = std::fs::remove_file(&temp);
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+fn collect_export_columns(features: &[Value]) -> Vec<String> {
+    let mut cols = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for feature in features {
+        if let Some(props) = feature.get("properties").and_then(Value::as_object) {
+            for key in props.keys() {
+                if seen.insert(key.clone()) {
+                    cols.push(key.clone());
+                }
+            }
+        }
+    }
+    cols
+}
+
+fn pick_export_column(existing: &[String], preferred: &str, fallback: &str) -> String {
+    if !existing.iter().any(|c| c.eq_ignore_ascii_case(preferred)) {
+        return preferred.to_owned();
+    }
+    let mut candidate = fallback.to_owned();
+    let mut idx = 2usize;
+    while existing.iter().any(|c| c.eq_ignore_ascii_case(&candidate)) {
+        candidate = format!("{fallback}_{idx}");
+        idx += 1;
+    }
+    candidate
+}
+
+fn format_export_csv_cell(value: Option<&Value>) -> String {
+    match value {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Bool(b)) => if *b { "true" } else { "false" }.to_owned(),
+        Some(other) => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+fn export_coord_pair(coord: &Value) -> Result<(String, bool), String> {
+    let arr = coord.as_array().ok_or("坐标必须为数组")?;
+    if ![2, 3].contains(&arr.len()) {
+        return Err("仅支持二维或三维 XYZ 坐标".into());
+    }
+    let x = arr[0]
+        .as_f64()
+        .filter(|v| v.is_finite())
+        .ok_or("无效 X 坐标")?;
+    let y = arr[1]
+        .as_f64()
+        .filter(|v| v.is_finite())
+        .ok_or("无效 Y 坐标")?;
+    if arr.len() == 3 {
+        let z = arr[2]
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .ok_or("无效 Z 坐标")?;
+        Ok((format!("{x} {y} {z}"), true))
+    } else {
+        Ok((format!("{x} {y}"), false))
+    }
+}
+
+fn export_coord_seq(coords: &Value) -> Result<(String, bool), String> {
+    let arr = coords.as_array().ok_or("坐标序列必须为数组")?;
+    if arr.is_empty() {
+        return Err("不支持空坐标序列".into());
+    }
+    let mut has_z = false;
+    let mut parts = Vec::with_capacity(arr.len());
+    for item in arr {
+        let (pt, z) = export_coord_pair(item)?;
+        has_z |= z;
+        parts.push(pt);
+    }
+    Ok((parts.join(", "), has_z))
+}
+
+fn export_ring_list(rings: &Value) -> Result<(String, bool), String> {
+    let arr = rings.as_array().ok_or("环集合必须为数组")?;
+    if arr.is_empty() {
+        return Err("不支持空多边形".into());
+    }
+    let mut has_z = false;
+    let mut parts = Vec::with_capacity(arr.len());
+    for ring in arr {
+        let (seq, z) = export_coord_seq(ring)?;
+        has_z |= z;
+        parts.push(format!("({seq})"));
+    }
+    Ok((parts.join(", "), has_z))
+}
+
+fn export_geometry_to_wkt(geometry: &Value) -> Result<String, String> {
+    if geometry.is_null() {
+        return Ok(String::new());
+    }
+    let kind = geometry
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or("无效几何：缺少 type")?;
+    let coords = geometry
+        .get("coordinates")
+        .ok_or("无效几何：缺少 coordinates")?;
+    match kind {
+        "Point" => {
+            let (pt, z) = export_coord_pair(coords)?;
+            Ok(if z {
+                format!("POINT Z ({pt})")
+            } else {
+                format!("POINT ({pt})")
+            })
+        }
+        "MultiPoint" => {
+            let arr = coords.as_array().ok_or("MultiPoint 坐标必须为数组")?;
+            if arr.is_empty() {
+                return Err("不支持空 MultiPoint".into());
+            }
+            let mut has_z = false;
+            let mut parts = Vec::with_capacity(arr.len());
+            for item in arr {
+                let (pt, z) = export_coord_pair(item)?;
+                has_z |= z;
+                parts.push(format!("({pt})"));
+            }
+            Ok(if has_z {
+                format!("MULTIPOINT Z ({})", parts.join(", "))
+            } else {
+                format!("MULTIPOINT ({})", parts.join(", "))
+            })
+        }
+        "LineString" => {
+            let (seq, z) = export_coord_seq(coords)?;
+            Ok(if z {
+                format!("LINESTRING Z ({seq})")
+            } else {
+                format!("LINESTRING ({seq})")
+            })
+        }
+        "MultiLineString" => {
+            let (list, z) = export_ring_list(coords)?;
+            Ok(if z {
+                format!("MULTILINESTRING Z ({list})")
+            } else {
+                format!("MULTILINESTRING ({list})")
+            })
+        }
+        "Polygon" => {
+            let (list, z) = export_ring_list(coords)?;
+            Ok(if z {
+                format!("POLYGON Z ({list})")
+            } else {
+                format!("POLYGON ({list})")
+            })
+        }
+        "MultiPolygon" => {
+            let arr = coords.as_array().ok_or("MultiPolygon 坐标必须为数组")?;
+            if arr.is_empty() {
+                return Err("不支持空 MultiPolygon".into());
+            }
+            let mut has_z = false;
+            let mut parts = Vec::with_capacity(arr.len());
+            for poly in arr {
+                let (rings, z) = export_ring_list(poly)?;
+                has_z |= z;
+                parts.push(format!("({rings})"));
+            }
+            Ok(if has_z {
+                format!("MULTIPOLYGON Z ({})", parts.join(", "))
+            } else {
+                format!("MULTIPOLYGON ({})", parts.join(", "))
+            })
+        }
+        _ => Err(format!("暂不支持将 {kind} 导出为 WKT")),
+    }
+}
+
+fn serialize_features_csv_wkt(features: &[Value]) -> Result<Vec<u8>, String> {
+    let prop_cols = collect_export_columns(features);
+    let wkt_col = pick_export_column(&prop_cols, "wkt", "_wkt");
+    let mut writer = csv::Writer::from_writer(Vec::new());
+    let mut headers = prop_cols.clone();
+    headers.push(wkt_col);
+    writer
+        .write_record(&headers)
+        .map_err(|e| format!("写入 CSV 表头失败：{e}"))?;
+    for feature in features {
+        let props = feature.get("properties").and_then(Value::as_object);
+        let mut row = Vec::with_capacity(headers.len());
+        for col in &prop_cols {
+            row.push(format_export_csv_cell(props.and_then(|m| m.get(col))));
+        }
+        let geom = feature.get("geometry").unwrap_or(&Value::Null);
+        row.push(export_geometry_to_wkt(geom)?);
+        writer
+            .write_record(&row)
+            .map_err(|e| format!("写入 CSV 数据行失败：{e}"))?;
+    }
+    writer
+        .into_inner()
+        .map_err(|e| format!("完成 CSV 缓冲失败：{e}"))
+}
+
+fn serialize_features_csv_xy(features: &[Value]) -> Result<Vec<u8>, String> {
+    let prop_cols = collect_export_columns(features);
+    let mut has_z = false;
+    let mut coords_list: Vec<Option<(f64, f64, Option<f64>)>> = Vec::with_capacity(features.len());
+    for feature in features {
+        let geom = feature.get("geometry").unwrap_or(&Value::Null);
+        if geom.is_null() {
+            coords_list.push(None);
+            continue;
+        }
+        if geom.get("type").and_then(Value::as_str) != Some("Point") {
+            return Err(
+                "csv_xy 格式仅支持 Point 点要素或空几何，其他几何类型请改用 csv_wkt".into(),
+            );
+        }
+        let coords = geom
+            .get("coordinates")
+            .and_then(Value::as_array)
+            .ok_or("Point 几何缺少有效 coordinates")?;
+        if ![2, 3].contains(&coords.len()) {
+            return Err("仅支持二维或三维 XYZ 点坐标".into());
+        }
+        let x = coords[0]
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .ok_or("无效 X 坐标")?;
+        let y = coords[1]
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .ok_or("无效 Y 坐标")?;
+        let z = if coords.len() == 3 {
+            has_z = true;
+            Some(
+                coords[2]
+                    .as_f64()
+                    .filter(|v| v.is_finite())
+                    .ok_or("无效 Z 坐标")?,
+            )
+        } else {
+            None
+        };
+        coords_list.push(Some((x, y, z)));
+    }
+    let x_col = pick_export_column(&prop_cols, "x", "_geom_x");
+    let y_col = pick_export_column(&prop_cols, "y", "_geom_y");
+    let z_col = has_z.then(|| pick_export_column(&prop_cols, "z", "_geom_z"));
+    let mut writer = csv::Writer::from_writer(Vec::new());
+    let mut headers = prop_cols.clone();
+    headers.push(x_col);
+    headers.push(y_col);
+    if let Some(zc) = &z_col {
+        headers.push(zc.clone());
+    }
+    writer
+        .write_record(&headers)
+        .map_err(|e| format!("写入 CSV 表头失败：{e}"))?;
+    for (feature, coord) in features.iter().zip(coords_list) {
+        let props = feature.get("properties").and_then(Value::as_object);
+        let mut row = Vec::with_capacity(headers.len());
+        for col in &prop_cols {
+            row.push(format_export_csv_cell(props.and_then(|m| m.get(col))));
+        }
+        match coord {
+            Some((x, y, z)) => {
+                row.push(x.to_string());
+                row.push(y.to_string());
+                if z_col.is_some() {
+                    row.push(z.map(|v| v.to_string()).unwrap_or_default());
+                }
+            }
+            None => {
+                row.push(String::new());
+                row.push(String::new());
+                if z_col.is_some() {
+                    row.push(String::new());
+                }
+            }
+        }
+        writer
+            .write_record(&row)
+            .map_err(|e| format!("写入 CSV 数据行失败：{e}"))?;
+    }
+    writer
+        .into_inner()
+        .map_err(|e| format!("完成 CSV 缓冲失败：{e}"))
 }
 fn bounded_sample_limited(features: &[Value], max_items: usize) -> Vec<Value> {
     if max_items == 0 {
@@ -2247,7 +4165,7 @@ mod tests {
         let m=GisMcp::default();
         let original=json!({"id":"dirty","name":"dirty","features":[test_feature(0),{"type":"Feature","geometry":null,"properties":{"name":"empty"}}]});
         m.inner.lock().unwrap().layers.push(LayerSnapshot::from_value(original.clone()).unwrap());
-        assert_eq!(definitions().len(),42);
+        assert_eq!(definitions().len(),53);
         let cleaned=call(&m,"clean_geometries",&json!({"source":{"layerId":"dirty"}})).unwrap();
         assert_eq!(cleaned["featureCount"],1);
         assert_eq!(cleaned["summary"]["analysis"]["removedCount"],1);
@@ -2963,7 +4881,7 @@ mod tests {
             .await
             .unwrap();
         let full_resp: Value = serde_json::from_str(&full_text).unwrap();
-        assert_eq!(full_resp["result"]["tools"].as_array().unwrap().len(), 42);
+        assert_eq!(full_resp["result"]["tools"].as_array().unwrap().len(), 53);
         m.disable().await;
     }
 
@@ -3044,6 +4962,469 @@ mod tests {
         assert!(err.starts_with("BATCH_STEP_FAILED:"));
         assert_eq!(m.inner.lock().unwrap().queue.len(), before_queue);
         assert_eq!(m.inner.lock().unwrap().workspace_revision, before_rev);
+    }
+
+    #[tokio::test]
+    async fn phase1c_l1_l2_ui_bridge_tools_validate_and_roundtrip() {
+        let m = GisMcp::default();
+        let layer = json!({
+            "id": "roads",
+            "name": "城市道路",
+            "features": [
+                {"type": "Feature", "id": "f1", "geometry": {"type": "Point", "coordinates": [114.3, 30.5]}, "properties": {"grp": "A", "name": "点1"}},
+                {"type": "Feature", "id": "f2", "geometry": {"type": "Point", "coordinates": [114.4, 30.6]}, "properties": {"grp": "B", "name": "点2"}}
+            ]
+        });
+        sync_workspace(&m, vec![layer], Some("roads".into()), false, vec![]).unwrap();
+
+        // Adaptive schema stays <= 12 KiB (9 core tools), Full has 53 tools
+        assert_eq!(mcp_v2::adaptive_definitions().len(), 9);
+        assert!(serde_json::to_vec(mcp_v2::adaptive_definitions()).unwrap().len() <= 12 * 1024);
+        assert_eq!(definitions().len(), 53);
+
+        // Verify L3 destructiveHint=true
+        for l3 in ["export_layer", "export_split_by_attribute"] {
+            let def = definitions().into_iter().find(|d| d["name"] == l3).unwrap();
+            assert_eq!(def["annotations"]["destructiveHint"], true);
+            assert_eq!(def["annotations"]["readOnlyHint"], false);
+        }
+
+        // Record emitted commands and immediately ack
+        let received = Arc::new(Mutex::new(Vec::<crate::mcp_ui_bridge::McpUiCommand>::new()));
+        let received_clone = received.clone();
+        let bridge_clone = m.ui_bridge().clone();
+        m.ui_bridge().ui.set_test_hook(Some(Arc::new(move |cmd| {
+            received_clone.lock().unwrap().push(cmd.clone());
+            bridge_clone.ui.resolve_ack(
+                &cmd.request_id,
+                true,
+                Some(json!({"handledTool": cmd.tool, "level": cmd.level})),
+                None,
+            );
+        })));
+
+        // L1 via zgis_call
+        let vis = dispatch_mcp_tool(
+            &m,
+            "zgis_call",
+            &json!({"tool": "set_layer_visibility", "arguments": {"layerId": "roads", "visible": false}}),
+            0,
+            "s1",
+            "owner",
+            "job1",
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(vis["handledTool"], "set_layer_visibility");
+
+        // set_layer_style increments style_revision
+        let style_before = m.inner.lock().unwrap().style_revision;
+        dispatch_mcp_tool(
+            &m,
+            "set_layer_style",
+            &json!({"layerId": "roads", "mode": "categorized", "field": "grp", "labels": {"enabled": true, "field": "name"}}),
+            0,
+            "s1",
+            "owner",
+            "job2",
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(m.inner.lock().unwrap().style_revision, style_before + 1);
+
+        // zoom_to_layer rejects invalid WGS84 bbox before touching UI
+        let bad_bbox = dispatch_mcp_tool(
+            &m,
+            "zoom_to_layer",
+            &json!({"bbox": [120.0, 30.0, 110.0, 31.0]}),
+            0,
+            "s1",
+            "owner",
+            "job3",
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(bad_bbox.contains("bbox"));
+        dispatch_mcp_tool(
+            &m,
+            "zoom_to_layer",
+            &json!({"bbox": [114.0, 30.0, 115.0, 31.0]}),
+            0,
+            "s1",
+            "owner",
+            "job4",
+            false,
+        )
+        .await
+        .unwrap();
+
+        // set_basemap requires at least one field
+        assert!(dispatch_mcp_tool(&m, "set_basemap", &json!({}), 0, "s1", "owner", "job5", false)
+            .await
+            .is_err());
+        dispatch_mcp_tool(
+            &m,
+            "set_basemap",
+            &json!({"basemapId": "osm", "visible": true}),
+            0,
+            "s1",
+            "owner",
+            "job6",
+            false,
+        )
+        .await
+        .unwrap();
+
+        // rename_layer rejects blank displayName
+        assert!(dispatch_mcp_tool(
+            &m,
+            "rename_layer",
+            &json!({"layerId": "roads", "displayName": "   "}),
+            0,
+            "s1",
+            "owner",
+            "job7",
+            false,
+        )
+        .await
+        .is_err());
+
+        // L2 update_feature_attributes rejects update with neither set nor unset
+        assert!(dispatch_mcp_tool(
+            &m,
+            "update_feature_attributes",
+            &json!({"layerId": "roads", "updates": [{"featureId": "f1"}]}),
+            0,
+            "s1",
+            "owner",
+            "job8",
+            false,
+        )
+        .await
+        .is_err());
+        dispatch_mcp_tool(
+            &m,
+            "update_feature_attributes",
+            &json!({"layerId": "roads", "updates": [{"featureId": "f1", "set": {"status": "ok"}}]}),
+            0,
+            "s1",
+            "owner",
+            "job9",
+            false,
+        )
+        .await
+        .unwrap();
+
+        // L2 delete_features
+        dispatch_mcp_tool(
+            &m,
+            "delete_features",
+            &json!({"layerId": "roads", "featureIds": ["f2"]}),
+            0,
+            "s1",
+            "owner",
+            "job10",
+            false,
+        )
+        .await
+        .unwrap();
+
+        // L2 split_layer_to_memory splits in Rust and sends layers payload to UI
+        let split_res = dispatch_mcp_tool(
+            &m,
+            "split_layer_to_memory",
+            &json!({"layerId": "roads", "field": "grp"}),
+            0,
+            "s1",
+            "owner",
+            "job11",
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(split_res["split"], true);
+        assert_eq!(split_res["layerCount"], 2);
+        let last_cmd = received.lock().unwrap().last().unwrap().clone();
+        assert_eq!(last_cmd.tool, "split_layer_to_memory");
+        assert_eq!(last_cmd.level, "L2");
+        assert_eq!(last_cmd.payload["layers"].as_array().unwrap().len(), 2);
+        assert_eq!(last_cmd.payload["sourceLabel"], "城市道路");
+    }
+
+    #[tokio::test]
+    async fn phase1c_l3_exports_enforce_gate_zero_whitelist_formats_and_audit() {
+        let m = GisMcp::default();
+        let layer = json!({
+            "id": "pts",
+            "name": "监测点",
+            "features": [
+                {"type": "Feature", "id": "p1", "geometry": {"type": "Point", "coordinates": [114.3055, 30.5928]}, "properties": {"region": "武昌", "val": 10}},
+                {"type": "Feature", "id": "p2", "geometry": {"type": "Point", "coordinates": [114.4055, 30.6128]}, "properties": {"region": "汉口", "val": 20}}
+            ]
+        });
+        sync_workspace(&m, vec![layer], Some("pts".into()), false, vec![]).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let prompt_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        // 1. Path traversal, relative path, _credentials rejected BEFORE prompting
+        let pc = prompt_count.clone();
+        m.ui_bridge().l3.set_on_request_hook(Some(Arc::new(move |_| {
+            pc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })));
+        for bad_path in [
+            "relative/out.geojson".to_owned(),
+            dir.path().join("../escape.geojson").to_string_lossy().into_owned(),
+            dir.path().join("_credentials").join("secret.geojson").to_string_lossy().into_owned(),
+        ] {
+            assert!(
+                dispatch_mcp_tool(
+                    &m,
+                    "export_layer",
+                    &json!({"layerId": "pts", "path": bad_path, "format": "geojson"}),
+                    0,
+                    "sess-l3",
+                    "owner",
+                    "j",
+                    false,
+                )
+                .await
+                .is_err()
+            );
+        }
+        assert_eq!(prompt_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 2. Existing file without overwrite=true rejected BEFORE prompting
+        let existing_geo = dir.path().join("existing.geojson");
+        std::fs::write(&existing_geo, b"original").unwrap();
+        let err = dispatch_mcp_tool(
+            &m,
+            "export_layer",
+            &json!({"layerId": "pts", "path": existing_geo.to_string_lossy(), "format": "geojson"}),
+            0,
+            "sess-l3",
+            "owner",
+            "j",
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("overwrite=true"));
+        assert_eq!(prompt_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 3. Rejection returns USER_REJECTED and writes nothing
+        let bridge_reject = m.ui_bridge().clone();
+        let pc_rej = prompt_count.clone();
+        m.ui_bridge().l3.set_on_request_hook(Some(Arc::new(move |action| {
+            pc_rej.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            bridge_reject.l3.decide(&action.request_id, false);
+        })));
+        let out_geo = dir.path().join("out.geojson");
+        let rej_err = dispatch_mcp_tool(
+            &m,
+            "export_layer",
+            &json!({"layerId": "pts", "path": out_geo.to_string_lossy(), "format": "geojson"}),
+            0,
+            "sess-l3",
+            "owner",
+            "j",
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(rej_err.starts_with("USER_REJECTED:"));
+        assert!(!out_geo.exists());
+        assert_eq!(prompt_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 4. Approval writes all 5 formats (geojson, gpkg, shp_zip, csv_wkt, csv_xy) and EVERY call prompts (no idempotency replay bypass!)
+        let bridge_ok = m.ui_bridge().clone();
+        let pc_ok = prompt_count.clone();
+        m.ui_bridge().l3.set_on_request_hook(Some(Arc::new(move |action| {
+            pc_ok.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            bridge_ok.l3.decide(&action.request_id, true);
+        })));
+
+        // GeoJSON via zgis_call with idempotencyKey -> second call with overwrite=true MUST STILL prompt!
+        let r1 = dispatch_mcp_tool(
+            &m,
+            "zgis_call",
+            &json!({
+                "tool": "export_layer",
+                "arguments": {"layerId": "pts", "path": out_geo.to_string_lossy(), "format": "geojson"},
+                "idempotencyKey": "l3-no-bypass"
+            }),
+            0,
+            "sess-l3",
+            "owner",
+            "j",
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r1["exported"], true);
+        assert!(out_geo.is_file());
+        let after_first = prompt_count.load(std::sync::atomic::Ordering::SeqCst);
+
+        let r1_again = dispatch_mcp_tool(
+            &m,
+            "zgis_call",
+            &json!({
+                "tool": "export_layer",
+                "arguments": {"layerId": "pts", "path": out_geo.to_string_lossy(), "format": "geojson", "overwrite": true},
+                "idempotencyKey": "l3-no-bypass"
+            }),
+            0,
+            "sess-l3",
+            "owner",
+            "j",
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r1_again["exported"], true);
+        assert_eq!(
+            prompt_count.load(std::sync::atomic::Ordering::SeqCst),
+            after_first + 1,
+            "L3 must never be bypassed by idempotency or session whitelist"
+        );
+
+        // GPKG write + overwrite roundtrip using bundled GDAL
+        let out_gpkg = dir.path().join("points.gpkg");
+        let gpkg_res = dispatch_mcp_tool(
+            &m,
+            "export_layer",
+            &json!({"layerId": "pts", "path": out_gpkg.to_string_lossy(), "format": "gpkg", "layerName": "监测点"}),
+            0,
+            "sess-l3",
+            "owner",
+            "j",
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(gpkg_res["exported"], true);
+        assert!(out_gpkg.is_file());
+        let gpkg_overwrite = dispatch_mcp_tool(
+            &m,
+            "export_layer",
+            &json!({"layerId": "pts", "path": out_gpkg.to_string_lossy(), "format": "gpkg", "overwrite": true}),
+            0,
+            "sess-l3",
+            "owner",
+            "j",
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(gpkg_overwrite["exported"], true);
+
+        // SHP ZIP, CSV WKT, CSV XY
+        let out_shp = dir.path().join("points.zip");
+        dispatch_mcp_tool(
+            &m,
+            "export_layer",
+            &json!({"layerId": "pts", "path": out_shp.to_string_lossy(), "format": "shp_zip"}),
+            0,
+            "sess-l3",
+            "owner",
+            "j",
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(out_shp.is_file());
+
+        let out_wkt = dir.path().join("points_wkt.csv");
+        dispatch_mcp_tool(
+            &m,
+            "export_layer",
+            &json!({"layerId": "pts", "path": out_wkt.to_string_lossy(), "format": "csv_wkt"}),
+            0,
+            "sess-l3",
+            "owner",
+            "j",
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(std::fs::read_to_string(&out_wkt).unwrap().contains("POINT (114.3055 30.5928)"));
+
+        let out_xy = dir.path().join("points_xy.csv");
+        dispatch_mcp_tool(
+            &m,
+            "export_layer",
+            &json!({"layerId": "pts", "path": out_xy.to_string_lossy(), "format": "csv_xy"}),
+            0,
+            "sess-l3",
+            "owner",
+            "j",
+            false,
+        )
+        .await
+        .unwrap();
+        let xy_text = std::fs::read_to_string(&out_xy).unwrap();
+        assert!(xy_text.contains("114.3055") && xy_text.contains("30.5928"));
+
+        // 5. export_split_by_attribute: abort conflict rejected BEFORE prompting; clean dir succeeds on approval
+        let split_dir = dir.path().join("split_out");
+        std::fs::create_dir(&split_dir).unwrap();
+        std::fs::write(split_dir.join("武昌.geojson"), b"keep").unwrap();
+        let before_conflict = prompt_count.load(std::sync::atomic::Ordering::SeqCst);
+        let conflict_err = dispatch_mcp_tool(
+            &m,
+            "export_split_by_attribute",
+            &json!({"layerId": "pts", "field": "region", "outputDir": split_dir.to_string_lossy(), "format": "geojson"}),
+            0,
+            "sess-l3",
+            "owner",
+            "j",
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(conflict_err.contains("同名文件"));
+        assert_eq!(prompt_count.load(std::sync::atomic::Ordering::SeqCst), before_conflict);
+
+        let clean_split_dir = dir.path().join("split_clean");
+        let split_out = dispatch_mcp_tool(
+            &m,
+            "export_split_by_attribute",
+            &json!({"layerId": "pts", "field": "region", "outputDir": clean_split_dir.to_string_lossy(), "format": "geojson"}),
+            0,
+            "sess-l3",
+            "owner",
+            "j",
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(split_out["writtenFiles"].as_array().unwrap().len(), 2);
+        assert!(clean_split_dir.join("武昌.geojson").is_file());
+        assert!(clean_split_dir.join("汉口.geojson").is_file());
+
+        // 6. zgis_batch explicitly blocks export_layer & export_split_by_attribute
+        let batch_err = dispatch_mcp_tool(
+            &m,
+            "zgis_batch",
+            &json!({"steps": [{"id": "e1", "tool": "export_layer", "args": {"layerId": "pts", "path": out_geo.to_string_lossy(), "format": "geojson"}}]}),
+            0,
+            "sess-l3",
+            "owner",
+            "j",
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(batch_err.starts_with("BATCH_L3_FORBIDDEN:"));
+
+        // 7. Audit log records approved/rejected L3 operations without leaking tokens
+        let audit = m.inner.lock().unwrap().audit.clone();
+        assert!(audit.iter().any(|e| e["tool"] == "export_layer" && e["approved"] == false));
+        assert!(audit.iter().any(|e| e["tool"] == "export_layer" && e["approved"] == true && e["fileCount"] == 1));
+        assert!(audit.iter().any(|e| e["tool"] == "export_split_by_attribute" && e["approved"] == true && e["fileCount"] == 2));
     }
 }
 

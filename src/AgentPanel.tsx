@@ -2,11 +2,26 @@ import { t, useLocale } from "./i18n";
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { X } from "lucide-react";
+import {
+  AlertTriangle,
+  ChevronDown,
+  ChevronUp,
+  Layers,
+  MousePointerClick,
+  Send,
+  Trash2,
+  Undo2,
+  X,
+} from "lucide-react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import "./agent.css";
+import {
+  formatAgentContextPrompt,
+  type AgentContextSnapshot,
+  type AiTimelineEntry,
+} from "./mcpUiBridge";
 
 export type AgentCli = "codex" | "claudeCode";
 const CLI_LABELS: Record<AgentCli, string> = {
@@ -14,7 +29,31 @@ const CLI_LABELS: Record<AgentCli, string> = {
   claudeCode: "Claude Code CLI",
 };
 type Info = { sessionId: string; cli: AgentCli; running: boolean };
-export default function AgentPanel({ onClose }: { onClose: () => void }) {
+
+export interface AgentPanelProps {
+  onClose: () => void;
+  contextSnapshot?: AgentContextSnapshot;
+  aiTimeline?: AiTimelineEntry[];
+  pendingL3Count?: number;
+  onUndoAiEntry?: (entryId: string) => void;
+  onClearAiTimeline?: () => void;
+}
+
+function formatTime(timestampMs: number): string {
+  const date = new Date(timestampMs);
+  return [date.getHours(), date.getMinutes(), date.getSeconds()]
+    .map((part) => String(part).padStart(2, "0"))
+    .join(":");
+}
+
+export default function AgentPanel({
+  onClose,
+  contextSnapshot,
+  aiTimeline = [],
+  pendingL3Count = 0,
+  onUndoAiEntry,
+  onClearAiTimeline,
+}: AgentPanelProps) {
   useLocale();
   const host = useRef<HTMLDivElement>(null);
   const terminal = useRef<Terminal | null>(null);
@@ -23,6 +62,7 @@ export default function AgentPanel({ onClose }: { onClose: () => void }) {
   const [busy, setBusy] = useState(true);
   const running = info?.running === true;
   const [error, setError] = useState("");
+  const [timelineOpen, setTimelineOpen] = useState(false);
   const attach = useRef<(info: Info) => Promise<void>>(async () => {});
 
   useEffect(() => {
@@ -175,6 +215,26 @@ export default function AgentPanel({ onClose }: { onClose: () => void }) {
       setBusy(false);
     }
   };
+
+  const injectContext = async (mode: "full" | "selection" | "layers") => {
+    if (!session.current || !running || !contextSnapshot) return;
+    const text = formatAgentContextPrompt(contextSnapshot, mode);
+    setError("");
+    try {
+      await invoke("agent_write", {
+        sessionId: session.current,
+        data: text,
+      });
+      terminal.current?.focus();
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const activeLayer = contextSnapshot?.activeLayer;
+  const selectedCount = contextSnapshot?.selectedFeatureIds.length ?? 0;
+  const layerCount = contextSnapshot?.layers.length ?? 0;
+
   return (
     <section className="gis-agent-panel" aria-label={t("空间分析助手")}>
       <header className="processing-heading">
@@ -206,6 +266,60 @@ export default function AgentPanel({ onClose }: { onClose: () => void }) {
           </div>
         )}
       </div>
+      {running && contextSnapshot && (
+        <div className="gis-agent-context-bar" aria-label={t("工作区上下文注入")}>
+          <div className="gis-agent-context-badges">
+            <span
+              className="gis-agent-badge"
+              title={activeLayer ? `${activeLayer.name} (${activeLayer.id})` : t("无活动图层")}
+            >
+              {activeLayer
+                ? `${activeLayer.name} · ${activeLayer.featureCount}`
+                : t("无活动图层")}
+            </span>
+            {selectedCount > 0 && (
+              <span className="gis-agent-badge gis-agent-badge-accent">
+                {t("已选 {0}", selectedCount)}
+              </span>
+            )}
+            {pendingL3Count > 0 && (
+              <span className="gis-agent-badge gis-agent-badge-warning">
+                <AlertTriangle size={12} />
+                {t("有 {0} 项写入待确认", pendingL3Count)}
+              </span>
+            )}
+          </div>
+          <div className="gis-agent-context-actions">
+            <button
+              type="button"
+              className="gis-agent-inject-btn"
+              disabled={busy}
+              onClick={() => void injectContext("full")}
+            >
+              <Send size={12} />
+              {t("注入上下文")}
+            </button>
+            <button
+              type="button"
+              className="gis-agent-inject-btn"
+              disabled={busy || selectedCount === 0}
+              onClick={() => void injectContext("selection")}
+            >
+              <MousePointerClick size={12} />
+              {t("注入选中")}
+            </button>
+            <button
+              type="button"
+              className="gis-agent-inject-btn"
+              disabled={busy || layerCount === 0}
+              onClick={() => void injectContext("layers")}
+            >
+              <Layers size={12} />
+              {t("注入图层表")}
+            </button>
+          </div>
+        </div>
+      )}
       {!running && <p className="gis-agent-hint">
         {t("请先在本机安装并登录所选 CLI。分析结果可作为独立图层添加到地图。")}
       </p>}
@@ -215,6 +329,68 @@ export default function AgentPanel({ onClose }: { onClose: () => void }) {
         </p>
       )}
       <div className="gis-agent-terminal" ref={host} />
+      <section className="gis-ai-timeline" aria-label={t("AI 操作记录")}>
+        <div className="gis-ai-timeline-header">
+          <button
+            type="button"
+            className="quiet gis-ai-timeline-toggle"
+            aria-expanded={timelineOpen}
+            onClick={() => setTimelineOpen((open) => !open)}
+          >
+            {timelineOpen ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
+            <span>{t("AI 操作记录")}</span>
+            <span className="gis-ai-timeline-count">{aiTimeline.length}</span>
+          </button>
+          {aiTimeline.length > 0 && onClearAiTimeline && (
+            <button
+              type="button"
+              className="quiet gis-ai-timeline-clear"
+              onClick={onClearAiTimeline}
+              title={t("清空操作记录")}
+            >
+              <Trash2 size={12} />
+              {t("清空")}
+            </button>
+          )}
+        </div>
+        {timelineOpen && (
+          <div className="gis-ai-timeline-body">
+            {aiTimeline.length === 0 ? (
+              <p className="gis-ai-timeline-empty">{t("暂无 AI 界面操作记录")}</p>
+            ) : (
+              <ul className="gis-ai-timeline-list">
+                {aiTimeline.map((entry) => (
+                  <li
+                    key={entry.id}
+                    className={`gis-ai-timeline-item ${entry.undone ? "undone" : ""}`}
+                  >
+                    <span
+                      className={`gis-ai-level gis-ai-level-${entry.level.toLowerCase()}`}
+                    >
+                      {entry.level}
+                    </span>
+                    <span className="gis-ai-summary" title={entry.summary}>
+                      {entry.summary}
+                    </span>
+                    <time className="gis-ai-time">{formatTime(entry.timestampMs)}</time>
+                    {entry.undoable && onUndoAiEntry && (
+                      <button
+                        type="button"
+                        className="gis-ai-undo-btn"
+                        disabled={entry.undone}
+                        onClick={() => onUndoAiEntry(entry.id)}
+                      >
+                        <Undo2 size={12} />
+                        {entry.undone ? t("已撤销") : t("撤销")}
+                      </button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+      </section>
     </section>
   );
 }

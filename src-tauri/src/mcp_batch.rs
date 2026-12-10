@@ -96,6 +96,12 @@ pub fn parse_batch_request(args: &Value) -> Result<ParsedBatch, String> {
         ) {
             return Err("zgis_batch 禁止嵌套调用管道或发现类工具".into());
         }
+        if matches!(tool.as_str(), "export_layer" | "export_split_by_attribute") {
+            return Err(
+                "BATCH_L3_FORBIDDEN: 落盘导出工具不能在 zgis_batch 中执行，请单独调用并经桌面确认"
+                    .into(),
+            );
+        }
         let step_args = step_obj
             .get("args")
             .or_else(|| step_obj.get("arguments"))
@@ -252,8 +258,16 @@ pub fn dry_run_resolve_refs(
 
 pub fn step_risk_level(tool: &str) -> &'static str {
     match tool {
-        "publish_result" | "release_result" => "L1",
-        "export_split_by_attribute" | "export_gpkg" => "L3",
+        "publish_result"
+        | "release_result"
+        | "set_layer_visibility"
+        | "set_layer_style"
+        | "zoom_to_layer"
+        | "select_features"
+        | "set_basemap"
+        | "rename_layer" => "L1",
+        "update_feature_attributes" | "delete_features" | "split_layer_to_memory" => "L2",
+        "export_layer" | "export_split_by_attribute" | "export_gpkg" => "L3",
         _ => "L0",
     }
 }
@@ -312,5 +326,19 @@ mod tests {
         let err = dry_run_resolve_refs(&json!({"source": {"resultId": {"$ref": "s2.resultId"}}}), &prior)
             .unwrap_err();
         assert!(err.contains("s2"));
+    }
+
+    #[test]
+    fn blocks_l3_disk_export_tools_inside_batch() {
+        for tool in ["export_layer", "export_split_by_attribute"] {
+            let err = parse_batch_request(&json!({
+                "steps": [{"id": "s1", "tool": tool, "args": {}}]
+            }))
+            .unwrap_err();
+            assert!(
+                err.starts_with("BATCH_L3_FORBIDDEN:"),
+                "expected BATCH_L3_FORBIDDEN for {tool}, got {err}"
+            );
+        }
     }
 }
