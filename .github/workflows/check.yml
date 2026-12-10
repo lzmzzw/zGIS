@@ -76,6 +76,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm gdal:verify
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm mcp-bridge:build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo run --manifest-path src-tauri/Cargo.toml --example gdb-fixtures --locked -- src-tauri/resources/gdal output/gdb-fixtures
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm gdb:wasm:build
@@ -149,11 +151,15 @@ jobs:
             output/gdal-build
             src-tauri/resources/gdal
           key: gdal-windows-x64-${{ hashFiles('config/gdal-runtime.lock.json', 'scripts/*gdal*', 'scripts/gdal-sqlite/**') }}
-      - name: 构建并核验随包 GDAL
+      - name: 构建并核验随包 GDAL 与 MCP 桥接
+        shell: pwsh
         run: |
+          . scripts/msvc-environment.ps1
           pnpm gdal:prepare
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm gdal:verify
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm mcp-bridge:build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: 核对版本与标签
         id: source
@@ -269,10 +275,11 @@ jobs:
             output/gdal-build
             src-tauri/resources/gdal
           key: gdal-macos-arm64-${{ hashFiles('config/gdal-runtime.lock.json', 'scripts/*gdal*', 'scripts/gdal-sqlite/**') }}
-      - name: 构建并核验随包 GDAL
+      - name: 构建并核验随包 GDAL 与 MCP 桥接
         run: |
           pnpm gdal:prepare
           pnpm gdal:verify
+          TAURI_ENV_TARGET_TRIPLE=aarch64-apple-darwin pnpm mcp-bridge:build
       - name: 检查类型与未使用代码
         run: pnpm exec tsc --noEmit --noUnusedLocals --noUnusedParameters
       - name: 前端测试

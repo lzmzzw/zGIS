@@ -143,7 +143,7 @@ test("collapsed categories, search, keyboard and hiding preserve parameters with
   await expect(categories.first()).toHaveAttribute("aria-expanded", "true");
   await expect(
     toolbox(page).locator(".processing-tool-option:visible"),
-  ).toHaveCount(6);
+  ).toHaveCount(7);
   await toolbox(page).getByLabel("搜索分析工具").fill("centroid");
   await expect(
     toolbox(page).locator(".processing-tool-option:visible"),
@@ -242,7 +242,7 @@ test("text header entry and inline fields keep help above fixed bottom actions a
     .allTextContents();
   expect(options.join("")).not.toContain("个要素");
   await expect(toolbox(page).locator(".processing-description")).toHaveText(
-    "提取两个面图层的共同部分。",
+    "提取输入要素与目标面的共同部分。",
   );
   await expect(toolbox(page)).not.toContainText("参数已就绪");
   await expect(toolbox(page)).not.toContainText("生成独立图层，保留原图层。");

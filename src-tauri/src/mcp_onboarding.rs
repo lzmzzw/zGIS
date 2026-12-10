@@ -345,7 +345,11 @@ fn resolve_bridge_source(source_hint: Option<&Path>, bin_name: &str) -> Result<P
             return Ok(hint.to_path_buf());
         }
         if hint.is_dir() {
-            for candidate in [hint.join(bin_name), hint.join("bin").join(bin_name)] {
+            for candidate in [
+                hint.join(bin_name),
+                hint.join("mcp-bridge").join(bin_name),
+                hint.join("bin").join(bin_name),
+            ] {
                 if candidate.is_file() {
                     return Ok(candidate);
                 }
@@ -367,13 +371,16 @@ fn resolve_bridge_source(source_hint: Option<&Path>, bin_name: &str) -> Result<P
     {
         let mut candidates = vec![
             exe_dir.join(bin_name),
+            exe_dir.join("mcp-bridge").join(bin_name),
             exe_dir.join("bin").join(bin_name),
             exe_dir.join("resources").join(bin_name),
+            exe_dir.join("resources").join("mcp-bridge").join(bin_name),
             exe_dir.join("resources").join("bin").join(bin_name),
         ];
         #[cfg(target_os = "macos")]
         if let Some(contents_dir) = exe_dir.parent() {
             candidates.push(contents_dir.join("Resources").join(bin_name));
+            candidates.push(contents_dir.join("Resources").join("mcp-bridge").join(bin_name));
             candidates.push(contents_dir.join("Resources").join("bin").join(bin_name));
         }
         for ancestor in exe_dir.ancestors().take(5) {

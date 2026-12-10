@@ -194,6 +194,28 @@ export async function installDesktopMock(
               return respond(command, () => { if (error) throw Error(error); return result; });
             }
             if (command === "gis_cancel_analysis") { if (!state.analysisCancellationAccepted) return false; cancelledJobs.add(String(args.jobId)); return true; }
+            if (command === "gis_workspace_patch") {
+              if (state.mcpSyncError) throw Error(state.mcpSyncError);
+              const patch = args.patch as Record<string, unknown>;
+              if (patch?.kind === "setActive") {
+                state.mcpActiveLayerId = (patch.activeLayerId as string | null) ?? null;
+                return true;
+              }
+              return false;
+            }
+            if (command === "gis_run_analysis_by_id") {
+              throw Error("LAYER_NOT_SYNCED");
+            }
+            if (command === "gis_l3_pending_list") return [];
+            if (command === "gis_l3_confirm_decide" || command === "gis_mcp_ui_ack") return true;
+            if (command === "gis_mcp_onboarding_status") return [];
+            if (command === "gis_mcp_sync_bridge") return "";
+            if (command === "gis_mcp_set_mode") {
+              return { enabled: state.mcpEnabled, mode: args.mode ?? "adaptive", endpoint: state.mcpEnabled ? "http://127.0.0.1:9999/mcp" : null, token: state.mcpEnabled ? "test-token" : null, authorizedPaths: state.mcpPaths };
+            }
+            if (command === "recovery_wal_read") return [];
+            if (command === "recovery_wal_append") return false;
+            if (command === "recovery_wal_clear") return null;
             if (command === "gis_workspace_sync") {
               if (state.mcpSyncError) throw Error(state.mcpSyncError);
               const incoming = structuredClone(args.layers) as DesktopTestState["mcpLayers"];

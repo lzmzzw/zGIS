@@ -1320,10 +1320,18 @@ export default function App() {
           },
         ),
       );
+    const next =
+      added.length > 0
+        ? [...currentLayers.current, ...added]
+        : currentLayers.current;
     if (added.length > 0) {
-      const next = [...currentLayers.current, ...added];
       currentLayers.current = next;
       setLayers(next);
+    }
+    const hasLivePublication = publications.some(
+      (result) => !dismissedPublications.current.has(result.id),
+    );
+    if (hasLivePublication) {
       // A publication remains in Rust until its stable layer ID is durable.
       await writeSnapshot(next);
     }
@@ -1672,6 +1680,7 @@ export default function App() {
       .recover()
       .then(async (raw) => {
         if (disposed) return;
+        const nativeRaw = raw;
         raw = selectRecoverySnapshot(raw, null);
         try {
           raw = selectRecoverySnapshot(
@@ -1736,7 +1745,9 @@ export default function App() {
             }
           }
           recoverySnapshotRev.current = snapshotRev;
-          if (!replayedWal && !restoredSession) {
+          const isCurrentNativeV3 =
+            raw === nativeRaw && /"version"\s*:\s*3\b/.test(raw.slice(0, 128));
+          if (!replayedWal && !restoredSession && isCurrentNativeV3) {
             walBaseline.current = {
               layers: restoredLayers,
               tree: restored.tree,

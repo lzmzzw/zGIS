@@ -18,7 +18,7 @@ test("MCP controls, snapshot isolation and generated layers keep source intact",
   await expect(page.getByLabel("MCP 访问令牌")).toHaveAttribute("type", "password");
   await expect(page.getByRole("main", {name:"后台设置"})).toContainText("http://127.0.0.1:9999/mcp");
   await expect(page.getByRole("button", { name: "选择可读文件…", exact: true })).toHaveCount(0);
-  await page.getByText("连接配置", {exact:true}).click();
+  await page.getByText("高级与旧版 HTTP 连接配置", {exact:true}).click();
   await expect(page.locator(".settings-disclosure[open] .settings-disclosure-content")).toContainText("Agent 负责授权");
   await page.getByRole("button", { name: "返回地图", exact: true }).click();
   await page.evaluate(() => window.__ZG_TEST__.analysisResults.push({ id: "result-1", name: "空间筛选结果", features: [{ type: "Feature", id: "selected", geometry: { type: "Point", coordinates: [116, 40] }, properties: { name: "结果" } }] }));
@@ -117,10 +117,13 @@ test("active layer changes send empty deltas and failed content synchronization 
     const state = window.__ZG_TEST__;
     return state.mcpLayers.find(layer => layer.id === state.mcpActiveLayerId)?.name;
   })).toBe("乙");
-  const activeDelta = await page.evaluate(() => window.__ZG_TEST__.calls.filter(call => call.command === "gis_workspace_sync").at(-1)?.args);
-  expect(activeDelta?.incremental).toBe(true);
-  expect(activeDelta?.layers).toEqual([]);
-  expect(activeDelta?.removedLayerIds).toEqual([]);
+  const activePatch = await page.evaluate(() => ({
+    patch: window.__ZG_TEST__.calls.filter(call => call.command === "gis_workspace_patch").at(-1)?.args?.patch,
+    activeId: window.__ZG_TEST__.mcpActiveLayerId,
+    syncCount: window.__ZG_TEST__.calls.filter(call => call.command === "gis_workspace_sync").length,
+  }));
+  expect(activePatch.patch).toEqual({ kind: "setActive", activeLayerId: activePatch.activeId });
+  expect(activePatch.syncCount).toBe(1);
 
   await page.evaluate(() => { window.__ZG_TEST__.mcpSyncError = "temporary sync failure"; });
   await importCityFixture(page);
