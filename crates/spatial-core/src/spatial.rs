@@ -16,6 +16,80 @@ const MAX_VERTICES: usize = 1_000_000;
 const MAX_PAIRS: usize = 1_000_000;
 const MAX_METRIC_WORK_VERTICES: usize = 10_000_000;
 const MAX_OUTPUT_BYTES: usize = 100 * 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const PAR_THRESHOLD: usize = 256;
+#[cfg(not(target_arch = "wasm32"))]
+const PAR_CHUNK_SIZE: usize = 256;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    static FORCE_SEQUENTIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn use_parallel(len: usize) -> bool {
+    if len < PAR_THRESHOLD {
+        return false;
+    }
+    #[cfg(test)]
+    if FORCE_SEQUENTIAL.with(std::cell::Cell::get) {
+        return false;
+    }
+    true
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+enum ParOutcome<T> {
+    Ok(T),
+    Err(String),
+    Aborted,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn par_map_chunk<T, F>(range: std::ops::Range<usize>, f: F) -> Result<Vec<T>, String>
+where
+    T: Send,
+    F: Fn(usize, &std::sync::atomic::AtomicBool) -> ParOutcome<T> + Sync,
+{
+    use rayon::prelude::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let stop = AtomicBool::new(false);
+    let outcomes: Vec<ParOutcome<T>> = range
+        .into_par_iter()
+        .map(|i| {
+            if stop.load(Ordering::Relaxed) {
+                return ParOutcome::Aborted;
+            }
+            match f(i, &stop) {
+                ParOutcome::Ok(v) => ParOutcome::Ok(v),
+                ParOutcome::Err(e) => {
+                    stop.store(true, Ordering::Relaxed);
+                    ParOutcome::Err(e)
+                }
+                ParOutcome::Aborted => ParOutcome::Aborted,
+            }
+        })
+        .collect();
+    let mut results = Vec::with_capacity(outcomes.len());
+    let mut saw_aborted = false;
+    for outcome in outcomes {
+        match outcome {
+            ParOutcome::Ok(v) => {
+                if !saw_aborted {
+                    results.push(v);
+                }
+            }
+            ParOutcome::Err(e) => return Err(e),
+            ParOutcome::Aborted => {
+                saw_aborted = true;
+            }
+        }
+    }
+    if saw_aborted {
+        return Err("几何引擎拒绝此数据，分析未完成；请先检查几何有效性".into());
+    }
+    Ok(results)
+}
 
 // Only overlapping envelopes consume the expensive relation/overlay budget.
 struct IndexedBounds {
@@ -33,6 +107,15 @@ impl PairBudget {
     fn consume(&mut self) -> Result<(), String> {
         crate::checkpoint()?;
         self.0 += 1;
+        if self.0 > MAX_PAIRS {
+            return Err("实际空间候选对超过 1000000，请缩小输入范围；未返回截断结果".into());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn consume_many(&mut self, count: usize) -> Result<(), String> {
+        crate::checkpoint()?;
+        self.0 = self.0.saturating_add(count);
         if self.0 > MAX_PAIRS {
             return Err("实际空间候选对超过 1000000，请缩小输入范围；未返回截断结果".into());
         }
@@ -830,6 +913,68 @@ fn perimeter(g: &Geometry<f64>) -> f64 {
         _ => 0.0,
     }
 }
+fn unary_single_feature(
+    operation: Operation,
+    f: &Value,
+    g: &Geometry<f64>,
+    projection: Option<&Projection>,
+    tolerance: Option<f64>,
+) -> Result<Value, String> {
+    if operation == Operation::GeometryAttributes {
+        let projected = projection.unwrap().map(g, false);
+        let mut p = f
+            .get("properties")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        insert_unique_property(&mut p, "_zgis_area_m2", json!(projected.unsigned_area()));
+        insert_unique_property(&mut p, "_zgis_length_m", json!(perimeter(&projected)));
+        return Ok(derived_feature(f, None, Value::Object(p)));
+    }
+    let elevations = Elevations::from_geometry(&f["geometry"]);
+    let part = match operation {
+        Operation::Centroid => Geometry::Point(g.centroid().ok_or("无法计算质心")?),
+        Operation::PointOnSurface => Geometry::Point(g.interior_point().ok_or("无法计算表面点")?),
+        Operation::ConvexHull => degenerate_hull(g),
+        Operation::Envelope => {
+            let r = g.bounding_rect().ok_or("无法计算包络")?;
+            if r.min() == r.max() {
+                Geometry::Point(geo::Point(r.min()))
+            } else if r.width() == 0.0 || r.height() == 0.0 {
+                Geometry::LineString(geo::LineString(vec![r.min(), r.max()]))
+            } else {
+                Geometry::Polygon(r.to_polygon())
+            }
+        }
+        Operation::Simplify => {
+            let projection = projection.unwrap();
+            let projected = projection.map(g, false);
+            let tolerance = tolerance.unwrap();
+            use geo::MapCoords;
+            let originals: std::collections::HashMap<_, _> = g
+                .coords_iter()
+                .zip(projected.coords_iter())
+                .map(|(raw, proj)| (xy_key(proj.x, proj.y), raw))
+                .collect();
+            let simplified = match projected {
+                Geometry::LineString(l) => Geometry::LineString(l.simplify(tolerance)),
+                Geometry::MultiLineString(l) => Geometry::MultiLineString(l.simplify(tolerance)),
+                Geometry::Polygon(p) => Geometry::Polygon(p.simplify(tolerance)),
+                Geometry::MultiPolygon(p) => Geometry::MultiPolygon(p.simplify(tolerance)),
+                _ => return Err("简化仅支持线或面几何".into()),
+            };
+            simplified.map_coords(|c| originals[&xy_key(c.x, c.y)])
+        }
+        _ => return Err("未知单层工具".into()),
+    };
+    Ok(derived_with_elevations(
+        f,
+        Some(&part),
+        f["properties"].clone(),
+        Some(&elevations),
+    ))
+}
+
 fn unary(
     operation: Operation,
     args: &Value,
@@ -857,6 +1002,45 @@ fn unary(
     };
     let mut out = Vec::new();
     let mut output_budget = OutputBudget::new(output_limit);
+    let is_single_output_op = matches!(
+        operation,
+        Operation::Centroid
+            | Operation::PointOnSurface
+            | Operation::ConvexHull
+            | Operation::Envelope
+            | Operation::Simplify
+            | Operation::GeometryAttributes
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    if is_single_output_op && use_parallel(geometries.len()) {
+        for chunk_start in (0..geometries.len()).step_by(PAR_CHUNK_SIZE) {
+            let chunk_end = (chunk_start + PAR_CHUNK_SIZE).min(geometries.len());
+            crate::checkpoint()?;
+            let proj_ref = projection.as_ref();
+            let chunk_out = par_map_chunk(chunk_start..chunk_end, |i, _| {
+                match unary_single_feature(operation, &source[i], &geometries[i], proj_ref, tolerance)
+                {
+                    Ok(v) => ParOutcome::Ok(v),
+                    Err(e) => ParOutcome::Err(e),
+                }
+            })?;
+            for (offset, result) in chunk_out.into_iter().enumerate() {
+                output_budget.repeated_properties(&source[chunk_start + offset], 1)?;
+                push_bounded(&mut out, &mut output_budget, result)?;
+            }
+        }
+        return Ok(collection(out, metric));
+    }
+    if is_single_output_op {
+        for (i, g) in geometries.iter().enumerate() {
+            crate::checkpoint()?;
+            let f = &source[i];
+            output_budget.repeated_properties(f, 1)?;
+            let result = unary_single_feature(operation, f, g, projection.as_ref(), tolerance)?;
+            push_bounded(&mut out, &mut output_budget, result)?;
+        }
+        return Ok(collection(out, metric));
+    }
     for (i, g) in geometries.iter().enumerate() {
         crate::checkpoint()?;
         let f = &source[i];
@@ -880,21 +1064,6 @@ fn unary(
         output_budget.repeated_properties(f, generated_count)?;
         let mut parts = Vec::new();
         match operation {
-            Operation::Centroid => parts.push(Geometry::Point(g.centroid().ok_or("无法计算质心")?)),
-            Operation::PointOnSurface => {
-                parts.push(Geometry::Point(g.interior_point().ok_or("无法计算表面点")?))
-            }
-            Operation::ConvexHull => parts.push(degenerate_hull(g)),
-            Operation::Envelope => {
-                let r = g.bounding_rect().ok_or("无法计算包络")?;
-                parts.push(if r.min() == r.max() {
-                    Geometry::Point(geo::Point(r.min()))
-                } else if r.width() == 0.0 || r.height() == 0.0 {
-                    Geometry::LineString(geo::LineString(vec![r.min(), r.max()]))
-                } else {
-                    Geometry::Polygon(r.to_polygon())
-                });
-            }
             Operation::MultipartToSingleparts => match g {
                 Geometry::MultiPoint(ps) => parts.extend(ps.0.iter().copied().map(Geometry::Point)),
                 Geometry::MultiLineString(ls) => {
@@ -913,42 +1082,6 @@ fn unary(
                         .cloned()
                         .collect();
                 parts.push(Geometry::MultiLineString(geo::MultiLineString(lines)));
-            }
-            Operation::Simplify => {
-                let projection = projection.as_ref().unwrap();
-                let projected = projection.map(g, false);
-                let tolerance = tolerance.unwrap();
-                // Simplification retains input vertices. Recover their exact XY rather
-                // than introducing round-trip projection noise that would lose their Z.
-                use geo::MapCoords;
-                let originals: std::collections::HashMap<_, _> = g
-                    .coords_iter()
-                    .zip(projected.coords_iter())
-                    .map(|(raw, proj)| (xy_key(proj.x, proj.y), raw))
-                    .collect();
-                let simplified = match projected {
-                    Geometry::LineString(l) => Geometry::LineString(l.simplify(tolerance)),
-                    Geometry::MultiLineString(l) => {
-                        Geometry::MultiLineString(l.simplify(tolerance))
-                    }
-                    Geometry::Polygon(p) => Geometry::Polygon(p.simplify(tolerance)),
-                    Geometry::MultiPolygon(p) => Geometry::MultiPolygon(p.simplify(tolerance)),
-                    _ => return Err("简化仅支持线或面几何".into()),
-                };
-                parts.push(simplified.map_coords(|c| originals[&xy_key(c.x, c.y)]));
-            }
-            Operation::GeometryAttributes => {
-                let projected = projection.as_ref().unwrap().map(g, false);
-                let mut p = f
-                    .get("properties")
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default();
-                insert_unique_property(&mut p, "_zgis_area_m2", json!(projected.unsigned_area()));
-                insert_unique_property(&mut p, "_zgis_length_m", json!(perimeter(&projected)));
-                let result = derived_feature(f, None, Value::Object(p));
-                push_bounded(&mut out, &mut output_budget, result)?;
-                continue;
             }
             Operation::ExtractVertices => {
                 let rings: Vec<(usize, Option<usize>, usize)> = match g {
@@ -1275,6 +1408,30 @@ fn analyze_registered(
         let mut work = OverlayBudget(0);
         let mut out = Vec::new();
         let mut output_budget = OutputBudget::new(output_limit);
+        #[cfg(not(target_arch = "wasm32"))]
+        if use_parallel(s.len()) {
+            for chunk_start in (0..s.len()).step_by(PAR_CHUNK_SIZE) {
+                let chunk_end = (chunk_start + PAR_CHUNK_SIZE).min(s.len());
+                crate::checkpoint()?;
+                for g in &s[chunk_start..chunk_end] {
+                    work.vertices(g.coords_count().saturating_mul(64))?;
+                }
+                let chunk_out = par_map_chunk(chunk_start..chunk_end, |i, _| {
+                    let projected = projection.map(&s[i], false);
+                    let result = Geometry::MultiPolygon(projected.buffer(distance));
+                    let feat = derived_feature(
+                        &source[i],
+                        Some(&projection.map(&result, true)),
+                        source[i]["properties"].clone(),
+                    );
+                    ParOutcome::Ok(feat)
+                })?;
+                for feat in chunk_out {
+                    push_bounded(&mut out, &mut output_budget, feat)?;
+                }
+            }
+            return Ok(collection(out, true));
+        }
         for (i, g) in s.iter().enumerate() {
             crate::checkpoint()?;
             work.vertices(g.coords_count().saturating_mul(64))?;
@@ -1436,6 +1593,103 @@ fn analyze_registered(
                     .collect(),
             )
         });
+        #[cfg(not(target_arch = "wasm32"))]
+        if use_parallel(s.len()) {
+            use std::sync::atomic::Ordering;
+            for chunk_start in (0..s.len()).step_by(PAR_CHUNK_SIZE) {
+                let chunk_end = (chunk_start + PAR_CHUNK_SIZE).min(s.len());
+                crate::checkpoint()?;
+                let remaining_pairs = MAX_PAIRS.saturating_sub(pair_budget.0);
+                let chunk_out = par_map_chunk(chunk_start..chunk_end, |i, stop| {
+                    let g = &s[i];
+                    let mut best: Option<(usize, f64, bool)> = None;
+                    let mut local_evals = 0usize;
+                    if let (Some(tree), Geometry::Point(a)) = (&point_index, g) {
+                        let xyz = unit_sphere(*a);
+                        for candidate in tree.nearest_neighbor_iter(&xyz) {
+                            if local_evals & 63 == 0 && stop.load(Ordering::Relaxed) {
+                                return ParOutcome::Aborted;
+                            }
+                            let lower = candidate.distance_2(&xyz).sqrt() * 6_335_000.;
+                            if best.is_some_and(|(_, d, _)| lower > d + 1e-6) {
+                                break;
+                            }
+                            local_evals += 1;
+                            if local_evals > remaining_pairs {
+                                return ParOutcome::Err(
+                                    "实际空间候选对超过 1000000，请缩小输入范围；未返回截断结果"
+                                        .into(),
+                                );
+                            }
+                            let Geometry::Point(b) = &t[candidate.id] else {
+                                unreachable!()
+                            };
+                            let distance = Geodesic.distance(*a, *b);
+                            if best.is_none_or(|(id, d, _)| {
+                                distance < d || (distance == d && candidate.id < id)
+                            }) {
+                                best = Some((candidate.id, distance, true));
+                            }
+                        }
+                    } else {
+                        for (j, b) in t.iter().enumerate() {
+                            if local_evals & 63 == 0 && stop.load(Ordering::Relaxed) {
+                                return ParOutcome::Aborted;
+                            }
+                            local_evals += 1;
+                            if local_evals > remaining_pairs {
+                                return ParOutcome::Err(
+                                    "实际空间候选对超过 1000000，请缩小输入范围；未返回截断结果"
+                                        .into(),
+                                );
+                            }
+                            let (distance, geodesic) = match (g, b) {
+                                (Geometry::Point(a), Geometry::Point(b)) => {
+                                    (Geodesic.distance(*a, *b), true)
+                                }
+                                _ => {
+                                    let projection =
+                                        match Projection::from_geometries([g, b].into_iter()) {
+                                            Ok(p) => p,
+                                            Err(e) => return ParOutcome::Err(e),
+                                        };
+                                    (
+                                        Euclidean.distance(
+                                            &projection.map(g, false),
+                                            &projection.map(b, false),
+                                        ),
+                                        false,
+                                    )
+                                }
+                            };
+                            if best.is_none_or(|(_, d, _)| distance < d) {
+                                best = Some((j, distance, geodesic));
+                            }
+                        }
+                    }
+                    let Some((index, distance, geodesic)) = best else {
+                        return ParOutcome::Err("目标为空".into());
+                    };
+                    let feat = derived_feature(
+                        &source[i],
+                        None,
+                        properties(
+                            &source[i],
+                            "_zgis_nearest",
+                            json!({"targetIndex":index,"distanceMeters":distance,"geodesic":geodesic,"distanceModel":if geodesic {"WGS84_ellipsoidal_geodesic"} else {"pair_local_equirectangular_approximation"}}),
+                        ),
+                    );
+                    ParOutcome::Ok((feat, local_evals))
+                })?;
+                for (feat, local_evals) in chunk_out {
+                    pair_budget.consume_many(local_evals)?;
+                    push_bounded(&mut out, &mut output_budget, feat)?;
+                }
+            }
+            let mut result = collection(out, false);
+            result["analysis"] = json!({"distanceModel":if all_points {"WGS84_ellipsoidal_geodesic"} else {"point_geodesic_other_pair_local_approximation"},"units":"meters","geodesic":all_points,"exactDistanceEvaluations":pair_budget.0});
+            return Ok(result);
+        }
         for (i, g) in s.iter().enumerate() {
             crate::checkpoint()?;
             let mut best: Option<(usize, f64, bool)> = None;
@@ -1517,6 +1771,67 @@ fn analyze_registered(
         }
         let point_bounds: Vec<_> = points.iter().map(|p| Some(p.bounding_rect())).collect();
         let point_index = SpatialIndex::new(&point_bounds);
+        #[cfg(not(target_arch = "wasm32"))]
+        if use_parallel(s.len()) {
+            use std::sync::atomic::Ordering;
+            for chunk_start in (0..s.len()).step_by(PAR_CHUNK_SIZE) {
+                let chunk_end = (chunk_start + PAR_CHUNK_SIZE).min(s.len());
+                crate::checkpoint()?;
+                let remaining_pairs = MAX_PAIRS.saturating_sub(pair_budget.0);
+                let remaining_work = MAX_METRIC_WORK_VERTICES.saturating_sub(relation_work.0);
+                let chunk_out = par_map_chunk(chunk_start..chunk_end, |i, stop| {
+                    let g = &s[i];
+                    if !matches!(g, Geometry::Polygon(_) | Geometry::MultiPolygon(_)) {
+                        return ParOutcome::Err("此工具仅支持 Polygon/MultiPolygon".into());
+                    }
+                    let mut local_pairs = 0usize;
+                    let mut local_work = 0usize;
+                    let mut count = 0usize;
+                    let vertices = g.coords_count();
+                    if let Some(r) = source_bounds[i] {
+                        for entry in point_index
+                            .0
+                            .locate_in_envelope_intersecting(&SpatialIndex::envelope(r))
+                        {
+                            if local_pairs & 63 == 0 && stop.load(Ordering::Relaxed) {
+                                return ParOutcome::Aborted;
+                            }
+                            local_pairs += 1;
+                            if local_pairs > remaining_pairs {
+                                return ParOutcome::Err(
+                                    "实际空间候选对超过 1000000，请缩小输入范围；未返回截断结果"
+                                        .into(),
+                                );
+                            }
+                            local_work = local_work.saturating_add(vertices.saturating_add(1));
+                            if local_work > remaining_work {
+                                return ParOutcome::Err(
+                                    "空间计算累计处理顶点超过 10000000；未返回截断结果".into(),
+                                );
+                            }
+                            let j = entry.id;
+                            if bounds_overlap(source_bounds[i], point_bounds[j])
+                                && g.intersects(&points[j])
+                            {
+                                count += 1;
+                            }
+                        }
+                    }
+                    let feat = derived_feature(
+                        &source[i],
+                        None,
+                        properties(&source[i], "_zgis_point_count", json!(count)),
+                    );
+                    ParOutcome::Ok((feat, local_pairs, local_work))
+                })?;
+                for (feat, local_pairs, local_work) in chunk_out {
+                    pair_budget.consume_many(local_pairs)?;
+                    relation_work.vertices(local_work)?;
+                    push_bounded(&mut out, &mut output_budget, feat)?;
+                }
+            }
+            return Ok(collection(out, false));
+        }
         for (i, g) in s.iter().enumerate() {
             crate::checkpoint()?;
             if !matches!(g, Geometry::Polygon(_) | Geometry::MultiPolygon(_)) {
@@ -1901,6 +2216,77 @@ fn analyze_registered(
     }
     let source_vertices: Vec<_> = s.iter().map(CoordsIter::coords_count).collect();
     let target_vertices: Vec<_> = t.iter().map(CoordsIter::coords_count).collect();
+    #[cfg(not(target_arch = "wasm32"))]
+    if operation == Operation::SpatialQuery && use_parallel(s.len()) {
+        use std::sync::atomic::Ordering;
+        for chunk_start in (0..s.len()).step_by(PAR_CHUNK_SIZE) {
+            let chunk_end = (chunk_start + PAR_CHUNK_SIZE).min(s.len());
+            crate::checkpoint()?;
+            let remaining_pairs = MAX_PAIRS.saturating_sub(pair_budget.0);
+            let remaining_work = MAX_METRIC_WORK_VERTICES.saturating_sub(relation_work.0);
+            let chunk_out = par_map_chunk(chunk_start..chunk_end, |i, stop| {
+                let g = &s[i];
+                let mut local_pairs = 0usize;
+                let mut local_work = 0usize;
+                let mut found = false;
+                if let Some(r) = source_bounds[i] {
+                    for entry in target_index
+                        .0
+                        .locate_in_envelope_intersecting(&SpatialIndex::envelope(r))
+                    {
+                        if local_pairs & 63 == 0 && stop.load(Ordering::Relaxed) {
+                            return ParOutcome::Aborted;
+                        }
+                        local_pairs += 1;
+                        if local_pairs > remaining_pairs {
+                            return ParOutcome::Err(
+                                "实际空间候选对超过 1000000，请缩小输入范围；未返回截断结果"
+                                    .into(),
+                            );
+                        }
+                        let j = entry.id;
+                        local_work = local_work
+                            .saturating_add(source_vertices[i].saturating_add(target_vertices[j]));
+                        if local_work > remaining_work {
+                            return ParOutcome::Err(
+                                "空间计算累计处理顶点超过 10000000；未返回截断结果".into(),
+                            );
+                        }
+                        let current = bounded_relation(
+                            g,
+                            &t[j],
+                            predicate,
+                            source_bounds[i],
+                            target_bounds[j],
+                        );
+                        let hit = if predicate == "disjoint" {
+                            !current
+                        } else {
+                            current
+                        };
+                        if hit {
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+                let matched = if predicate == "disjoint" { !found } else { found };
+                ParOutcome::Ok((matched, local_pairs, local_work))
+            })?;
+            for (offset, (matched, local_pairs, local_work)) in chunk_out.into_iter().enumerate() {
+                pair_budget.consume_many(local_pairs)?;
+                relation_work.vertices(local_work)?;
+                if matched {
+                    push_bounded(
+                        &mut out,
+                        &mut output_budget,
+                        source[chunk_start + offset].clone(),
+                    )?;
+                }
+            }
+        }
+        return Ok(collection(out, false));
+    }
     for (i, g) in s.iter().enumerate() {
         crate::checkpoint()?;
         if operation == Operation::SpatialQuery {
@@ -2371,7 +2757,7 @@ fn calculate_field(
         .and_then(Value::as_str)
         .unwrap_or("fail");
 
-    let compiled = crate::expression::CompiledExpression::parse(expr_str)?;
+    let compiled = crate::expression::CompiledExpr::compile(expr_str)?;
     if !overwrite_existing {
         for f in source {
             crate::checkpoint()?;
@@ -2387,6 +2773,53 @@ fn calculate_field(
     let mut out = Vec::with_capacity(source.len());
     let mut output_budget = OutputBudget::new(output_limit);
     let mut error_count = 0usize;
+    #[cfg(not(target_arch = "wasm32"))]
+    if use_parallel(source.len()) {
+        for chunk_start in (0..source.len()).step_by(PAR_CHUNK_SIZE) {
+            let chunk_end = (chunk_start + PAR_CHUNK_SIZE).min(source.len());
+            crate::checkpoint()?;
+            let chunk_out = par_map_chunk(chunk_start..chunk_end, |i, _| {
+                let f = &source[i];
+                let ctx = crate::expression::EvalContext {
+                    feature: f,
+                    geometry: geometries.get(i),
+                    feature_index: i,
+                };
+                let (value, had_error) = match compiled.eval_json(&ctx) {
+                    Ok(v) => (v, false),
+                    Err(e) => {
+                        if on_error == "null" {
+                            (Value::Null, true)
+                        } else {
+                            return ParOutcome::Err(format!("要素 {i}: {e}"));
+                        }
+                    }
+                };
+                let mut props = f
+                    .get("properties")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                props.insert(output_field.to_owned(), value);
+                let derived = derived_feature(f, None, Value::Object(props));
+                ParOutcome::Ok((derived, had_error))
+            })?;
+            for (derived, had_error) in chunk_out {
+                if had_error {
+                    error_count += 1;
+                }
+                push_bounded(&mut out, &mut output_budget, derived)?;
+            }
+        }
+        let mut result = collection(out, false);
+        result["analysis"] = json!({
+            "outputField": output_field,
+            "evaluatedCount": source.len(),
+            "errorCount": error_count,
+            "onError": on_error
+        });
+        return Ok(result);
+    }
     for (i, f) in source.iter().enumerate() {
         crate::checkpoint()?;
         let ctx = crate::expression::EvalContext {
@@ -2394,7 +2827,7 @@ fn calculate_field(
             geometry: geometries.get(i),
             feature_index: i,
         };
-        let value = match compiled.eval(&ctx) {
+        let value = match compiled.eval_json(&ctx) {
             Ok(v) => v,
             Err(e) => {
                 crate::checkpoint()?;
@@ -2807,6 +3240,80 @@ fn fix_geometries(args: &Value, source: &[Value], output_limit: usize) -> Result
     let mut unfixable_count = 0usize;
     let mut dropped_count = 0usize;
 
+    #[cfg(not(target_arch = "wasm32"))]
+    if use_parallel(source.len()) {
+        for chunk_start in (0..source.len()).step_by(PAR_CHUNK_SIZE) {
+            let chunk_end = (chunk_start + PAR_CHUNK_SIZE).min(source.len());
+            crate::checkpoint()?;
+            let base_overlay = overlay_budget.0;
+            let chunk_out = par_map_chunk(chunk_start..chunk_end, |i, _| {
+                let f = &source[i];
+                let original_valid = decode(std::slice::from_ref(f), false).is_ok();
+                let mut local_budget = OverlayBudget(base_overlay);
+                let attempt = build_fixed_geometry(f, &mut local_budget).and_then(|new_geom| {
+                    let mut candidate = f.clone();
+                    let changed = new_geom != f["geometry"];
+                    if changed {
+                        candidate["geometry"] = new_geom;
+                        if let Some(obj) = candidate.as_object_mut() {
+                            obj.remove("bbox");
+                        }
+                    }
+                    decode(std::slice::from_ref(&candidate), false)?;
+                    Ok((candidate, changed))
+                });
+                let delta = local_budget.0.saturating_sub(base_overlay);
+                ParOutcome::Ok((original_valid, attempt, delta))
+            })?;
+            for (offset, (original_valid, attempt, delta)) in chunk_out.into_iter().enumerate() {
+                let i = chunk_start + offset;
+                let f = &source[i];
+                overlay_budget.vertices(delta)?;
+                match attempt {
+                    Ok((candidate, changed)) => {
+                        if original_valid && !changed {
+                            unchanged_count += 1;
+                            push_bounded(&mut out, &mut output_budget, f.clone())?;
+                        } else {
+                            repaired_count += 1;
+                            push_bounded(&mut out, &mut output_budget, candidate)?;
+                        }
+                    }
+                    Err(reason) => {
+                        crate::checkpoint()?;
+                        if reason.contains("跨日期变更线") {
+                            return Err(format!(
+                                "要素 {i}: {reason}；属于能力限制，未清理任何要素"
+                            ));
+                        }
+                        unfixable_count += 1;
+                        match policy {
+                            "drop" => {
+                                dropped_count += 1;
+                            }
+                            "keep" => {
+                                push_bounded(&mut out, &mut output_budget, f.clone())?;
+                            }
+                            "fail" => {
+                                return Err(format!("要素 {i} 无法修复几何: {reason}"));
+                            }
+                            _ => return Err("不支持的参数枚举值".into()),
+                        }
+                    }
+                }
+            }
+        }
+        let mut result = collection(out, false);
+        result["analysis"] = json!({
+            "repairedCount": repaired_count,
+            "unchangedCount": unchanged_count,
+            "unfixableCount": unfixable_count,
+            "droppedCount": dropped_count,
+            "invalidPolicy": policy
+        });
+        return Ok(result);
+    }
+
     for (i, f) in source.iter().enumerate() {
         crate::checkpoint()?;
         let original_valid = decode(std::slice::from_ref(f), false).is_ok();
@@ -3115,6 +3622,315 @@ fn split_by_attribute_preview(args: &Value, source: &[Value]) -> Result<Value, S
         "groups": rows,
         "rows": rows
     }))
+}
+
+fn validate_columnar_for_analysis(layer: &crate::columnar::ColumnarLayer) -> Result<(), String> {
+    if layer.len() > MAX_FEATURES {
+        return Err("图层超过 100000 个要素，请先缩小范围".into());
+    }
+    if layer.coord_count() > MAX_VERTICES {
+        return Err("顶点总数超过 1000000".into());
+    }
+    if layer.valid_verified() {
+        return Ok(());
+    }
+    for i in 0..layer.len() {
+        crate::checkpoint()?;
+        let Some(bbox) = layer.bboxes()[i] else {
+            return Err(format!("要素 {i} 为空几何"));
+        };
+        if bbox[0].abs() > 180.0
+            || bbox[2].abs() > 180.0
+            || bbox[1].abs() > 90.0
+            || bbox[3].abs() > 90.0
+        {
+            return Err("坐标必须是有效 WGS84 经纬度".into());
+        }
+        if bbox[2] - bbox[0] > 180.0 {
+            return Err("不支持跨日期变更线或跨度超过 180 度的几何".into());
+        }
+        let geom = layer
+            .to_geo_geometry(i)
+            .ok_or_else(|| format!("要素 {i} 为空几何"))?;
+        if !geom.is_valid() {
+            return Err(format!("要素 {i} 几何无效，请先执行 topology_check"));
+        }
+    }
+    Ok(())
+}
+
+fn parse_bbox_arg(b: &Value) -> Result<[f64; 4], String> {
+    let a = b.as_array().ok_or("bbox 必须有四个数值")?;
+    if a.len() != 4 {
+        return Err("bbox 必须有四个数值".into());
+    }
+    let n: Vec<f64> = a
+        .iter()
+        .map(|v| v.as_f64().ok_or("bbox 必须为数值"))
+        .collect::<Result<_, _>>()?;
+    if n[0] >= n[2]
+        || n[1] >= n[3]
+        || n[0] < -180.0
+        || n[2] > 180.0
+        || n[1] < -90.0
+        || n[3] > 90.0
+        || n[2] - n[0] > 180.0
+    {
+        return Err("bbox 范围无效".into());
+    }
+    Ok([n[0], n[1], n[2], n[3]])
+}
+
+/// 基于 `ColumnarLayer` 持久化 `OnceLock<RTree>` 执行空间谓词过滤，直接返回命中要素索引。
+pub(crate) fn spatial_query_columnar_indices(
+    source: &crate::columnar::ColumnarLayer,
+    predicate: &str,
+    bbox: Option<[f64; 4]>,
+    target: Option<&crate::columnar::ColumnarLayer>,
+) -> Result<Vec<usize>, String> {
+    if bbox.is_some() && target.is_some() {
+        return Err("spatial_query 的 bbox 与 target 必须二选一".into());
+    }
+    validate_columnar_for_analysis(source)?;
+    let mut pair_budget = PairBudget(0);
+    let mut relation_work = OverlayBudget(0);
+
+    if let Some(b) = bbox {
+        if b[0] >= b[2]
+            || b[1] >= b[3]
+            || b[0] < -180.0
+            || b[2] > 180.0
+            || b[1] < -90.0
+            || b[3] > 90.0
+            || b[2] - b[0] > 180.0
+        {
+            return Err("bbox 范围无效".into());
+        }
+        let bbox_rect = geo::Rect::new((b[0], b[1]), (b[2], b[3]));
+        let bbox_geom = Geometry::Polygon(bbox_rect.to_polygon());
+        let candidates = source.query_bbox_candidates(b);
+
+        if predicate == "disjoint" {
+            let mut hit_mask = vec![false; source.len()];
+            for i in candidates {
+                pair_budget.consume()?;
+                relation_work.vertices(source.feature_coord_count(i).saturating_add(5))?;
+                if let Some(g) = source.to_geo_geometry(i) {
+                    if g.intersects(&bbox_geom) {
+                        hit_mask[i] = true;
+                    }
+                }
+            }
+            return Ok((0..source.len()).filter(|&i| !hit_mask[i]).collect());
+        }
+
+        let mut matched = Vec::new();
+        for i in candidates {
+            pair_budget.consume()?;
+            relation_work.vertices(source.feature_coord_count(i).saturating_add(5))?;
+            if let Some(g) = source.to_geo_geometry(i) {
+                if relation(&g, &bbox_geom, predicate) {
+                    matched.push(i);
+                }
+            }
+        }
+        return Ok(matched);
+    }
+
+    let Some(target_layer) = target else {
+        return Err("需要非空 target 或 bbox".into());
+    };
+    if target_layer.is_empty() {
+        return Err("需要非空 target 或 bbox".into());
+    }
+    validate_columnar_for_analysis(target_layer)?;
+
+    let target_tree = target_layer.rtree();
+    let target_geos: Vec<Option<Geometry<f64>>> = (0..target_layer.len())
+        .map(|j| target_layer.to_geo_geometry(j))
+        .collect();
+    let target_rects: Vec<Option<geo::Rect<f64>>> = target_layer
+        .bboxes()
+        .iter()
+        .map(|b| b.map(|v| geo::Rect::new((v[0], v[1]), (v[2], v[3]))))
+        .collect();
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if use_parallel(source.len()) {
+        use std::sync::atomic::Ordering;
+        let mut matched = Vec::new();
+        for chunk_start in (0..source.len()).step_by(PAR_CHUNK_SIZE) {
+            let chunk_end = (chunk_start + PAR_CHUNK_SIZE).min(source.len());
+            crate::checkpoint()?;
+            let remaining_pairs = MAX_PAIRS.saturating_sub(pair_budget.0);
+            let remaining_work = MAX_METRIC_WORK_VERTICES.saturating_sub(relation_work.0);
+            let chunk_out = par_map_chunk(chunk_start..chunk_end, |i, stop| {
+                let Some(sb) = source.bboxes()[i] else {
+                    return ParOutcome::Ok((predicate == "disjoint", 0usize, 0usize));
+                };
+                let Some(g) = source.to_geo_geometry(i) else {
+                    return ParOutcome::Ok((predicate == "disjoint", 0usize, 0usize));
+                };
+                let sr = Some(geo::Rect::new((sb[0], sb[1]), (sb[2], sb[3])));
+                let env = AABB::from_corners([sb[0], sb[1]], [sb[2], sb[3]]);
+                let src_verts = source.feature_coord_count(i);
+                let mut local_pairs = 0usize;
+                let mut local_work = 0usize;
+                let mut found = false;
+                for entry in target_tree.locate_in_envelope_intersecting(&env) {
+                    if local_pairs & 63 == 0 && stop.load(Ordering::Relaxed) {
+                        return ParOutcome::Aborted;
+                    }
+                    local_pairs += 1;
+                    if local_pairs > remaining_pairs {
+                        return ParOutcome::Err(
+                            "实际空间候选对超过 1000000，请缩小输入范围；未返回截断结果".into(),
+                        );
+                    }
+                    let j = entry.feature_index;
+                    local_work = local_work.saturating_add(
+                        src_verts.saturating_add(target_layer.feature_coord_count(j)),
+                    );
+                    if local_work > remaining_work {
+                        return ParOutcome::Err(
+                            "空间计算累计处理顶点超过 10000000；未返回截断结果".into(),
+                        );
+                    }
+                    if let Some(tg) = &target_geos[j] {
+                        let current = bounded_relation(&g, tg, predicate, sr, target_rects[j]);
+                        let hit = if predicate == "disjoint" {
+                            !current
+                        } else {
+                            current
+                        };
+                        if hit {
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+                let is_match = if predicate == "disjoint" { !found } else { found };
+                ParOutcome::Ok((is_match, local_pairs, local_work))
+            })?;
+            for (offset, (is_match, local_pairs, local_work)) in chunk_out.into_iter().enumerate() {
+                pair_budget.consume_many(local_pairs)?;
+                relation_work.vertices(local_work)?;
+                if is_match {
+                    matched.push(chunk_start + offset);
+                }
+            }
+        }
+        return Ok(matched);
+    }
+
+    let mut matched = Vec::new();
+    for i in 0..source.len() {
+        crate::checkpoint()?;
+        let Some(sb) = source.bboxes()[i] else {
+            if predicate == "disjoint" {
+                matched.push(i);
+            }
+            continue;
+        };
+        let Some(g) = source.to_geo_geometry(i) else {
+            if predicate == "disjoint" {
+                matched.push(i);
+            }
+            continue;
+        };
+        let sr = Some(geo::Rect::new((sb[0], sb[1]), (sb[2], sb[3])));
+        let env = AABB::from_corners([sb[0], sb[1]], [sb[2], sb[3]]);
+        let src_verts = source.feature_coord_count(i);
+        let mut found = false;
+        for entry in target_tree.locate_in_envelope_intersecting(&env) {
+            pair_budget.consume()?;
+            let j = entry.feature_index;
+            relation_work
+                .vertices(src_verts.saturating_add(target_layer.feature_coord_count(j)))?;
+            if let Some(tg) = &target_geos[j] {
+                let current = bounded_relation(&g, tg, predicate, sr, target_rects[j]);
+                let hit = if predicate == "disjoint" {
+                    !current
+                } else {
+                    current
+                };
+                if hit {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        let is_match = if predicate == "disjoint" { !found } else { found };
+        if is_match {
+            matched.push(i);
+        }
+    }
+    Ok(matched)
+}
+
+/// 直接基于 `ColumnarLayer` 执行空间分析；对 `layer_summary` 和 `spatial_query` 走持久化 R-tree 零解析快路径，
+/// 其余工具复用标准分析管线，保证全部 30 个工具行为 100% 一致。
+pub(crate) fn analyze_columnar(
+    name: &str,
+    args: &Value,
+    source: &crate::columnar::ColumnarLayer,
+    target: Option<&crate::columnar::ColumnarLayer>,
+) -> Result<Value, String> {
+    let spec = crate::registry::find(name).ok_or("未知空间工具")?;
+    crate::checkpoint()?;
+    spec.validate(args)?;
+
+    match spec.operation {
+        Operation::LayerSummary => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            validate_columnar_for_analysis(source)?;
+            let mut types = std::collections::BTreeMap::<String, usize>::new();
+            let mut fields = std::collections::BTreeSet::new();
+            for (tag, props) in source.geometry_types().iter().zip(source.properties().iter()) {
+                *types
+                    .entry(tag.as_geojson_type().unwrap_or("").into())
+                    .or_default() += 1;
+                fields.extend(props.keys().cloned());
+            }
+            Ok(json!({
+                "featureCount": source.len(),
+                "geometryTypes": types,
+                "fields": fields,
+                "bbox": source.layer_bbox(),
+                "crs": "EPSG:4326"
+            }))
+        }))
+        .map_err(|_| "几何引擎拒绝此数据，分析未完成；请先检查几何有效性".to_string())?,
+        Operation::SpatialQuery => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let predicate = match args.get("predicate") {
+                Some(v) => v.as_str().ok_or("predicate 必须为字符串")?,
+                None => crate::registry::DEFAULT_PREDICATE,
+            };
+            let bbox = args.get("bbox").map(parse_bbox_arg).transpose()?;
+            let indices = spatial_query_columnar_indices(source, predicate, bbox, target)?;
+            let mut out = Vec::with_capacity(indices.len());
+            let mut budget = OutputBudget::new(MAX_OUTPUT_BYTES);
+            for idx in indices {
+                crate::checkpoint()?;
+                if let Some(feat) = source.to_feature(idx) {
+                    push_bounded(&mut out, &mut budget, feat)?;
+                }
+            }
+            let result = collection(out, false);
+            json_size(&result, MAX_OUTPUT_BYTES)?;
+            Ok(result)
+        }))
+        .map_err(|_| "几何引擎拒绝此数据，分析未完成；请先检查几何有效性".to_string())?,
+        _ => {
+            let source_features = source.to_features();
+            let target_features = target.map(crate::columnar::ColumnarLayer::to_features);
+            execute_operation(
+                spec.operation,
+                args,
+                &source_features,
+                target_features.as_deref(),
+            )
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4517,5 +5333,200 @@ mod tests {
             None
         )
         .is_err());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn run_sequential<T>(f: impl FnOnce() -> T) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FORCE_SEQUENTIAL.with(|flag| flag.set(false));
+            }
+        }
+        FORCE_SEQUENTIAL.with(|flag| flag.set(true));
+        let _reset = Reset;
+        f()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn rayon_parallel_matches_sequential_exactly_across_all_12_operators() {
+        let count = 520usize;
+        let polys: Vec<Value> = (0..count)
+            .map(|i| {
+                let x = 114.0 + (i % 26) as f64 * 0.02;
+                let y = 30.0 + (i / 26) as f64 * 0.02;
+                json!({
+                    "type": "Feature",
+                    "id": i,
+                    "geometry": {
+                        "type": "Polygon",
+                        "coordinates": [[
+                            [x, y],
+                            [x + 0.015, y],
+                            [x + 0.015, y + 0.015],
+                            [x, y + 0.015],
+                            [x, y]
+                        ]]
+                    },
+                    "properties": { "val": i as f64 * 1.5, "label": format!("p_{i}") }
+                })
+            })
+            .collect();
+
+        let pts: Vec<Value> = (0..count)
+            .map(|i| {
+                let x = 114.005 + (i % 26) as f64 * 0.02;
+                let y = 30.005 + (i / 26) as f64 * 0.02;
+                json!({
+                    "type": "Feature",
+                    "id": i,
+                    "geometry": { "type": "Point", "coordinates": [x, y] },
+                    "properties": { "val": i }
+                })
+            })
+            .collect();
+
+        let target_polys = vec![
+            square(114.0, 30.0, 0.2),
+            square(114.25, 30.15, 0.2),
+        ];
+        let target_pts: Vec<Value> = (0..40)
+            .map(|i| point(114.01 + i as f64 * 0.012, 30.01 + (i % 10) as f64 * 0.03))
+            .collect();
+
+        type ParallelCase<'a> = (&'static str, Value, &'a [Value], Option<&'a [Value]>);
+        let cases: Vec<ParallelCase<'_>> = vec![
+            ("buffer", json!({"distanceMeters": 50}), &polys, None),
+            ("simplify", json!({"toleranceMeters": 5}), &polys, None),
+            ("centroid", json!({}), &polys, None),
+            ("point_on_surface", json!({}), &polys, None),
+            ("convex_hull", json!({}), &polys, None),
+            ("envelope", json!({}), &polys, None),
+            ("geometry_attributes", json!({}), &polys, None),
+            (
+                "calculate_field",
+                json!({"outputField": "calc", "expression": "if([val] > 100, round($area + [val], 2), -1)"}),
+                &polys,
+                None,
+            ),
+            ("spatial_query", json!({"predicate": "intersects"}), &polys, Some(&target_polys)),
+            ("spatial_query", json!({"predicate": "disjoint"}), &polys, Some(&target_polys)),
+            ("nearest", json!({}), &pts, Some(&target_pts)),
+            ("count_points", json!({}), &polys, Some(&target_pts)),
+        ];
+
+        for (op, args, src, tgt) in cases {
+            let par_res = analyze(op, &args, src, tgt)
+                .unwrap_or_else(|e| panic!("parallel {op} failed: {e}"));
+            let seq_res = run_sequential(|| {
+                analyze(op, &args, src, tgt)
+                    .unwrap_or_else(|e| panic!("sequential {op} failed: {e}"))
+            });
+            assert_eq!(par_res, seq_res, "parallel != sequential for {op}");
+        }
+
+        // fix_geometries: 混合有效面、未闭合/顺时针面与退化面
+        let mut dirty_polys = polys.clone();
+        for i in (0..count).step_by(5) {
+            let x = 114.0 + (i % 26) as f64 * 0.02;
+            let y = 30.0 + (i / 26) as f64 * 0.02;
+            dirty_polys[i] = json!({
+                "type": "Feature",
+                "id": i,
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[
+                        [x, y],
+                        [x, y + 0.015],
+                        [x + 0.015, y + 0.015],
+                        [x + 0.015, y]
+                    ]]
+                },
+                "properties": { "val": i }
+            });
+        }
+        let par_fix = analyze("fix_geometries", &json!({"invalidPolicy": "drop"}), &dirty_polys, None).unwrap();
+        let seq_fix = run_sequential(|| {
+            analyze("fix_geometries", &json!({"invalidPolicy": "drop"}), &dirty_polys, None).unwrap()
+        });
+        assert_eq!(par_fix, seq_fix, "parallel != sequential for fix_geometries");
+
+        // 验证并行分块路径仍能响应主线程取消钩子（checkpoint）
+        let cancel_err = crate::with_checkpoint(|| Err("用户已取消".into()), || {
+            analyze("buffer", &json!({"distanceMeters": 50}), &polys, None)
+        })
+        .unwrap_err();
+        assert_eq!(cancel_err, "用户已取消");
+    }
+
+    #[test]
+    fn analyze_columnar_matches_analyze_for_summary_and_spatial_query() {
+        let polys: Vec<Value> = (0..300)
+            .map(|i| {
+                let x = 114.0 + (i % 20) as f64 * 0.02;
+                let y = 30.0 + (i / 20) as f64 * 0.02;
+                json!({
+                    "type": "Feature",
+                    "id": i,
+                    "geometry": {
+                        "type": "Polygon",
+                        "coordinates": [[[x, y], [x + 0.01, y], [x + 0.01, y + 0.01], [x, y + 0.01], [x, y]]]
+                    },
+                    "properties": { "idx": i }
+                })
+            })
+            .collect();
+        let targets = vec![square(114.05, 30.05, 0.1)];
+
+        let src_col = crate::columnar::ColumnarLayer::from_features(&polys, 1).unwrap();
+        let tgt_col = crate::columnar::ColumnarLayer::from_features(&targets, 1).unwrap();
+
+        let sum_json = analyze("layer_summary", &json!({}), &polys, None).unwrap();
+        let sum_col = crate::analyze_columnar("layer_summary", &json!({}), &src_col, None).unwrap();
+        assert_eq!(sum_json, sum_col);
+
+        for pred in ["intersects", "within", "contains", "disjoint"] {
+            let args = json!({"predicate": pred});
+            let q_json = analyze("spatial_query", &args, &polys, Some(&targets)).unwrap();
+            let q_col =
+                crate::analyze_columnar("spatial_query", &args, &src_col, Some(&tgt_col)).unwrap();
+            assert_eq!(
+                q_json["features"].as_array().unwrap().len(),
+                q_col["features"].as_array().unwrap().len(),
+                "spatial_query target mismatch for {pred}"
+            );
+            let ids_json: Vec<_> = q_json["features"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f["id"].clone())
+                .collect();
+            let ids_col: Vec<_> = q_col["features"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f["id"].clone())
+                .collect();
+            assert_eq!(ids_json, ids_col, "spatial_query target ids mismatch for {pred}");
+
+            let bbox_args = json!({"predicate": pred, "bbox": [114.05, 30.05, 114.15, 30.15]});
+            let qb_json = analyze("spatial_query", &bbox_args, &polys, None).unwrap();
+            let qb_col =
+                crate::analyze_columnar("spatial_query", &bbox_args, &src_col, None).unwrap();
+            let b_ids_json: Vec<_> = qb_json["features"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f["id"].clone())
+                .collect();
+            let b_ids_col: Vec<_> = qb_col["features"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f["id"].clone())
+                .collect();
+            assert_eq!(b_ids_json, b_ids_col, "spatial_query bbox ids mismatch for {pred}");
+        }
     }
 }

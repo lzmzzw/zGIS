@@ -36,6 +36,7 @@ mod postgis_catalog;
 mod mysql_catalog;
 mod database_passwords;
 mod recovery_upload;
+mod recovery_wal;
 mod staged_file;
 mod file_content_upload;
 mod locale;
@@ -1136,6 +1137,7 @@ fn save_recovery_packet(
     if let Some(mut content) = upload.accept(part, bytes, now)? {
         fs::create_dir_all(dir).map_err(io_error)?;
         content.publish(&dir.join("recovery.json"), false)?;
+        let _ = recovery_wal::clear_at_dir(dir);
     }
     Ok(())
 }
@@ -1215,12 +1217,14 @@ pub fn run() {
             gdb::gdb_read,
             gdb::gdb_cancel,
             processing::gis_run_analysis,
+            processing::gis_run_analysis_by_id,
             processing::gis_cancel_analysis,
             gis_mcp::gis_mcp_status,
             gis_mcp::gis_mcp_set_mode,
             gis_mcp::gis_mcp_tool_catalog,
             gis_mcp::gis_mcp_set_enabled,
             gis_mcp::gis_workspace_sync,
+            gis_mcp::gis_workspace_patch,
             gis_mcp::gis_results_drain,
             gis_mcp::gis_results_ack,
             gis_mcp::gis_mcp_audit,
@@ -1251,6 +1255,9 @@ pub fn run() {
             rename_source_file,
             save_recovery,
             load_recovery,
+            recovery_wal::recovery_wal_append,
+            recovery_wal::recovery_wal_read,
+            recovery_wal::recovery_wal_clear,
             preferences::load_preferences,
             preferences::save_preferences,
             basemap_preview::fetch_basemap_tile,
@@ -1552,6 +1559,38 @@ mod tests {
         let untouched = dir.path().join("no-partial-files");
         save_recovery_packet(&mut upload, packet(0, false, b"["), &untouched, now).unwrap();
         assert!(!untouched.exists());
+    }
+    #[test]
+    fn recovery_snapshot_publish_clears_stale_wal_only_after_final_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(recovery_wal::append_at_dir(
+            dir.path(),
+            1,
+            json!({"kind": "rename", "layerId": "l1", "displayName": "Pending"})
+        )
+        .unwrap());
+        assert_eq!(recovery_wal::read_at_dir(dir.path()).unwrap().len(), 1);
+
+        let now = std::time::Instant::now();
+        let mut upload = recovery_upload::RecoveryUpload::new(MAX_FILE as usize);
+        let mut h0 = tauri::http::HeaderMap::new();
+        h0.insert("x-zgis-recovery-id", "56be7bdd-0f21-4ec3-b9ee-482ec27f6243".parse().unwrap());
+        h0.insert("x-zgis-recovery-part", "0".parse().unwrap());
+        h0.insert("x-zgis-recovery-final", "false".parse().unwrap());
+        let p0 = recovery_upload::parse_headers(&h0).map(|p| (p, b"{\"layers\":".to_vec()));
+        save_recovery_packet(&mut upload, p0, dir.path(), now).unwrap();
+        // Partial chunk must NOT clear existing WAL.
+        assert_eq!(recovery_wal::read_at_dir(dir.path()).unwrap().len(), 1);
+
+        let mut h1 = tauri::http::HeaderMap::new();
+        h1.insert("x-zgis-recovery-id", "56be7bdd-0f21-4ec3-b9ee-482ec27f6243".parse().unwrap());
+        h1.insert("x-zgis-recovery-part", "1".parse().unwrap());
+        h1.insert("x-zgis-recovery-final", "true".parse().unwrap());
+        let p1 = recovery_upload::parse_headers(&h1).map(|p| (p, b"[]}".to_vec()));
+        save_recovery_packet(&mut upload, p1, dir.path(), now).unwrap();
+        // Final compacted snapshot publish must automatically clear stale WAL.
+        assert!(recovery_wal::read_at_dir(dir.path()).unwrap().is_empty());
+        assert_eq!(fs::read(dir.path().join("recovery.json")).unwrap(), b"{\"layers\":[]}");
     }
     #[test]
     fn selected_files_failure_does_not_register_partial_batch() {

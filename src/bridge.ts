@@ -4,6 +4,7 @@ import type { DocumentLayer } from "./domain";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { GeoFeature } from "./domain/types";
+import type { GeoJsonFeaturePayload, WalEntry } from "./recoveryWriter";
 import type { GdbCatalog, GdbReadOptions, GdbReadResult } from "./gdb";
 import type { McpUiCommand, PendingL3Action } from "./mcpUiBridge";
 export const desktop = isTauri();
@@ -222,6 +223,20 @@ export const api = {
       target: target ? features(target) : null,
     });
   },
+  runAnalysisById: (
+    operation: string,
+    parameters: Record<string, unknown>,
+    sourceLayerId: string,
+    targetLayerId?: string,
+    jobId?: string,
+  ) =>
+    invoke<unknown>("gis_run_analysis_by_id", {
+      operation,
+      parameters,
+      jobId: jobId ?? null,
+      sourceLayerId,
+      targetLayerId: targetLayerId ?? null,
+    }),
   cancelAnalysis: (jobId: string) =>
     invoke<boolean>("gis_cancel_analysis", { jobId }),
   mcpResultsAck: (resultIds: string[]) =>
@@ -286,6 +301,15 @@ export const api = {
       removedLayerIds: options?.removedLayerIds ?? [],
       rejected: options?.rejected ?? null,
     }),
+  mcpPatch: (layerId: string, patch: WorkspaceLayerPatch) =>
+    invoke<boolean>("gis_workspace_patch", {
+      layerId,
+      patch,
+    }),
+  recoveryWalAppend: (rev: number, op: unknown) =>
+    invoke<boolean>("recovery_wal_append", { rev, op }),
+  recoveryWalRead: () => invoke<WalEntry[]>("recovery_wal_read"),
+  recoveryWalClear: () => invoke<void>("recovery_wal_clear"),
   mcpResults: () => invoke<AnalysisLayer[]>("gis_results_drain"),
   renameSourceFile: (sourceId: string, newName: string) =>
     invoke<{
@@ -500,6 +524,14 @@ export interface McpToolDefinition {
   description: string;
   inputSchema: Record<string, unknown>;
 }
+export type WorkspaceLayerPatch =
+  | { kind: "rename"; name: string }
+  | {
+      kind: "updateFeatures";
+      updates: Array<{ featureId: string; feature: GeoJsonFeaturePayload }>;
+    }
+  | { kind: "deleteFeatures"; featureIds: string[] }
+  | { kind: "setActive"; activeLayerId: string | null };
 export interface AnalysisLayer {
   id: string;
   name: string;

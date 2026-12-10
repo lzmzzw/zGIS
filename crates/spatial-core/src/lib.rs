@@ -2,9 +2,11 @@
 use std::cell::Cell;
 const MAX_FILE: u64 = 100 * 1024 * 1024;
 mod attributes;
+pub mod columnar;
 pub mod export;
 pub mod expression;
 pub mod input;
+pub mod io;
 pub mod registry;
 pub mod split;
 pub mod tool_search;
@@ -19,6 +21,22 @@ pub fn analyze(
     registry::find(name)
         .ok_or("未知空间工具")?
         .execute(args, source, target)
+}
+pub fn analyze_columnar(
+    name: &str,
+    args: &serde_json::Value,
+    source: &columnar::ColumnarLayer,
+    target: Option<&columnar::ColumnarLayer>,
+) -> Result<serde_json::Value, String> {
+    spatial::analyze_columnar(name, args, source, target)
+}
+pub fn spatial_query_columnar_indices(
+    source: &columnar::ColumnarLayer,
+    predicate: &str,
+    bbox: Option<[f64; 4]>,
+    target: Option<&columnar::ColumnarLayer>,
+) -> Result<Vec<usize>, String> {
+    spatial::spatial_query_columnar_indices(source, predicate, bbox, target)
 }
 type Checkpoint = fn() -> Result<(), String>;
 thread_local! { static CHECKPOINT: Cell<Option<Checkpoint>> = const { Cell::new(None) }; }

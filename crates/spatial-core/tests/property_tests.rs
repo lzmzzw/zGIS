@@ -3,7 +3,8 @@ use proptest::prelude::*;
 use serde_json::{json, Value};
 use spatial_core::{
     analyze,
-    expression::{CompiledExpression, EvalContext, MAX_STRING_OUTPUT_BYTES},
+    columnar::ColumnarLayer,
+    expression::{CompiledExpr, CompiledExpression, EvalContext, MAX_STRING_OUTPUT_BYTES},
     split::{group_features_by_attribute, sanitize_split_filename, DEFAULT_MAX_FILENAME_CHARS},
 };
 use std::collections::HashSet;
@@ -555,6 +556,91 @@ proptest! {
     #[test]
     fn prop_expression_parser_never_panics_on_arbitrary_input(raw in "\\PC{0,160}") {
         let _ = CompiledExpression::parse(&raw);
+        let _ = CompiledExpr::compile(&raw);
+    }
+
+    #[test]
+    fn prop_compiled_bytecode_matches_recursive_ast_exactly(expr in arb_expr_string()) {
+        let feat = json!({
+            "type": "Feature",
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[[114.3, 30.5, 25.0], [114.31, 30.5, 25.0], [114.31, 30.51, 25.0], [114.3, 30.51, 25.0], [114.3, 30.5, 25.0]]]
+            },
+            "properties": {
+                "num": 42.5,
+                "text": "  Wuhan_GIS  ",
+                "flag": true
+            }
+        });
+        let geom = Geometry::Polygon(Polygon::new(
+            LineString::from(vec![
+                (114.3, 30.5),
+                (114.31, 30.5),
+                (114.31, 30.51),
+                (114.3, 30.51),
+                (114.3, 30.5),
+            ]),
+            vec![],
+        ));
+        let ctx = EvalContext {
+            feature: &feat,
+            geometry: Some(&geom),
+            feature_index: 3,
+        };
+
+        let ast_parsed = CompiledExpression::parse(&expr);
+        let vm_compiled = CompiledExpr::compile(&expr);
+        prop_assert_eq!(
+            ast_parsed.is_ok(),
+            vm_compiled.is_ok(),
+            "compile parity failed for {}",
+            expr
+        );
+
+        if let (Ok(ast), Ok(vm)) = (ast_parsed, vm_compiled) {
+            let ast_val = ast.eval_value(&ctx);
+            let vm_val = vm.eval(&ctx);
+            prop_assert_eq!(ast_val, vm_val, "ExprValue mismatch for {}", expr);
+
+            let ast_json = ast.eval(&ctx);
+            let vm_json = vm.eval_json(&ctx);
+            prop_assert_eq!(ast_json, vm_json, "JSON Value mismatch for {}", expr);
+        }
+    }
+
+    #[test]
+    fn prop_columnar_rtree_bbox_query_matches_bruteforce(
+        geoms in prop::collection::vec(arb_simple_geom(), 1..=30),
+        qx0 in 0i32..=12,
+        qy0 in 0i32..=12,
+        qw in 1i32..=4,
+        qh in 1i32..=4,
+    ) {
+        let features: Vec<Value> = geoms
+            .iter()
+            .enumerate()
+            .map(|(i, g)| g.to_feature(i))
+            .collect();
+        let layer = ColumnarLayer::from_features(&features, 1).expect("columnar build");
+        let bbox = [
+            qx0 as f64 * 0.25,
+            qy0 as f64 * 0.25,
+            (qx0 + qw) as f64 * 0.25,
+            (qy0 + qh) as f64 * 0.25,
+        ];
+        let actual = layer.query_bbox_candidates(bbox);
+        let expected: Vec<usize> = layer
+            .bboxes()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| {
+                let b = (*b)?;
+                let overlaps = b[0] <= bbox[2] && b[2] >= bbox[0] && b[1] <= bbox[3] && b[3] >= bbox[1];
+                overlaps.then_some(i)
+            })
+            .collect();
+        prop_assert_eq!(actual, expected);
     }
 }
 

@@ -8,7 +8,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, VecDeque},
@@ -18,6 +18,11 @@ use std::{
 };
 use tauri::{Emitter, Manager};
 use tokio::{sync::Semaphore, task::JoinHandle};
+pub(crate) type LayerSnapshotHandle = (
+    Arc<Vec<Value>>,
+    Option<Arc<spatial_core::columnar::ColumnarLayer>>,
+);
+
 #[derive(Clone)]
 pub struct GisMcp {
     inner: Arc<Mutex<Inner>>,
@@ -202,6 +207,20 @@ impl GisMcp {
     }
     pub fn attach_app_handle(&self, app: tauri::AppHandle) {
         self.ui_bridge.attach_app_handle(app);
+    }
+    pub(crate) fn snapshot_layer(&self, layer_id: &str) -> Option<LayerSnapshotHandle> {
+        let i = self.lock_inner();
+        if i.sync_error.is_some() {
+            return None;
+        }
+        i.layers
+            .iter()
+            .find(|l| l.id == layer_id)
+            .map(|l| (Arc::clone(&l.features), l.columnar.clone()))
+    }
+    #[cfg(test)]
+    pub(crate) fn sync_test_layers(&self, layers: Vec<Value>) -> Result<(), String> {
+        sync_workspace(self, layers, None, false, vec![])
     }
     pub fn shutdown(&self) {
         self.ui_bridge.shutdown();
@@ -460,6 +479,403 @@ fn sync_workspace(m: &GisMcp, layers: Vec<Value>, active: Option<String>, increm
     if let Err(error) = &result { m.lock_inner().sync_error = Some(error.clone()); }
     result
 }
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeaturePatchItem {
+    pub feature_id: String,
+    pub feature: Value,
+}
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum WorkspaceLayerPatch {
+    Rename {
+        name: String,
+    },
+    UpdateFeatures {
+        updates: Vec<FeaturePatchItem>,
+    },
+    DeleteFeatures {
+        #[serde(rename = "featureIds")]
+        feature_ids: Vec<String>,
+    },
+    SetActive {
+        #[serde(default, rename = "activeLayerId")]
+        active_layer_id: Option<String>,
+    },
+}
+#[tauri::command]
+pub async fn gis_workspace_patch(
+    mcp: tauri::State<'_, GisMcp>,
+    layer_id: String,
+    patch: WorkspaceLayerPatch,
+) -> Result<bool, String> {
+    let m = mcp.inner().clone();
+    let order = m.sync_lock.clone().lock_owned().await;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _order = order;
+        apply_workspace_patch(&m, &layer_id, patch)
+    })
+    .await
+    .map_err(|_| "工作区同步失败".to_owned())?
+}
+fn feature_id_key(feature: &Value) -> Option<std::borrow::Cow<'_, str>> {
+    match feature.get("id") {
+        Some(Value::String(s)) => Some(std::borrow::Cow::Borrowed(s.as_str())),
+        Some(Value::Number(n)) => Some(std::borrow::Cow::Owned(n.to_string())),
+        _ => None,
+    }
+}
+fn apply_workspace_patch(
+    m: &GisMcp,
+    layer_id: &str,
+    patch: WorkspaceLayerPatch,
+) -> Result<bool, String> {
+    const MAX_SYNC_BYTES: usize = 100 * 1024 * 1024;
+    const MAX_PATCH_ITEMS: usize = 5000;
+
+    match patch {
+        WorkspaceLayerPatch::SetActive { active_layer_id } => {
+            let mut i = m.lock_inner();
+            if i.sync_error.is_some() {
+                return Ok(false);
+            }
+            i.active = active_layer_id;
+            i.workspace_revision = i.workspace_revision.saturating_add(1);
+            Ok(true)
+        }
+        WorkspaceLayerPatch::Rename { name } => {
+            if name.trim().is_empty() || name.chars().count() > 256 {
+                return Err("无效图层名称".into());
+            }
+            let mut i = m.lock_inner();
+            if i.sync_error.is_some() {
+                return Ok(false);
+            }
+            let Some(idx) = i.layers.iter().position(|l| l.id == layer_id) else {
+                return Ok(false);
+            };
+            let existing = &i.layers[idx];
+            let old_name_bytes = serde_json::to_vec(&existing.name)
+                .map(|v| v.len())
+                .unwrap_or(existing.name.len() + 2);
+            let new_name_bytes = serde_json::to_vec(&name)
+                .map(|v| v.len())
+                .unwrap_or(name.len() + 2);
+            let new_bytes = existing
+                .bytes
+                .saturating_sub(old_name_bytes)
+                .saturating_add(new_name_bytes);
+            let other_bytes: usize = i
+                .layers
+                .iter()
+                .enumerate()
+                .filter(|(pos, _)| *pos != idx)
+                .map(|(_, l)| l.bytes)
+                .sum();
+            let total_overhead = i.layers.len().saturating_sub(1) + 2;
+            if other_bytes
+                .saturating_add(new_bytes)
+                .saturating_add(total_overhead)
+                > MAX_SYNC_BYTES
+            {
+                return Err("同步图层总大小超过100MB".into());
+            }
+            let renamed = Arc::new(LayerSnapshot {
+                id: existing.id.clone(),
+                name,
+                features: Arc::clone(&existing.features),
+                columnar: existing.columnar.clone(),
+                version: existing.version.clone(),
+                fields: existing.fields.clone(),
+                bytes: new_bytes,
+            });
+            i.layers[idx] = renamed;
+            i.workspace_revision = i.workspace_revision.saturating_add(1);
+            Ok(true)
+        }
+        WorkspaceLayerPatch::UpdateFeatures { updates } => {
+            if updates.len() > MAX_PATCH_ITEMS {
+                return Err("updates 数量必须为 1 至 5000 条".into());
+            }
+            for item in &updates {
+                if item.feature["type"] != "Feature" {
+                    return Err("无效要素".into());
+                }
+                if let Some(props) = item.feature.get("properties") {
+                    if !props.is_object() && !props.is_null() {
+                        return Err("无效要素".into());
+                    }
+                }
+                super::vector_files::validate_geometry(&item.feature["geometry"])?;
+            }
+            let (existing, other_features, other_bytes, layer_count) = {
+                let i = m.lock_inner();
+                if i.sync_error.is_some() {
+                    return Ok(false);
+                }
+                let Some(idx) = i.layers.iter().position(|l| l.id == layer_id) else {
+                    return Ok(false);
+                };
+                let existing = Arc::clone(&i.layers[idx]);
+                let other_features: usize = i
+                    .layers
+                    .iter()
+                    .enumerate()
+                    .filter(|(pos, _)| *pos != idx)
+                    .map(|(_, l)| l.features.len())
+                    .sum();
+                let other_bytes: usize = i
+                    .layers
+                    .iter()
+                    .enumerate()
+                    .filter(|(pos, _)| *pos != idx)
+                    .map(|(_, l)| l.bytes)
+                    .sum();
+                (existing, other_features, other_bytes, i.layers.len())
+            };
+
+            if updates.is_empty() {
+                let mut i = m.lock_inner();
+                if i.sync_error.is_some() || !i.layers.iter().any(|l| l.id == layer_id) {
+                    return Ok(false);
+                }
+                i.workspace_revision = i.workspace_revision.saturating_add(1);
+                return Ok(true);
+            }
+
+            let mut next_features = (*existing.features).clone();
+            let mut id_index = if updates.len() > 8 {
+                let mut map = HashMap::with_capacity(next_features.len());
+                for (idx, feat) in next_features.iter().enumerate() {
+                    if let Some(key) = feature_id_key(feat) {
+                        map.entry(key.into_owned()).or_insert(idx);
+                    }
+                }
+                Some(map)
+            } else {
+                None
+            };
+
+            let mut only_properties_changed = true;
+            let mut prop_updates: Vec<(usize, serde_json::Map<String, Value>)> =
+                Vec::with_capacity(updates.len());
+
+            for item in updates {
+                let found_idx = if let Some(map) = &id_index {
+                    map.get(&item.feature_id).copied()
+                } else {
+                    next_features.iter().position(|f| {
+                        feature_id_key(f).is_some_and(|k| k.as_ref() == item.feature_id)
+                    })
+                };
+                if let Some(idx) = found_idx {
+                    let geom_same =
+                        next_features[idx].get("geometry") == item.feature.get("geometry");
+                    let id_same = next_features[idx].get("id") == item.feature.get("id");
+                    if only_properties_changed && geom_same && id_same {
+                        let props_map = match item.feature.get("properties") {
+                            None | Some(Value::Null) => serde_json::Map::new(),
+                            Some(Value::Object(m)) => m.clone(),
+                            Some(_) => return Err("无效要素".into()),
+                        };
+                        prop_updates.push((idx, props_map));
+                    } else {
+                        only_properties_changed = false;
+                    }
+                    next_features[idx] = item.feature;
+                } else {
+                    only_properties_changed = false;
+                    let new_idx = next_features.len();
+                    if let Some(map) = id_index.as_mut() {
+                        if let Some(key) = feature_id_key(&item.feature) {
+                            map.entry(key.into_owned()).or_insert(new_idx);
+                        }
+                    }
+                    next_features.push(item.feature);
+                }
+            }
+
+            if other_features.saturating_add(next_features.len()) > 100_000 {
+                return Err("工作区超过100图层或100000要素".into());
+            }
+
+            let envelope = super::bounded_json_size(
+                &json!({"id": &existing.id, "name": &existing.name, "features": []}),
+                MAX_SYNC_BYTES,
+            )
+            .map_err(|_| "同步图层总大小超过100MB")?;
+            let total_overhead = layer_count.saturating_sub(1) + 2;
+            let max_layer_bytes =
+                MAX_SYNC_BYTES.saturating_sub(other_bytes.saturating_add(total_overhead));
+            let feature_budget = max_layer_bytes.saturating_sub(envelope.saturating_sub(2));
+            let (feature_bytes, version) =
+                bounded_features_fingerprint(&next_features, feature_budget)
+                    .map_err(|_| "同步图层总大小超过100MB")?;
+            let bytes = envelope.saturating_sub(2).saturating_add(feature_bytes);
+            let fields = next_features
+                .iter()
+                .filter_map(|f| f["properties"].as_object())
+                .flat_map(|p| p.keys().cloned())
+                .collect();
+
+            let next_columnar = if only_properties_changed {
+                if let Some(col) = &existing.columnar {
+                    Some(Arc::new(
+                        col.patch_properties(&prop_updates, col.version().saturating_add(1)),
+                    ))
+                } else {
+                    spatial_core::columnar::ColumnarLayer::from_features(
+                        &next_features,
+                        columnar_version_from_hash(&version),
+                    )
+                    .ok()
+                    .map(Arc::new)
+                }
+            } else {
+                spatial_core::columnar::ColumnarLayer::from_features(
+                    &next_features,
+                    columnar_version_from_hash(&version),
+                )
+                .ok()
+                .map(Arc::new)
+            };
+
+            let updated = Arc::new(LayerSnapshot {
+                id: existing.id.clone(),
+                name: existing.name.clone(),
+                features: Arc::new(next_features),
+                columnar: next_columnar,
+                version,
+                fields,
+                bytes,
+            });
+            let old = {
+                let mut i = m.lock_inner();
+                if i.sync_error.is_some() {
+                    return Ok(false);
+                }
+                let Some(idx) = i.layers.iter().position(|l| l.id == layer_id) else {
+                    return Ok(false);
+                };
+                let prev = std::mem::replace(&mut i.layers[idx], updated);
+                i.workspace_revision = i.workspace_revision.saturating_add(1);
+                prev
+            };
+            drop(old);
+            Ok(true)
+        }
+        WorkspaceLayerPatch::DeleteFeatures { feature_ids } => {
+            if feature_ids.len() > MAX_PATCH_ITEMS {
+                return Err("featureIds 数量必须为 1 至 5000 条".into());
+            }
+            let (existing, other_bytes, layer_count) = {
+                let i = m.lock_inner();
+                if i.sync_error.is_some() {
+                    return Ok(false);
+                }
+                let Some(idx) = i.layers.iter().position(|l| l.id == layer_id) else {
+                    return Ok(false);
+                };
+                let existing = Arc::clone(&i.layers[idx]);
+                let other_bytes: usize = i
+                    .layers
+                    .iter()
+                    .enumerate()
+                    .filter(|(pos, _)| *pos != idx)
+                    .map(|(_, l)| l.bytes)
+                    .sum();
+                (existing, other_bytes, i.layers.len())
+            };
+
+            if feature_ids.is_empty() {
+                let mut i = m.lock_inner();
+                if i.sync_error.is_some() || !i.layers.iter().any(|l| l.id == layer_id) {
+                    return Ok(false);
+                }
+                i.workspace_revision = i.workspace_revision.saturating_add(1);
+                return Ok(true);
+            }
+
+            let delete_set: std::collections::HashSet<&str> =
+                feature_ids.iter().map(String::as_str).collect();
+            let mut kept_indices = Vec::with_capacity(existing.features.len());
+            let mut next_features = Vec::with_capacity(existing.features.len());
+            for (idx, feat) in existing.features.iter().enumerate() {
+                let should_delete =
+                    feature_id_key(feat).is_some_and(|k| delete_set.contains(k.as_ref()));
+                if !should_delete {
+                    kept_indices.push(idx);
+                    next_features.push(feat.clone());
+                }
+            }
+
+            if next_features.len() == existing.features.len() {
+                let mut i = m.lock_inner();
+                if i.sync_error.is_some() || !i.layers.iter().any(|l| l.id == layer_id) {
+                    return Ok(false);
+                }
+                i.workspace_revision = i.workspace_revision.saturating_add(1);
+                return Ok(true);
+            }
+
+            let envelope = super::bounded_json_size(
+                &json!({"id": &existing.id, "name": &existing.name, "features": []}),
+                MAX_SYNC_BYTES,
+            )
+            .map_err(|_| "同步图层总大小超过100MB")?;
+            let total_overhead = layer_count.saturating_sub(1) + 2;
+            let max_layer_bytes =
+                MAX_SYNC_BYTES.saturating_sub(other_bytes.saturating_add(total_overhead));
+            let feature_budget = max_layer_bytes.saturating_sub(envelope.saturating_sub(2));
+            let (feature_bytes, version) =
+                bounded_features_fingerprint(&next_features, feature_budget)
+                    .map_err(|_| "同步图层总大小超过100MB")?;
+            let bytes = envelope.saturating_sub(2).saturating_add(feature_bytes);
+            let fields = next_features
+                .iter()
+                .filter_map(|f| f["properties"].as_object())
+                .flat_map(|p| p.keys().cloned())
+                .collect();
+
+            let next_columnar = if let Some(col) = &existing.columnar {
+                Some(Arc::new(
+                    col.select_indices(&kept_indices, col.version().saturating_add(1)),
+                ))
+            } else {
+                spatial_core::columnar::ColumnarLayer::from_features(
+                    &next_features,
+                    columnar_version_from_hash(&version),
+                )
+                .ok()
+                .map(Arc::new)
+            };
+
+            let updated = Arc::new(LayerSnapshot {
+                id: existing.id.clone(),
+                name: existing.name.clone(),
+                features: Arc::new(next_features),
+                columnar: next_columnar,
+                version,
+                fields,
+                bytes,
+            });
+            let old = {
+                let mut i = m.lock_inner();
+                if i.sync_error.is_some() {
+                    return Ok(false);
+                }
+                let Some(idx) = i.layers.iter().position(|l| l.id == layer_id) else {
+                    return Ok(false);
+                };
+                let prev = std::mem::replace(&mut i.layers[idx], updated);
+                i.workspace_revision = i.workspace_revision.saturating_add(1);
+                prev
+            };
+            drop(old);
+            Ok(true)
+        }
+    }
+}
 #[tauri::command]
 pub fn gis_results_drain(state: tauri::State<'_, GisMcp>) -> Vec<Value> {
     pending_publications(&state)
@@ -498,10 +914,17 @@ struct HttpState {
     limit: Arc<Semaphore>,
     generation: u64,
 }
+fn columnar_version_from_hash(version: &str) -> u64 {
+    version
+        .get(..16)
+        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+        .unwrap_or(1)
+}
 struct LayerSnapshot {
     id: String,
     name: String,
     features: Arc<Vec<Value>>,
+    columnar: Option<Arc<spatial_core::columnar::ColumnarLayer>>,
     version: String,
     fields: std::collections::BTreeSet<String>,
     bytes: usize,
@@ -531,7 +954,21 @@ impl LayerSnapshot {
         let bytes = envelope.saturating_sub(2) + feature_bytes;
         let fields = features.iter().filter_map(|f| f["properties"].as_object())
             .flat_map(|p| p.keys().cloned()).collect();
-        Ok(Arc::new(Self { id, name, features: Arc::new(features), version, fields, bytes }))
+        let columnar = spatial_core::columnar::ColumnarLayer::from_features(
+            &features,
+            columnar_version_from_hash(&version),
+        )
+        .ok()
+        .map(Arc::new);
+        Ok(Arc::new(Self {
+            id,
+            name,
+            features: Arc::new(features),
+            columnar,
+            version,
+            fields,
+            bytes,
+        }))
     }
     #[cfg(test)]
     fn value(&self) -> Value {
@@ -1375,6 +1812,11 @@ fn current_inner(m: &GisMcp, generation: u64) -> Result<std::sync::MutexGuard<'_
     Ok(inner)
 }
 type SourceSnapshot = (Arc<Vec<Value>>, Vec<(String, String)>);
+type ColumnarSourceSnapshot = (
+    Arc<Vec<Value>>,
+    Option<Arc<spatial_core::columnar::ColumnarLayer>>,
+    Vec<(String, String)>,
+);
 #[cfg(test)]
 fn source(m: &GisMcp, v: &Value, generation: u64) -> Result<SourceSnapshot, String> {
     source_for_session(m, v, generation, "default")
@@ -1385,6 +1827,16 @@ fn source_for_session(
     generation: u64,
     session_id: &str,
 ) -> Result<SourceSnapshot, String> {
+    let (features, _columnar, versions) =
+        source_with_columnar_for_session(m, v, generation, session_id)?;
+    Ok((features, versions))
+}
+fn source_with_columnar_for_session(
+    m: &GisMcp,
+    v: &Value,
+    generation: u64,
+    session_id: &str,
+) -> Result<ColumnarSourceSnapshot, String> {
     let obj = v.as_object().ok_or("source必须为object")?;
     if let Some(id) = v["resultId"].as_str() {
         if obj.len() != 1 {
@@ -1400,7 +1852,7 @@ fn source_for_session(
             if !r.publishable || stale(&i, r) || r.created.elapsed() >= Duration::from_secs(1800) {
                 return Err("缓存不是矢量结果或已过期，请重新分析".into());
             }
-            (r.features.clone(), r.versions.clone())
+            (r.features.clone(), None, r.versions.clone())
         };
         if let Some(r) = i.results.get_mut(id) {
             r.last_accessed = Instant::now();
@@ -1420,6 +1872,7 @@ fn source_for_session(
             .ok_or("图层不存在")?;
         Ok((
             l.features.clone(),
+            l.columnar.clone(),
             vec![(id.into(), l.version.clone())],
         ))
     } else if let Some(path) = v["path"].as_str() {
@@ -1428,7 +1881,7 @@ fn source_for_session(
                 return Err("未知文件来源参数".into());
             }
         }
-        Ok((Arc::new(super::vector_files::load(path, v)?), vec![]))
+        Ok((Arc::new(super::vector_files::load(path, v)?), None, vec![]))
     } else {
         Err("source需要layerId或path".into())
     }
@@ -2178,19 +2631,35 @@ fn call_expected_with_sample(
             Err("UI_CONTROL_UNAVAILABLE: 该工具仅支持通过异步 MCP 通道执行".into())
         }
         _ => {
-            let (s, mut versions) = source_for_session(m, &args["source"], generation, session_id)?;
-            let target = if !args["target"].is_null() {
-                let (t, v) = source_for_session(m, &args["target"], generation, session_id)?;
+            let (s, s_col, mut versions) =
+                source_with_columnar_for_session(m, &args["source"], generation, session_id)?;
+            let (target, t_col) = if !args["target"].is_null() {
+                let (t, tc, v) =
+                    source_with_columnar_for_session(m, &args["target"], generation, session_id)?;
                 versions.extend(v);
-                Some(t)
+                (Some(t), tc)
             } else {
-                None
+                (None, None)
             };
             let mut parameters = args.clone();
             let object = parameters.as_object_mut().ok_or("参数必须为对象")?;
             object.remove("source");
             object.remove("target");
-            let result = super::spatial::analyze(name, &parameters, &s, target.as_ref().map(|t| t.as_slice()))?;
+            let result = if matches!(name, "layer_summary" | "spatial_query")
+                && s_col.is_some()
+                && (target.is_none() || t_col.is_some())
+            {
+                spatial_core::with_checkpoint(crate::analysis_runtime::checkpoint, || {
+                    spatial_core::analyze_columnar(
+                        name,
+                        &parameters,
+                        s_col.as_deref().unwrap(),
+                        t_col.as_deref(),
+                    )
+                })?
+            } else {
+                super::spatial::analyze(name, &parameters, &s, target.as_ref().map(|t| t.as_slice()))?
+            };
             let publishable = result["type"] == "FeatureCollection";
             let mut summary = result;
             let features = match summary.as_object_mut().and_then(|o| o.remove("features")) {
@@ -5209,6 +5678,114 @@ mod tests {
             b"concurrent-victim",
             "concurrently created file must survive when prompt had overwrite_warning=false"
         );
+    }
+
+    #[test]
+    fn workspace_patch_supports_zero_copy_rename_rtree_preserving_attr_patch_delete_and_wire_contract() {
+        // Verify exact camelCase wire contract payloads from frontend.
+        let p_rename: WorkspaceLayerPatch =
+            serde_json::from_value(json!({"kind": "rename", "name": "Renamed"})).unwrap();
+        assert!(matches!(p_rename, WorkspaceLayerPatch::Rename { ref name } if name == "Renamed"));
+        let p_upd: WorkspaceLayerPatch = serde_json::from_value(json!({
+            "kind": "updateFeatures",
+            "updates": [{"featureId": "f1", "feature": {"type": "Feature", "id": "f1", "geometry": {"type": "Point", "coordinates": [114.0, 30.0]}, "properties": {"v": 2}}}]
+        }))
+        .unwrap();
+        assert!(matches!(p_upd, WorkspaceLayerPatch::UpdateFeatures { ref updates } if updates.len() == 1 && updates[0].feature_id == "f1"));
+        let p_del: WorkspaceLayerPatch = serde_json::from_value(json!({
+            "kind": "deleteFeatures",
+            "featureIds": ["f1", "f2"]
+        }))
+        .unwrap();
+        assert!(matches!(p_del, WorkspaceLayerPatch::DeleteFeatures { ref feature_ids } if feature_ids == &vec!["f1".to_string(), "f2".to_string()]));
+        let p_act: WorkspaceLayerPatch = serde_json::from_value(json!({
+            "kind": "setActive",
+            "activeLayerId": "l1"
+        }))
+        .unwrap();
+        assert!(matches!(p_act, WorkspaceLayerPatch::SetActive { ref active_layer_id } if active_layer_id.as_deref() == Some("l1")));
+        let p_act_null: WorkspaceLayerPatch = serde_json::from_value(json!({
+            "kind": "setActive",
+            "activeLayerId": null
+        }))
+        .unwrap();
+        assert!(matches!(p_act_null, WorkspaceLayerPatch::SetActive { active_layer_id: None }));
+
+        let m = GisMcp::default();
+        let f1 = json!({"type": "Feature", "id": "f1", "geometry": {"type": "Point", "coordinates": [114.0, 30.0]}, "properties": {"name": "A", "score": 1}});
+        let f2 = json!({"type": "Feature", "id": "f2", "geometry": {"type": "Point", "coordinates": [115.0, 31.0]}, "properties": {"name": "B", "score": 2}});
+        let layer = json!({"id": "l1", "name": "Original", "features": [f1, f2]});
+        sync_workspace(&m, vec![layer], Some("l1".into()), false, vec![]).unwrap();
+
+        // Missing layer returns Ok(false) without changing revision.
+        let rev0 = m.lock_inner().workspace_revision;
+        assert!(!apply_workspace_patch(&m, "missing", p_rename.clone()).unwrap());
+        assert!(!apply_workspace_patch(&m, "missing", p_upd.clone()).unwrap());
+        assert!(!apply_workspace_patch(&m, "missing", p_del.clone()).unwrap());
+        assert_eq!(m.lock_inner().workspace_revision, rev0);
+
+        // Warm persistent OnceLock<RTree> before patches.
+        let (feats_before, col_before_opt) = m.snapshot_layer("l1").unwrap();
+        let col_before = col_before_opt.expect("standard point layer must build ColumnarLayer");
+        let rtree_ptr_before = col_before.rtree() as *const _;
+
+        // O(1) rename preserves Arc<Vec<Value>> and Arc<ColumnarLayer> pointers untouched.
+        assert!(apply_workspace_patch(&m, "l1", p_rename).unwrap());
+        assert_eq!(m.lock_inner().workspace_revision, rev0 + 1);
+        assert_eq!(m.lock_inner().layers[0].name, "Renamed");
+        let (feats_after_rename, col_after_rename) = m.snapshot_layer("l1").unwrap();
+        assert!(Arc::ptr_eq(&feats_before, &feats_after_rename));
+        assert!(Arc::ptr_eq(&col_before, col_after_rename.as_ref().unwrap()));
+
+        // Property-only feature patch preserves persistent RTree pointer and updates revision/version.
+        let version_before_patch = m.lock_inner().layers[0].version.clone();
+        assert!(apply_workspace_patch(&m, "l1", p_upd).unwrap());
+        assert_eq!(m.lock_inner().workspace_revision, rev0 + 2);
+        assert_ne!(m.lock_inner().layers[0].version, version_before_patch);
+        let (feats_after_upd, col_after_upd_opt) = m.snapshot_layer("l1").unwrap();
+        let col_after_upd = col_after_upd_opt.unwrap();
+        assert_eq!(feats_after_upd[0]["properties"]["v"], 2);
+        let rtree_ptr_after_upd = col_after_upd.rtree() as *const _;
+        assert_eq!(
+            rtree_ptr_before, rtree_ptr_after_upd,
+            "property-only patch must preserve persistent RTree"
+        );
+
+        // MCP spatial_query & layer_summary reuse ColumnarLayer + persistent RTree.
+        let q = call(
+            &m,
+            "spatial_query",
+            &json!({"source": {"layerId": "l1"}, "bbox": [113.5, 29.5, 114.5, 30.5]}),
+        )
+        .unwrap();
+        assert_eq!(q["featureCount"], 1);
+        assert_eq!(
+            col_after_upd.rtree() as *const _,
+            rtree_ptr_before,
+            "MCP spatial_query must reuse persistent RTree"
+        );
+        let sum = call(&m, "layer_summary", &json!({"source": {"layerId": "l1"}})).unwrap();
+        assert_eq!(sum["summary"]["featureCount"], 2);
+
+        // Delete patch removes matching feature, updates count & revision.
+        assert!(apply_workspace_patch(
+            &m,
+            "l1",
+            WorkspaceLayerPatch::DeleteFeatures {
+                feature_ids: vec!["f2".into()]
+            }
+        )
+        .unwrap());
+        assert_eq!(m.lock_inner().workspace_revision, rev0 + 3);
+        let (feats_after_del, col_after_del) = m.snapshot_layer("l1").unwrap();
+        assert_eq!(feats_after_del.len(), 1);
+        assert_eq!(feats_after_del[0]["id"], "f1");
+        assert_eq!(col_after_del.unwrap().len(), 1);
+
+        // SetActive updates active layer ID and increments revision.
+        assert!(apply_workspace_patch(&m, "", p_act_null).unwrap());
+        assert_eq!(m.lock_inner().active, None);
+        assert_eq!(m.lock_inner().workspace_revision, rev0 + 4);
     }
 
     mod security_proptests {

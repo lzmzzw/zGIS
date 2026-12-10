@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex},
@@ -16,6 +16,8 @@ pub(crate) use crate::gdb_contract::{source_path, validate_read};
 const MAX_OUTPUT: usize = 100 * 1024 * 1024;
 const MAX_FILES: usize = 10_000;
 const MAX_SOURCES: usize = 64;
+pub(crate) const BIN1_MAX_CRS_BYTES: usize = 64 * 1024;
+pub(crate) const BIN1_MAX_COORDS: usize = 2_000_000;
 
 #[derive(Clone)]
 struct Source { path: PathBuf, fingerprint: String }
@@ -296,6 +298,160 @@ fn build_gdal_service_envelope(req_id: Option<u64>, result: Result<Value, String
     envelope
 }
 
+fn parse_bin1_header(line: &[u8]) -> Result<(u64, usize, usize, usize), (u64, String)> {
+    let header = std::str::from_utf8(line)
+        .map_err(|_| (0u64, "GDAL_PROTOCOL_INVALID: BIN1 header must be valid UTF-8".to_string()))?;
+    let mut parts = header.split(' ');
+    let magic = parts.next().unwrap_or("");
+    let req_id_str = parts.next().ok_or_else(|| {
+        (0u64, "GDAL_PROTOCOL_INVALID: malformed BIN1 header".to_string())
+    })?;
+    let req_id = req_id_str.parse::<u64>().map_err(|_| {
+        (0u64, "GDAL_PROTOCOL_INVALID: invalid BIN1 req_id".to_string())
+    })?;
+    let from_len_str = parts.next().ok_or_else(|| {
+        (req_id, "GDAL_PROTOCOL_INVALID: malformed BIN1 header".to_string())
+    })?;
+    let to_len_str = parts.next().ok_or_else(|| {
+        (req_id, "GDAL_PROTOCOL_INVALID: malformed BIN1 header".to_string())
+    })?;
+    let count_str = parts.next().ok_or_else(|| {
+        (req_id, "GDAL_PROTOCOL_INVALID: malformed BIN1 header".to_string())
+    })?;
+    if magic != "BIN1" || parts.next().is_some() {
+        return Err((req_id, "GDAL_PROTOCOL_INVALID: malformed BIN1 header".to_string()));
+    }
+    let from_len = from_len_str.parse::<usize>().map_err(|_| {
+        (req_id, "GDAL_PROTOCOL_INVALID: invalid BIN1 from_len".to_string())
+    })?;
+    let to_len = to_len_str.parse::<usize>().map_err(|_| {
+        (req_id, "GDAL_PROTOCOL_INVALID: invalid BIN1 to_len".to_string())
+    })?;
+    let count = count_str.parse::<usize>().map_err(|_| {
+        (req_id, "GDAL_PROTOCOL_INVALID: invalid BIN1 count".to_string())
+    })?;
+    if from_len > BIN1_MAX_CRS_BYTES || to_len > BIN1_MAX_CRS_BYTES {
+        return Err((req_id, "CRS_INVALID: CRS definition exceeds 64 KiB".to_string()));
+    }
+    if count > BIN1_MAX_COORDS {
+        return Err((req_id, "CRS_COORD_LIMIT: coordinate count exceeds 2000000".to_string()));
+    }
+    Ok((req_id, from_len, to_len, count))
+}
+
+fn read_f64_vec_le<R: Read>(reader: &mut R, count: usize) -> std::io::Result<Vec<f64>> {
+    let mut values = Vec::with_capacity(count);
+    let mut buf = [0u8; 8192];
+    let mut remaining = count;
+    while remaining > 0 {
+        let batch = remaining.min(1024);
+        let byte_len = batch * 8;
+        reader.read_exact(&mut buf[..byte_len])?;
+        for chunk in buf[..byte_len].chunks_exact(8) {
+            values.push(f64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3],
+                chunk[4], chunk[5], chunk[6], chunk[7],
+            ]));
+        }
+        remaining -= batch;
+    }
+    Ok(values)
+}
+
+fn write_f64_slice_le<W: Write>(writer: &mut W, values: &[f64]) -> std::io::Result<()> {
+    let mut buf = [0u8; 8192];
+    for chunk in values.chunks(1024) {
+        for (i, &v) in chunk.iter().enumerate() {
+            buf[i * 8..(i + 1) * 8].copy_from_slice(&v.to_le_bytes());
+        }
+        writer.write_all(&buf[..chunk.len() * 8])?;
+    }
+    Ok(())
+}
+
+fn write_bin1_ok<W: Write>(writer: &mut W, req_id: u64, xs: &[f64], ys: &[f64]) -> std::io::Result<()> {
+    writeln!(writer, "BIN1 {req_id} OK {}", xs.len())?;
+    write_f64_slice_le(writer, xs)?;
+    write_f64_slice_le(writer, ys)?;
+    writer.flush()
+}
+
+fn write_bin1_err<W: Write>(writer: &mut W, req_id: u64, message: &str) -> std::io::Result<()> {
+    let msg_bytes = message.as_bytes();
+    writeln!(writer, "BIN1 {req_id} ERR {}", msg_bytes.len())?;
+    writer.write_all(msg_bytes)?;
+    writer.flush()
+}
+
+pub(crate) fn serve_gdal_stream<R: BufRead, W: Write>(root: &Path, reader: &mut R, writer: &mut W) -> i32 {
+    loop {
+        let line = match read_bounded_line(reader, MAX_OUTPUT) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return 0,
+            Err(error) => {
+                let envelope = build_gdal_service_envelope(None, Err(error));
+                if serde_json::to_writer(&mut *writer, &envelope).is_err()
+                    || writer.write_all(b"\n").is_err()
+                    || writer.flush().is_err()
+                {
+                    return 1;
+                }
+                continue;
+            }
+        };
+        if line.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        if line.starts_with(b"BIN1 ") || line == b"BIN1" {
+            let (req_id, from_len, to_len, count) = match parse_bin1_header(&line) {
+                Ok(parsed) => parsed,
+                Err((req_id, msg)) => {
+                    let _ = write_bin1_err(writer, req_id, &msg);
+                    return 1;
+                }
+            };
+            let mut from_bytes = vec![0u8; from_len];
+            let mut to_bytes = vec![0u8; to_len];
+            if reader.read_exact(&mut from_bytes).is_err() || reader.read_exact(&mut to_bytes).is_err() {
+                return 1;
+            }
+            let (mut xs, mut ys) = match (read_f64_vec_le(reader, count), read_f64_vec_le(reader, count)) {
+                (Ok(xs), Ok(ys)) => (xs, ys),
+                _ => return 1,
+            };
+            let result = match (String::from_utf8(from_bytes), String::from_utf8(to_bytes)) {
+                (Ok(from_crs), Ok(to_crs)) => {
+                    crate::gdb_native::crs_transform_xy_slice(root, &from_crs, &to_crs, &mut xs, &mut ys)
+                }
+                _ => Err("CRS_INVALID: CRS definition must be valid UTF-8".into()),
+            };
+            let write_res = match result {
+                Ok(()) => write_bin1_ok(writer, req_id, &xs, &ys),
+                Err(msg) => write_bin1_err(writer, req_id, &msg),
+            };
+            if write_res.is_err() {
+                return 1;
+            }
+            continue;
+        }
+        let (req_id, result) = match serde_json::from_slice::<Value>(&line) {
+            Ok(request) => {
+                let req_id = request.get("reqId").and_then(Value::as_u64);
+                let res = crate::gdb_native::handle_request(root, &request);
+                (req_id, res)
+            }
+            Err(_) => (None, Err("GDB_REQUEST_INVALID: invalid input JSON".into())),
+        };
+        let envelope = build_gdal_service_envelope(req_id, result);
+        if serde_json::to_writer(&mut *writer, &envelope).is_err()
+            || writer.write_all(b"\n").is_err()
+            || writer.flush().is_err()
+        {
+            return 1;
+        }
+    }
+}
+
 /// Called before Tauri initialization; worker mode never opens a desktop window or database.
 pub fn worker_entry() -> Option<i32> {
     let args: Vec<_> = std::env::args_os().collect();
@@ -305,33 +461,9 @@ pub fn worker_entry() -> Option<i32> {
         let root = Path::new(&args[2]);
         let stdin = std::io::stdin();
         let mut reader = BufReader::new(stdin.lock());
-        let mut stdout = std::io::stdout().lock();
-        loop {
-            let line = match read_bounded_line(&mut reader, MAX_OUTPUT) {
-                Ok(Some(bytes)) => bytes,
-                Ok(None) => return Some(0),
-                Err(error) => {
-                    let envelope = build_gdal_service_envelope(None, Err(error));
-                    if serde_json::to_writer(&mut stdout, &envelope).is_err() || stdout.write_all(b"\n").is_err() || stdout.flush().is_err() {
-                        return Some(1);
-                    }
-                    continue;
-                }
-            };
-            if line.iter().all(|b| b.is_ascii_whitespace()) { continue; }
-            let (req_id, result) = match serde_json::from_slice::<Value>(&line) {
-                Ok(request) => {
-                    let req_id = request.get("reqId").and_then(Value::as_u64);
-                    let res = crate::gdb_native::handle_request(root, &request);
-                    (req_id, res)
-                }
-                Err(_) => (None, Err("GDB_REQUEST_INVALID: invalid input JSON".into())),
-            };
-            let envelope = build_gdal_service_envelope(req_id, result);
-            if serde_json::to_writer(&mut stdout, &envelope).is_err() || stdout.write_all(b"\n").is_err() || stdout.flush().is_err() {
-                return Some(1);
-            }
-        }
+        let stdout = std::io::stdout();
+        let mut writer = BufWriter::new(stdout.lock());
+        return Some(serve_gdal_stream(root, &mut reader, &mut writer));
     }
     if mode != "--gdb-worker" { return None; }
     let result = (|| {
@@ -415,5 +547,22 @@ mod tests {
         assert!(source_path(Path::new(r"\\attacker\share\data.gdb")).is_err());
         assert!(source_path(Path::new(r"C:\tmp\data.gdb:stream")).is_err());
         assert!(source_path(&temp.path().join("_CREDE~1").join("data.gdb")).is_err());
+    }
+    #[test]
+    fn bin1_header_parser_validates_format_and_bounds() {
+        assert_eq!(parse_bin1_header(b"BIN1 7 9 9 128").unwrap(), (7, 9, 9, 128));
+        assert_eq!(parse_bin1_header(b"BIN1 99 0 65536 2000000").unwrap(), (99, 0, 65536, 2_000_000));
+        let (id, err) = parse_bin1_header(b"BIN1 11 65537 9 1").unwrap_err();
+        assert_eq!(id, 11);
+        assert!(err.starts_with("CRS_INVALID:"));
+        let (id, err) = parse_bin1_header(b"BIN1 12 9 65537 1").unwrap_err();
+        assert_eq!(id, 12);
+        assert!(err.starts_with("CRS_INVALID:"));
+        let (id, err) = parse_bin1_header(b"BIN1 13 9 9 2000001").unwrap_err();
+        assert_eq!(id, 13);
+        assert!(err.starts_with("CRS_COORD_LIMIT:"));
+        assert!(parse_bin1_header(b"BIN1 bad 9 9 1").is_err());
+        assert!(parse_bin1_header(b"BIN1 1 2 3").is_err());
+        assert!(parse_bin1_header(b"BIN1 1 2 3 4 5").is_err());
     }
 }

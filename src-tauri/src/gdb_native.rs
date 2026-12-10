@@ -1117,56 +1117,16 @@ fn build_crs_transform_stages<'a>(
     Ok((stages, target_is_geog, approximate_datum))
 }
 
-fn run_crs_stages(
-    api: &Gdal,
-    stages: &[Handle],
-    target_is_geog: bool,
-    xs: &mut [f64],
-    ys: &mut [f64],
-) -> Result<(), String> {
-    if xs.is_empty() {
-        return Ok(());
-    }
-    let count = c_int::try_from(xs.len()).map_err(|_| "CRS_COORDINATE_LIMIT: coordinate count overflow")?;
-    for &ct_handle in stages {
-        let ok = unsafe { (api.OCTTransform)(ct_handle, count, xs.as_mut_ptr(), ys.as_mut_ptr(), ptr::null_mut()) };
-        if ok == 0 {
-            clear_errors();
-            return Err("CRS_TRANSFORM_FAILED: coordinate transformation failed".into());
-        }
-        for (&x, &y) in xs.iter().zip(ys.iter()) {
-            if !x.is_finite() || !y.is_finite() {
-                return Err("CRS_TRANSFORM_FAILED: transformed coordinate is non-finite (NaN/Inf)".into());
-            }
-        }
-    }
-    if target_is_geog {
-        for (&x, &y) in xs.iter().zip(ys.iter()) {
-            if !(-180.0..=180.0).contains(&x) || !(-90.0..=90.0).contains(&y) {
-                return Err("CRS_TRANSFORM_FAILED: transformed geographic coordinate is out of bounds".into());
-            }
-        }
-    }
-    Ok(())
+pub(crate) struct ExtractedFeaturesXy {
+    pub(crate) features: Vec<Value>,
+    pub(crate) xs: Vec<f64>,
+    pub(crate) ys: Vec<f64>,
 }
 
-fn crs_transform(api: &Gdal, request: &Value) -> Result<Value, String> {
-    let from_crs = request
-        .get("fromCrs")
-        .and_then(Value::as_str)
-        .ok_or("CRS_REQUEST_INVALID: missing 'fromCrs'")?;
-    let to_crs = request
-        .get("toCrs")
-        .and_then(Value::as_str)
-        .ok_or("CRS_REQUEST_INVALID: missing 'toCrs'")?;
-    let features = request
-        .get("features")
-        .and_then(Value::as_array)
-        .ok_or("CRS_REQUEST_INVALID: missing 'features' array")?;
+pub(crate) fn extract_features_xy(features: &[Value]) -> Result<ExtractedFeaturesXy, String> {
     if features.len() > 100_000 {
         return Err("CRS_LIMIT_EXCEEDED: at most 100000 features per transform request".into());
     }
-
     let mut xs = Vec::new();
     let mut ys = Vec::new();
     let mut budget = Budget { coordinates: 0, feature_coordinates: 0 };
@@ -1181,7 +1141,92 @@ fn crs_transform(api: &Gdal, request: &Value) -> Result<Value, String> {
         }
         output_features.push(feature.clone());
     }
+    Ok(ExtractedFeaturesXy { features: output_features, xs, ys })
+}
 
+pub(crate) fn apply_features_xy(
+    output_features: &mut [Value],
+    xs: &[f64],
+    ys: &[f64],
+) -> Result<(), String> {
+    if xs.len() != ys.len() {
+        return Err("CRS_COORD_INVALID: mismatched X and Y coordinate array lengths".into());
+    }
+    if xs.is_empty() {
+        return Ok(());
+    }
+    let mut cursor = 0usize;
+    for feature in output_features {
+        if let Some(geom) = feature.get_mut("geometry") {
+            write_back_geometry_xy(geom, xs, ys, &mut cursor)?;
+        }
+    }
+    if cursor != xs.len() {
+        return Err("CRS_TRANSFORM_FAILED: coordinate write-back count mismatch".into());
+    }
+    Ok(())
+}
+
+fn validate_xy_slices(xs: &[f64], ys: &[f64]) -> Result<(), String> {
+    if xs.len() != ys.len() {
+        return Err("CRS_COORD_INVALID: mismatched X and Y coordinate array lengths".into());
+    }
+    if xs.len() > MAX_COORDS {
+        return Err("CRS_COORD_LIMIT: coordinate count exceeds 2000000".into());
+    }
+    for (&x, &y) in xs.iter().zip(ys.iter()) {
+        if !x.is_finite() || !y.is_finite() {
+            return Err("CRS_COORD_INVALID: non-finite XY coordinate".into());
+        }
+    }
+    Ok(())
+}
+
+fn run_crs_stages(
+    api: &Gdal,
+    stages: &[Handle],
+    target_is_geog: bool,
+    xs: &mut [f64],
+    ys: &mut [f64],
+) -> Result<(), String> {
+    if xs.is_empty() {
+        return Ok(());
+    }
+    const CHUNK: usize = 65_536;
+    for (xc, yc) in xs.chunks_mut(CHUNK).zip(ys.chunks_mut(CHUNK)) {
+        let count = c_int::try_from(xc.len()).map_err(|_| "CRS_COORD_LIMIT: coordinate count overflow")?;
+        for &ct_handle in stages {
+            let ok = unsafe {
+                (api.OCTTransform)(ct_handle, count, xc.as_mut_ptr(), yc.as_mut_ptr(), ptr::null_mut())
+            };
+            if ok == 0 {
+                clear_errors();
+                return Err("CRS_TRANSFORM_FAILED: coordinate transformation failed".into());
+            }
+            for (&x, &y) in xc.iter().zip(yc.iter()) {
+                if !x.is_finite() || !y.is_finite() {
+                    return Err("CRS_TRANSFORM_FAILED: transformed coordinate is non-finite (NaN/Inf)".into());
+                }
+            }
+        }
+        if target_is_geog {
+            for (&x, &y) in xc.iter().zip(yc.iter()) {
+                if !(-180.0..=180.0).contains(&x) || !(-90.0..=90.0).contains(&y) {
+                    return Err("CRS_TRANSFORM_FAILED: transformed geographic coordinate is out of bounds".into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn crs_transform_xy_with_api_validated(
+    api: &Gdal,
+    from_crs: &str,
+    to_crs: &str,
+    xs: &mut [f64],
+    ys: &mut [f64],
+) -> Result<bool, String> {
     #[cfg(not(target_os = "emscripten"))]
     let approximate_datum = {
         let mut cache = api.crs_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -1211,7 +1256,7 @@ fn crs_transform(api: &Gdal, request: &Value) -> Result<Value, String> {
             }
         }
         let entry = cache.front().expect("cached CRS transform present");
-        run_crs_stages(api, &entry.stages, entry.target_is_geog, &mut xs, &mut ys)?;
+        run_crs_stages(api, &entry.stages, entry.target_is_geog, xs, ys)?;
         entry.approximate_datum
     };
 
@@ -1219,27 +1264,54 @@ fn crs_transform(api: &Gdal, request: &Value) -> Result<Value, String> {
     let approximate_datum = {
         let (stages, target_is_geog, approximate_datum) = build_crs_transform_stages(api, from_crs, to_crs)?;
         let stage_handles: Vec<Handle> = stages.iter().map(|s| s.handle).collect();
-        run_crs_stages(api, &stage_handles, target_is_geog, &mut xs, &mut ys)?;
+        run_crs_stages(api, &stage_handles, target_is_geog, xs, ys)?;
         approximate_datum
     };
 
-    if !xs.is_empty() {
-        let mut cursor = 0usize;
-        for feature in &mut output_features {
-            if let Some(geom) = feature.get_mut("geometry") {
-                write_back_geometry_xy(geom, &xs, &ys, &mut cursor)?;
-            }
-        }
-        if cursor != xs.len() {
-            return Err("CRS_TRANSFORM_FAILED: coordinate write-back count mismatch".into());
-        }
-    }
     check_errors()?;
+    Ok(approximate_datum)
+}
+
+#[cfg(not(target_os = "emscripten"))]
+#[allow(dead_code)]
+pub(crate) fn crs_transform_xy_slice(
+    runtime_root: &Path,
+    from_crs: &str,
+    to_crs: &str,
+    xs: &mut [f64],
+    ys: &mut [f64],
+) -> Result<(), String> {
+    validate_xy_slices(xs, ys)?;
+    with_gdal(runtime_root, |api| {
+        let _ = crs_transform_xy_with_api_validated(api, from_crs, to_crs, xs, ys)?;
+        Ok(())
+    })
+}
+
+fn crs_transform(api: &Gdal, request: &Value) -> Result<Value, String> {
+    let from_crs = request
+        .get("fromCrs")
+        .and_then(Value::as_str)
+        .ok_or("CRS_REQUEST_INVALID: missing 'fromCrs'")?;
+    let to_crs = request
+        .get("toCrs")
+        .and_then(Value::as_str)
+        .ok_or("CRS_REQUEST_INVALID: missing 'toCrs'")?;
+    let features = request
+        .get("features")
+        .and_then(Value::as_array)
+        .ok_or("CRS_REQUEST_INVALID: missing 'features' array")?;
+
+    let mut extracted = extract_features_xy(features)?;
+    validate_xy_slices(&extracted.xs, &extracted.ys)?;
+    let approximate_datum =
+        crs_transform_xy_with_api_validated(api, from_crs, to_crs, &mut extracted.xs, &mut extracted.ys)?;
+    apply_features_xy(&mut extracted.features, &extracted.xs, &extracted.ys)?;
     let result = json!({
         "fromCrs": from_crs,
         "toCrs": to_crs,
         "approximateDatum": approximate_datum,
-        "features": output_features,
+        "features": extracted.features,
     });
     json_size(&result, MAX_RESULT - 1024)?;
     Ok(result)

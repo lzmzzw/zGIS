@@ -16,6 +16,7 @@ use std::{
 };
 
 const MAX_RESPONSE_BYTES: usize = 100 * 1024 * 1024;
+const MAX_BIN1_ERR_BYTES: usize = 1024 * 1024;
 const CRS_TIMEOUT: Duration = Duration::from_secs(60);
 const DATASET_TIMEOUT: Duration = Duration::from_secs(120);
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
@@ -50,6 +51,212 @@ fn parse_service_envelope(line: &[u8], expected_req_id: u64) -> Result<Value, St
 
 fn should_kill_and_respawn_worker(err: &str) -> bool {
     err.starts_with("GDAL_WORKER_IO") || err.starts_with("GDAL_WORKER_FAILED")
+}
+
+#[derive(Debug)]
+enum WorkerMessage {
+    Json(Vec<u8>),
+    BinOk { req_id: u64, payload: Vec<u8> },
+    BinErr { req_id: u64, message: String },
+}
+
+fn read_worker_message<R: BufRead>(reader: &mut R) -> Option<Result<WorkerMessage, String>> {
+    let mut line = Vec::new();
+    let mut overflow = false;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(_) => {
+                return Some(Err("GDAL_WORKER_IO: cannot read worker output".into()));
+            }
+        };
+        if available.is_empty() {
+            if line.is_empty() {
+                return None;
+            }
+            if overflow {
+                return Some(Err("GDB_OUTPUT_LIMIT: result exceeds 100 MiB".into()));
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if !overflow && line.len().saturating_add(pos) <= MAX_RESPONSE_BYTES {
+                line.extend_from_slice(&available[..pos]);
+            } else {
+                overflow = true;
+            }
+            reader.consume(pos + 1);
+            break;
+        }
+        let len = available.len();
+        if !overflow && line.len().saturating_add(len) <= MAX_RESPONSE_BYTES {
+            line.extend_from_slice(available);
+        } else {
+            overflow = true;
+        }
+        reader.consume(len);
+    }
+    if overflow {
+        return Some(Err("GDB_OUTPUT_LIMIT: result exceeds 100 MiB".into()));
+    }
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    if line.starts_with(b"BIN1 ") || line == b"BIN1" {
+        let Ok(header) = std::str::from_utf8(&line) else {
+            return Some(Err("GDAL_WORKER_FAILED: BIN1 response header is not valid UTF-8".into()));
+        };
+        let mut parts = header.split(' ');
+        let magic = parts.next().unwrap_or("");
+        let req_id_str = parts.next();
+        let status = parts.next();
+        let size_str = parts.next();
+        if magic != "BIN1" || parts.next().is_some() {
+            return Some(Err("GDAL_WORKER_FAILED: malformed BIN1 response header".into()));
+        }
+        let (Some(req_id_str), Some(status), Some(size_str)) = (req_id_str, status, size_str) else {
+            return Some(Err("GDAL_WORKER_FAILED: malformed BIN1 response header".into()));
+        };
+        let Ok(req_id) = req_id_str.parse::<u64>() else {
+            return Some(Err("GDAL_WORKER_FAILED: invalid BIN1 response req_id".into()));
+        };
+        match status {
+            "OK" => {
+                let Ok(count) = size_str.parse::<usize>() else {
+                    return Some(Err("GDAL_WORKER_FAILED: invalid BIN1 OK count".into()));
+                };
+                if count > crate::gdb::BIN1_MAX_COORDS {
+                    return Some(Err("GDAL_WORKER_FAILED: BIN1 OK count exceeds limit".into()));
+                }
+                let Some(byte_len) = count.checked_mul(16) else {
+                    return Some(Err("GDAL_WORKER_FAILED: BIN1 OK byte length overflow".into()));
+                };
+                if byte_len > MAX_RESPONSE_BYTES {
+                    return Some(Err("GDB_OUTPUT_LIMIT: BIN1 payload exceeds 100 MiB".into()));
+                }
+                let mut payload = vec![0u8; byte_len];
+                if reader.read_exact(&mut payload).is_err() {
+                    return Some(Err("GDAL_WORKER_IO: truncated BIN1 OK payload".into()));
+                }
+                return Some(Ok(WorkerMessage::BinOk { req_id, payload }));
+            }
+            "ERR" => {
+                let Ok(len) = size_str.parse::<usize>() else {
+                    return Some(Err("GDAL_WORKER_FAILED: invalid BIN1 ERR length".into()));
+                };
+                if len > MAX_BIN1_ERR_BYTES {
+                    return Some(Err("GDAL_WORKER_FAILED: BIN1 ERR message exceeds limit".into()));
+                }
+                let mut msg_bytes = vec![0u8; len];
+                if reader.read_exact(&mut msg_bytes).is_err() {
+                    return Some(Err("GDAL_WORKER_IO: truncated BIN1 ERR payload".into()));
+                }
+                let message = String::from_utf8_lossy(&msg_bytes).into_owned();
+                return Some(Ok(WorkerMessage::BinErr { req_id, message }));
+            }
+            _ => {
+                return Some(Err("GDAL_WORKER_FAILED: unknown BIN1 response status".into()));
+            }
+        }
+    }
+    Some(Ok(WorkerMessage::Json(line)))
+}
+
+fn write_f64_slice_le<W: Write>(writer: &mut W, values: &[f64]) -> std::io::Result<()> {
+    let mut buf = [0u8; 8192];
+    for chunk in values.chunks(1024) {
+        for (i, &v) in chunk.iter().enumerate() {
+            buf[i * 8..(i + 1) * 8].copy_from_slice(&v.to_le_bytes());
+        }
+        writer.write_all(&buf[..chunk.len() * 8])?;
+    }
+    Ok(())
+}
+
+fn write_bin1_request<W: Write>(
+    writer: &mut W,
+    req_id: u64,
+    from_crs: &str,
+    to_crs: &str,
+    xs: &[f64],
+    ys: &[f64],
+) -> Result<(), String> {
+    if xs.len() != ys.len() {
+        return Err("CRS_COORD_INVALID: mismatched X and Y coordinate array lengths".into());
+    }
+    if xs.len() > crate::gdb::BIN1_MAX_COORDS {
+        return Err("CRS_COORD_LIMIT: coordinate count exceeds 2000000".into());
+    }
+    let from_bytes = from_crs.as_bytes();
+    let to_bytes = to_crs.as_bytes();
+    if from_bytes.len() > crate::gdb::BIN1_MAX_CRS_BYTES || to_bytes.len() > crate::gdb::BIN1_MAX_CRS_BYTES {
+        return Err("CRS_INVALID: CRS definition exceeds 64 KiB".into());
+    }
+    for (&x, &y) in xs.iter().zip(ys.iter()) {
+        if !x.is_finite() || !y.is_finite() {
+            return Err("CRS_COORD_INVALID: non-finite XY coordinate".into());
+        }
+    }
+    writeln!(
+        writer,
+        "BIN1 {req_id} {} {} {}",
+        from_bytes.len(),
+        to_bytes.len(),
+        xs.len()
+    )
+    .and_then(|_| writer.write_all(from_bytes))
+    .and_then(|_| writer.write_all(to_bytes))
+    .and_then(|_| write_f64_slice_le(writer, xs))
+    .and_then(|_| write_f64_slice_le(writer, ys))
+    .and_then(|_| writer.flush())
+    .map_err(|_| "GDAL_WORKER_IO: cannot write BIN1 request to GDAL service worker".into())
+}
+
+fn decode_bin1_response(
+    msg: WorkerMessage,
+    expected_req_id: u64,
+    xs: &mut [f64],
+    ys: &mut [f64],
+) -> Result<(), String> {
+    match msg {
+        WorkerMessage::BinOk { req_id, payload } => {
+            if req_id != expected_req_id {
+                return Err("GDAL_WORKER_FAILED: BIN1 response reqId mismatch".into());
+            }
+            let expected_bytes = xs
+                .len()
+                .checked_mul(16)
+                .ok_or("CRS_COORD_LIMIT: coordinate byte length overflow")?;
+            if payload.len() != expected_bytes {
+                return Err("GDAL_WORKER_FAILED: BIN1 payload length mismatch".into());
+            }
+            let split = xs.len() * 8;
+            let (xs_bytes, ys_bytes) = payload.split_at(split);
+            for (xc, yc) in xs_bytes.chunks_exact(8).zip(ys_bytes.chunks_exact(8)) {
+                let x = f64::from_le_bytes([xc[0], xc[1], xc[2], xc[3], xc[4], xc[5], xc[6], xc[7]]);
+                let y = f64::from_le_bytes([yc[0], yc[1], yc[2], yc[3], yc[4], yc[5], yc[6], yc[7]]);
+                if !x.is_finite() || !y.is_finite() {
+                    return Err("GDAL_WORKER_FAILED: BIN1 response contains non-finite coordinate".into());
+                }
+            }
+            for (dst, chunk) in xs.iter_mut().zip(xs_bytes.chunks_exact(8)) {
+                *dst = f64::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7]]);
+            }
+            for (dst, chunk) in ys.iter_mut().zip(ys_bytes.chunks_exact(8)) {
+                *dst = f64::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7]]);
+            }
+            Ok(())
+        }
+        WorkerMessage::BinErr { req_id, message } => {
+            if req_id != expected_req_id {
+                return Err("GDAL_WORKER_FAILED: BIN1 error response reqId mismatch".into());
+            }
+            Err(message)
+        }
+        WorkerMessage::Json(_) => {
+            Err("GDAL_WORKER_FAILED: unexpected JSON response for BIN1 request".into())
+        }
+    }
 }
 
 /// Normalized CRS metadata returned by bundled PROJ 9.8.1 via GDAL OSR.
@@ -105,7 +312,7 @@ struct PersistentWorker {
     runtime_root: PathBuf,
     child: Child,
     stdin: BufWriter<ChildStdin>,
-    responses: mpsc::Receiver<Result<Vec<u8>, String>>,
+    responses: mpsc::Receiver<Result<WorkerMessage, String>>,
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -162,46 +369,9 @@ impl PersistentWorker {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
-            loop {
-                let mut line = Vec::new();
-                let mut overflow = false;
-                loop {
-                    let available = match reader.fill_buf() {
-                        Ok(buf) => buf,
-                        Err(_) => {
-                            let _ = tx.send(Err("GDAL_WORKER_FAILED: cannot read worker output".into()));
-                            return;
-                        }
-                    };
-                    if available.is_empty() {
-                        if !line.is_empty() && !overflow {
-                            let _ = tx.send(Ok(line));
-                        }
-                        return;
-                    }
-                    if let Some(pos) = available.iter().position(|&b| b == b'\n') {
-                        if !overflow && line.len().saturating_add(pos) <= MAX_RESPONSE_BYTES {
-                            line.extend_from_slice(&available[..pos]);
-                        } else {
-                            overflow = true;
-                        }
-                        reader.consume(pos + 1);
-                        break;
-                    }
-                    let len = available.len();
-                    if !overflow && line.len().saturating_add(len) <= MAX_RESPONSE_BYTES {
-                        line.extend_from_slice(available);
-                    } else {
-                        overflow = true;
-                    }
-                    reader.consume(len);
-                }
-                let item = if overflow {
-                    Err("GDB_OUTPUT_LIMIT: result exceeds 100 MiB".into())
-                } else {
-                    Ok(line)
-                };
-                if tx.send(item).is_err() {
+            while let Some(item) = read_worker_message(&mut reader) {
+                let fatal = matches!(&item, Err(err) if should_kill_and_respawn_worker(err));
+                if tx.send(item).is_err() || fatal {
                     return;
                 }
             }
@@ -229,8 +399,8 @@ impl PersistentWorker {
             .write_all(&payload)
             .and_then(|_| self.stdin.flush())
             .map_err(|_| "GDAL_WORKER_IO: cannot write request to GDAL service worker")?;
-        let line = match self.responses.recv_timeout(timeout) {
-            Ok(Ok(bytes)) => bytes,
+        let msg = match self.responses.recv_timeout(timeout) {
+            Ok(Ok(msg)) => msg,
             Ok(Err(err)) => return Err(err),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 return Err("GDAL_TIMEOUT: operation exceeded its time budget".into());
@@ -239,7 +409,35 @@ impl PersistentWorker {
                 return Err("GDAL_WORKER_IO: GDAL service worker exited unexpectedly".into());
             }
         };
-        parse_service_envelope(&line, expected_req_id)
+        match msg {
+            WorkerMessage::Json(line) => parse_service_envelope(&line, expected_req_id),
+            WorkerMessage::BinOk { .. } | WorkerMessage::BinErr { .. } => {
+                Err("GDAL_WORKER_FAILED: unexpected binary frame for JSON request".into())
+            }
+        }
+    }
+
+    fn call_bin1_transform(
+        &mut self,
+        from_crs: &str,
+        to_crs: &str,
+        xs: &mut [f64],
+        ys: &mut [f64],
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let expected_req_id = next_req_id();
+        write_bin1_request(&mut self.stdin, expected_req_id, from_crs, to_crs, xs, ys)?;
+        let msg = match self.responses.recv_timeout(timeout) {
+            Ok(Ok(msg)) => msg,
+            Ok(Err(err)) => return Err(err),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err("CRS_TIMEOUT: coordinate transformation exceeded its time budget".into());
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("GDAL_WORKER_IO: GDAL service worker exited unexpectedly".into());
+            }
+        };
+        decode_bin1_response(msg, expected_req_id, xs, ys)
     }
 
     fn kill(mut self) {
@@ -351,6 +549,95 @@ pub fn identify_crs(runtime_root: &Path, input: &str) -> Result<CrsInfo, String>
         .map_err(|e| format!("CRS_RESPONSE_INVALID: malformed CRS metadata ({e})"))
 }
 
+#[cfg_attr(test, allow(dead_code))]
+fn dispatch_bin1_via_worker(
+    runtime_root: &Path,
+    from_crs: &str,
+    to_crs: &str,
+    xs: &mut [f64],
+    ys: &mut [f64],
+    timeout: Duration,
+) -> Result<(), String> {
+    let mut guard = worker_slot()
+        .lock()
+        .map_err(|_| "GDAL_STATE_UNAVAILABLE: worker lock poisoned")?;
+    for attempt in 0..2 {
+        let needs_spawn = match guard.as_mut() {
+            Some(worker) => !worker.is_alive_for(runtime_root),
+            None => true,
+        };
+        if needs_spawn {
+            if let Some(stale) = guard.take() {
+                stale.kill();
+            }
+            *guard = Some(PersistentWorker::spawn(runtime_root)?);
+        }
+        let result = guard
+            .as_mut()
+            .expect("worker spawned")
+            .call_bin1_transform(from_crs, to_crs, xs, ys, timeout);
+        match result {
+            Ok(()) => return Ok(()),
+            Err(err) if err.starts_with("GDAL_TIMEOUT") || err.starts_with("CRS_TIMEOUT") => {
+                if let Some(hung) = guard.take() {
+                    hung.kill();
+                }
+                return Err(err);
+            }
+            Err(err) if should_kill_and_respawn_worker(&err) => {
+                if let Some(dead) = guard.take() {
+                    dead.kill();
+                }
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err("GDAL_WORKER_FAILED: worker retry exhausted".into())
+}
+
+/// Reproject flat XY coordinate slices in-place using the high-speed `BIN1` binary framing protocol.
+/// Enforces finite coordinates, `<= 2_000_000` positions, `BallparkAllowed=0`, `OnlyBest=true`,
+/// and traditional GIS XY axis order.
+pub fn reproject_xy_in_place(
+    runtime_root: &Path,
+    from_crs: &str,
+    to_crs: &str,
+    xs: &mut [f64],
+    ys: &mut [f64],
+) -> Result<(), String> {
+    #[cfg(not(test))]
+    {
+        dispatch_bin1_via_worker(runtime_root, from_crs, to_crs, xs, ys, CRS_TIMEOUT)
+    }
+    #[cfg(test)]
+    {
+        let req_id = next_req_id();
+        let mut wire_req = Vec::new();
+        write_bin1_request(&mut wire_req, req_id, from_crs, to_crs, xs, ys)?;
+        let mut wire_resp = Vec::new();
+        let exit = crate::gdb::serve_gdal_stream(
+            runtime_root,
+            &mut BufReader::new(&wire_req[..]),
+            &mut wire_resp,
+        );
+        let mut resp_reader = BufReader::new(&wire_resp[..]);
+        let msg = match read_worker_message(&mut resp_reader) {
+            Some(Ok(msg)) => msg,
+            Some(Err(err)) => return Err(err),
+            None => {
+                return Err(format!(
+                    "GDAL_WORKER_IO: empty BIN1 worker response (exit {exit})"
+                ));
+            }
+        };
+        decode_bin1_response(msg, req_id, xs, ys)
+    }
+}
+
 /// Reproject GeoJSON features between arbitrary PROJ-supported horizontal CRS definitions.
 /// Preserves Z elevations untouched, rejects non-finite coordinates and 4D M/ZM positions,
 /// and enforces `BallparkAllowed=0`, `OnlyBest=true`, and traditional GIS XY axis order.
@@ -360,17 +647,10 @@ pub fn reproject_features(
     from_crs: &str,
     to_crs: &str,
 ) -> Result<Vec<Value>, String> {
-    let request = json!({
-        "op": "crs_transform",
-        "fromCrs": from_crs,
-        "toCrs": to_crs,
-        "features": features,
-    });
-    let mut value = dispatch(runtime_root, &request, CRS_TIMEOUT, true)?;
-    match value.get_mut("features").map(Value::take) {
-        Some(Value::Array(items)) => Ok(items),
-        _ => Err("CRS_RESPONSE_INVALID: missing transformed features array".into()),
-    }
+    let mut extracted = crate::gdb_native::extract_features_xy(features)?;
+    reproject_xy_in_place(runtime_root, from_crs, to_crs, &mut extracted.xs, &mut extracted.ys)?;
+    crate::gdb_native::apply_features_xy(&mut extracted.features, &extracted.xs, &extracted.ys)?;
+    Ok(extracted.features)
 }
 
 /// Inspect layers and schema of a read-only `.gdb`, `.gdb.zip`, or `.gpkg` dataset.
@@ -786,5 +1066,229 @@ mod tests {
         assert!(should_kill_and_respawn_worker("GDAL_WORKER_IO: broken pipe"));
         assert!(should_kill_and_respawn_worker("GDAL_WORKER_FAILED: invalid JSON"));
         assert!(!should_kill_and_respawn_worker("CRS_INVALID: unknown authority"));
+    }
+
+    #[test]
+    fn bin1_reproject_100k_vertices_cgcs2000_roundtrip_accuracy_and_speed() {
+        let root = test_runtime_root();
+        const N: usize = 100_000;
+
+        // Warm up GDAL/PROJ cache once so benchmark measures steady-state BIN1 framing + PROJ speed
+        let mut warm_x = [111.28647_f64];
+        let mut warm_y = [30.69196_f64];
+        reproject_xy_in_place(&root, "EPSG:4326", "EPSG:4525", &mut warm_x, &mut warm_y)
+            .expect("warmup forward");
+        reproject_xy_in_place(&root, "EPSG:4525", "EPSG:4326", &mut warm_x, &mut warm_y)
+            .expect("warmup inverse");
+
+        // Build 100,000 coordinates inside CGCS2000 zone 37 (Yichang/Hubei: 110.5..111.5E, 30.2..31.2N)
+        let orig_xs: Vec<f64> = (0..N).map(|i| 110.5 + (i % 1000) as f64 * 0.001).collect();
+        let orig_ys: Vec<f64> = (0..N).map(|i| 30.2 + (i / 1000) as f64 * 0.01).collect();
+        let mut xs = orig_xs.clone();
+        let mut ys = orig_ys.clone();
+
+        let started = std::time::Instant::now();
+        reproject_xy_in_place(&root, "EPSG:4326", "EPSG:4525", &mut xs, &mut ys)
+            .expect("BIN1 forward 100k EPSG:4326 -> EPSG:4525");
+        let projected_xs = xs.clone();
+        let projected_ys = ys.clone();
+        reproject_xy_in_place(&root, "EPSG:4525", "EPSG:4326", &mut xs, &mut ys)
+            .expect("BIN1 inverse 100k EPSG:4525 -> EPSG:4326");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "100k-vertex BIN1 roundtrip must complete sub-second, took {:?}",
+            elapsed
+        );
+
+        // Verify < 1 mm geographic roundtrip accuracy (~9e-9 deg at 30.7N) and < 1 mm projected accuracy
+        let mut max_deg_err = 0.0_f64;
+        for i in 0..N {
+            max_deg_err = max_deg_err
+                .max((xs[i] - orig_xs[i]).abs())
+                .max((ys[i] - orig_ys[i]).abs());
+        }
+        assert!(
+            max_deg_err < 1e-8,
+            "100k-vertex geographic roundtrip error exceeded 1 mm tolerance: {max_deg_err}"
+        );
+
+        // Project back once more to verify projected-meter error < 1 mm (0.001 m)
+        reproject_xy_in_place(&root, "EPSG:4326", "EPSG:4525", &mut xs, &mut ys)
+            .expect("BIN1 re-forward 100k");
+        let mut max_meter_err = 0.0_f64;
+        for i in 0..N {
+            max_meter_err = max_meter_err
+                .max((xs[i] - projected_xs[i]).abs())
+                .max((ys[i] - projected_ys[i]).abs());
+        }
+        assert!(
+            max_meter_err < 0.001,
+            "100k-vertex projected roundtrip error exceeded 1 mm: {max_meter_err} m"
+        );
+
+        // Also verify reproject_features on a 100,000-vertex 3D LineString preserves Z and properties
+        let coords: Vec<Value> = (0..N)
+            .map(|i| json!([orig_xs[i], orig_ys[i], (i % 500) as f64 * 0.25]))
+            .collect();
+        let features = vec![json!({
+            "type": "Feature",
+            "id": "mega-line",
+            "geometry": { "type": "LineString", "coordinates": coords },
+            "properties": { "name": "100k-vertices", "count": N }
+        })];
+        let feat_started = std::time::Instant::now();
+        let feat_proj = reproject_features(&root, &features, "EPSG:4326", "EPSG:4525")
+            .expect("reproject_features 100k forward");
+        let feat_rt = reproject_features(&root, &feat_proj, "EPSG:4525", "EPSG:4326")
+            .expect("reproject_features 100k inverse");
+        assert!(
+            feat_started.elapsed() < Duration::from_secs(2),
+            "100k-vertex reproject_features roundtrip took {:?}",
+            feat_started.elapsed()
+        );
+        assert_eq!(feat_rt[0]["id"], "mega-line");
+        assert_eq!(feat_rt[0]["properties"]["name"], "100k-vertices");
+        let rt_coords = feat_rt[0]["geometry"]["coordinates"].as_array().unwrap();
+        assert_eq!(rt_coords.len(), N);
+        assert!((rt_coords[54321][0].as_f64().unwrap() - orig_xs[54321]).abs() < 1e-8);
+        assert!((rt_coords[54321][1].as_f64().unwrap() - orig_ys[54321]).abs() < 1e-8);
+        assert_eq!(rt_coords[54321][2].as_f64().unwrap(), (54321 % 500) as f64 * 0.25);
+    }
+
+    #[test]
+    fn bin1_framing_mixed_stream_errors_and_req_id_mismatch() {
+        let root = test_runtime_root();
+
+        // 1. Mixed stream: NDJSON -> BIN1 OK -> BIN1 ERR (invalid CRS) -> BIN1 OK -> NDJSON
+        let mut wire_in = Vec::new();
+        let id1 = 101u64;
+        let id2 = 102u64;
+        let id3 = 103u64;
+        let id4 = 104u64;
+        let id5 = 105u64;
+
+        writeln!(
+            wire_in,
+            "{}",
+            json!({"reqId": id1, "op": "crs_identify", "crs": "EPSG:4525"})
+        )
+        .unwrap();
+        write_bin1_request(&mut wire_in, id2, "EPSG:4326", "EPSG:4525", &[111.28647], &[30.69196])
+            .unwrap();
+        write_bin1_request(&mut wire_in, id3, "NOT_A_REAL_CRS", "EPSG:4525", &[111.0], &[30.0])
+            .unwrap();
+        write_bin1_request(&mut wire_in, id4, "EPSG:4326", "EPSG:3857", &[114.3055, 121.4737], &[30.5928, 31.2304])
+            .unwrap();
+        writeln!(
+            wire_in,
+            "{}",
+            json!({"reqId": id5, "op": "crs_identify", "crs": "EPSG:4326"})
+        )
+        .unwrap();
+
+        let mut wire_out = Vec::new();
+        let exit = crate::gdb::serve_gdal_stream(
+            &root,
+            &mut BufReader::new(&wire_in[..]),
+            &mut wire_out,
+        );
+        assert_eq!(exit, 0, "mixed NDJSON + BIN1 stream should exit cleanly");
+
+        let mut resp_reader = BufReader::new(&wire_out[..]);
+
+        // Frame 1: NDJSON response
+        let m1 = read_worker_message(&mut resp_reader).unwrap().unwrap();
+        match m1 {
+            WorkerMessage::Json(line) => {
+                let v = parse_service_envelope(&line, id1).unwrap();
+                assert_eq!(v["authority"], "EPSG:4525");
+            }
+            other => panic!("expected Json frame, got {other:?}"),
+        }
+
+        // Frame 2: BIN1 OK response
+        let m2 = read_worker_message(&mut resp_reader).unwrap().unwrap();
+        let mut xs2 = [0.0_f64];
+        let mut ys2 = [0.0_f64];
+        decode_bin1_response(m2, id2, &mut xs2, &mut ys2).unwrap();
+        assert!((37_500_000.0..37_600_000.0).contains(&xs2[0]));
+        assert!((3_350_000.0..3_450_000.0).contains(&ys2[0]));
+
+        // Frame 3: BIN1 ERR response (invalid CRS does NOT break stream framing)
+        let m3 = read_worker_message(&mut resp_reader).unwrap().unwrap();
+        let err3 = decode_bin1_response(m3, id3, &mut [0.0], &mut [0.0]).unwrap_err();
+        assert!(err3.starts_with("CRS_INVALID:"), "got: {err3}");
+        assert!(!should_kill_and_respawn_worker(&err3));
+
+        // Frame 4: BIN1 OK response after ERR proves stream stayed synchronized
+        let m4 = read_worker_message(&mut resp_reader).unwrap().unwrap();
+        let mut xs4 = [0.0_f64; 2];
+        let mut ys4 = [0.0_f64; 2];
+        decode_bin1_response(m4, id4, &mut xs4, &mut ys4).unwrap();
+        assert!(xs4[0] > 12_000_000.0 && xs4[1] > 13_000_000.0);
+
+        // Frame 5: NDJSON response after BIN1 OK
+        let m5 = read_worker_message(&mut resp_reader).unwrap().unwrap();
+        match m5 {
+            WorkerMessage::Json(line) => {
+                let v = parse_service_envelope(&line, id5).unwrap();
+                assert_eq!(v["authority"], "EPSG:4326");
+            }
+            other => panic!("expected Json frame, got {other:?}"),
+        }
+        assert!(read_worker_message(&mut resp_reader).is_none());
+
+        // 2. Verify req_id mismatch detection on both BinOk and BinErr triggers fatal kill+respawn
+        let mut dummy_x = [1.0];
+        let mut dummy_y = [2.0];
+        let ok_mismatch = decode_bin1_response(
+            WorkerMessage::BinOk { req_id: 999, payload: vec![0u8; 16] },
+            1000,
+            &mut dummy_x,
+            &mut dummy_y,
+        )
+        .unwrap_err();
+        assert!(ok_mismatch.starts_with("GDAL_WORKER_FAILED:"));
+        assert!(should_kill_and_respawn_worker(&ok_mismatch));
+        assert_eq!(dummy_x, [1.0], "input slices must remain untouched on mismatch");
+        assert_eq!(dummy_y, [2.0], "input slices must remain untouched on mismatch");
+
+        let err_mismatch = decode_bin1_response(
+            WorkerMessage::BinErr { req_id: 999, message: "CRS_INVALID: bad".into() },
+            1000,
+            &mut dummy_x,
+            &mut dummy_y,
+        )
+        .unwrap_err();
+        assert!(err_mismatch.starts_with("GDAL_WORKER_FAILED:"));
+        assert!(should_kill_and_respawn_worker(&err_mismatch));
+
+        let json_for_bin = decode_bin1_response(
+            WorkerMessage::Json(b"{\"ok\":true}".to_vec()),
+            1000,
+            &mut dummy_x,
+            &mut dummy_y,
+        )
+        .unwrap_err();
+        assert!(json_for_bin.starts_with("GDAL_WORKER_FAILED:"));
+        assert!(should_kill_and_respawn_worker(&json_for_bin));
+
+        // 3. Verify invalid inputs (NaN, mismatched slice len, invalid CRS, empty features w/ invalid CRS)
+        let mut nan_x = [f64::NAN];
+        let mut ok_y = [30.0];
+        let nan_err = reproject_xy_in_place(&root, "EPSG:4326", "EPSG:4525", &mut nan_x, &mut ok_y)
+            .unwrap_err();
+        assert!(nan_err.starts_with("CRS_COORD_INVALID:"), "got: {nan_err}");
+
+        let mut short_x = [111.0];
+        let mut long_y = [30.0, 31.0];
+        let len_err = reproject_xy_in_place(&root, "EPSG:4326", "EPSG:4525", &mut short_x, &mut long_y)
+            .unwrap_err();
+        assert!(len_err.starts_with("CRS_COORD_INVALID:"), "got: {len_err}");
+
+        let bad_crs_err = reproject_features(&root, &[], "NOT_A_CRS", "EPSG:4326").unwrap_err();
+        assert!(bad_crs_err.starts_with("CRS_INVALID:"), "got: {bad_crs_err}");
     }
 }

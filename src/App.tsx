@@ -10,7 +10,17 @@ import { layerSource } from "./layerSource";
 const GdbPanel = lazy(() => import("./GdbPanel"));
 import { isGdbLayer, assertWritableLayer } from "./gdb";
 import { sameFeatures } from "./featureEquality";
-import { createRecoveryWriter, writeRecoveryJournal, recoveryJournalText } from "./recoveryWriter";
+import {
+  applyRecoveryWalEntries,
+  createRecoveryWriter,
+  diffLayersForRecoveryWal,
+  extractRecoveryRevisionFast,
+  extractSnapshotMetadataForWal,
+  peekRecoveryRevision,
+  recoveryJournalText,
+  writeRecoveryJournal,
+  type WalEntry,
+} from "./recoveryWriter";
 import type { TextContent } from "./textContent";
 import { useAttributeSearch } from "./useAttributeSearch";
 import { MAX_FILE_BYTES } from "./fileLimits";
@@ -1196,7 +1206,12 @@ export default function App() {
       layers: layerSummaries,
     };
   }, [layers, activeId, selectedId, analysisFocus, bounds]);
-  useMcpSync(layers, activeId, recoveryReady, setError);
+  const { waitForSync: waitForMcpSync, isSynced: isMcpSynced } = useMcpSync(
+    layers,
+    activeId,
+    recoveryReady,
+    setError,
+  );
   const pendingAnalysis = useRef<AnalysisLayer[]>([]);
   const analysisInFlight = useRef<Promise<void> | null>(null);
   const dismissedPublications = useRef(new Set<string>());
@@ -1487,6 +1502,8 @@ export default function App() {
     openModal(engine === "mysql" ? "mysql-manager" : "postgis-manager");
   }
   function writeSnapshot(documents: DocumentLayer[], omitEditSession = false) {
+    clearTimeout(recoveryTimer.current);
+    recoveryTimer.current = undefined;
     if (
       !omitEditSession &&
       sessionRef.current?.selectedId &&
@@ -1502,17 +1519,45 @@ export default function App() {
       currentTree.current,
       omitEditSession ? undefined : sessionRef.current,
     );
+    const rev = peekRecoveryRevision(content);
+    recoverySnapshotRev.current = rev ?? recoverySnapshotRev.current + 1;
+    walBaseline.current = omitEditSession
+      ? null
+      : {
+          layers: documents,
+          tree: currentTree.current,
+          editingLayerId: editingLayerIdRef.current,
+          editingSnapping: editingSnappingRef.current,
+          drawDraft: drawDraftRef.current,
+          cellDraft: cellDraftRef.current,
+          panelDraftKind: panelDraftKindRef.current,
+          panelDraftFeatureId: panelDraftFeatureIdRef.current,
+          panelDraftText: panelDraftTextRef.current,
+        };
+    const seqAtCapture = walSeq.current;
     // 小快照日志覆盖原生写入前的强退窗口；大快照只走原生二进制备份。
     writeRecoveryJournal(content, undefined, documents);
-    return persistSnapshot(content, true);
+    return persistSnapshot(content, true, seqAtCapture);
   }
-  function persistSnapshot(content: TextContent, barrier = false) {
+  function persistSnapshot(
+    content: TextContent,
+    barrier = false,
+    seqAtCapture?: number,
+  ) {
     return snapshotWriter.current(content, barrier).then((persisted) => {
       try {
         if (localStorage.getItem("zgis.editRecovery") === recoveryJournalText(persisted))
           localStorage.removeItem("zgis.editRecovery");
       } catch {
         /* Native snapshot is durable. */
+      }
+      if (
+        seqAtCapture !== undefined &&
+        walSeq.current !== seqAtCapture &&
+        !exitPending.current
+      ) {
+        if (busyRef.current) recoveryPending.current = true;
+        else scheduleRecoverySnapshot(150);
       }
     });
   }
@@ -1568,7 +1613,7 @@ export default function App() {
     let disposed = false;
     api
       .recover()
-      .then((raw) => {
+      .then(async (raw) => {
         if (disposed) return;
         raw = selectRecoverySnapshot(raw, null);
         try {
@@ -1581,12 +1626,78 @@ export default function App() {
         }
         if (raw) {
           const restored = restoreWorkspace(raw);
+          let restoredLayers = restored.layers;
+          let restoredSession = restored.session;
+          let walEntries: WalEntry[] = [];
+          try {
+            walEntries = await api.recoveryWalRead();
+          } catch {
+            /* WAL unavailable; preserve base recovery snapshot. */
+          }
+          if (disposed) return;
+          let snapshotRev = extractRecoveryRevisionFast(raw);
+          let replayedWal = false;
+          if (walEntries.length > 0 && restoredLayers.length > 0) {
+            const meta = extractSnapshotMetadataForWal(raw, restoredLayers);
+            snapshotRev = meta.snapshotRevision;
+            const nextLayers = applyRecoveryWalEntries(
+              restoredLayers,
+              walEntries,
+              snapshotRev,
+              meta.layerIdRemap,
+            );
+            if (nextLayers !== restoredLayers) {
+              restoredLayers = nextLayers;
+              replayedWal = true;
+              if (restoredSession) {
+                const sessionLayer = restoredLayers.find(
+                  (item) => item.id === restoredSession!.layerId,
+                );
+                if (!sessionLayer) {
+                  restoredSession = undefined;
+                } else {
+                  const hasFeature = (id?: string) =>
+                    Boolean(id && sessionLayer.features.some((f) => f.id === id));
+                  restoredSession = {
+                    ...restoredSession,
+                    selectedId: hasFeature(restoredSession.selectedId)
+                      ? restoredSession.selectedId
+                      : undefined,
+                    cellDraft:
+                      restoredSession.cellDraft &&
+                      hasFeature(restoredSession.cellDraft.featureId)
+                        ? restoredSession.cellDraft
+                        : undefined,
+                    panelDraft:
+                      restoredSession.panelDraft &&
+                      hasFeature(restoredSession.panelDraft.featureId)
+                        ? restoredSession.panelDraft
+                        : undefined,
+                  };
+                }
+              }
+            }
+          }
+          recoverySnapshotRev.current = snapshotRev;
+          if (!replayedWal && !restoredSession) {
+            walBaseline.current = {
+              layers: restoredLayers,
+              tree: restored.tree,
+              editingLayerId: undefined,
+              editingSnapping: false,
+              drawDraft: null,
+              cellDraft: null,
+              panelDraftKind: null,
+              panelDraftFeatureId: undefined,
+              panelDraftText: undefined,
+            };
+          }
           setTree(restored.tree);
-          if (restored.layers.length) {
-            addLayers(restored.layers);
-            restoringSession.current = restored.session;
-            if (restored.session) setActiveId(restored.session.layerId);
-            setStatus(`已恢复 ${restored.layers.length} 个本地副本`);
+          if (restoredLayers.length) {
+            addLayers(restoredLayers);
+            restoringSession.current = restoredSession;
+            if (restoredSession) setActiveId(restoredSession.layerId);
+            setStatus(`已恢复 ${restoredLayers.length} 个本地副本`);
           }
         }
       })
@@ -1655,32 +1766,20 @@ export default function App() {
   const recoveryTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
   );
-  const scheduleRecoverySnapshot = useCallback(() => {
-    clearTimeout(recoveryTimer.current);
-    recoveryTimer.current = setTimeout(() => {
-      recoveryTimer.current = undefined;
-      if (exitPending.current || busyRef.current) {
-        if (!exitPending.current) recoveryPending.current = true;
-        return;
-      }
-      recoveryPending.current = false;
-      let content: TextContent;
-      try {
-        content = snapshotWorkspaceContent(
-          currentLayers.current,
-          currentTree.current,
-          sessionRef.current,
-        );
-        writeRecoveryJournal(content, undefined, currentLayers.current);
-      } catch (reason) {
-        setError("恢复副本保存失败：" + errorText(reason));
-        return;
-      }
-      // debounce 后才准备安全元数据；传输队列只保留源引用，不保留完整正文。
-      void persistSnapshot(content).catch(() => setStatus("恢复副本保存失败"));
-    }, 150);
-  }, []);
-  useEffect(() => () => clearTimeout(recoveryTimer.current), []);
+  const recoverySnapshotRev = useRef(0);
+  const walSeq = useRef(0);
+  const walQueue = useRef<Promise<unknown>>(Promise.resolve());
+  const walBaseline = useRef<{
+    layers: DocumentLayer[];
+    tree: LayerTreeNode[];
+    editingLayerId: string | undefined;
+    editingSnapping: boolean;
+    drawDraft: DrawDraft | null;
+    cellDraft: typeof cellDraft;
+    panelDraftKind: "json" | "wkt" | null;
+    panelDraftFeatureId: string | undefined;
+    panelDraftText: string | undefined;
+  } | null>(null);
   // 仅在持久化数据或编辑草稿变化时触发全量恢复快照；纯 UI 选中/工具/普通弹窗切换不重写 50 MB 副本。
   const editingSnapping = editingLayerId ? snapping : false;
   const panelDraftKind =
@@ -1696,6 +1795,60 @@ export default function App() {
       ? propertyText
       : wktText
     : undefined;
+  const editingSnappingRef = useRef(editingSnapping);
+  editingSnappingRef.current = editingSnapping;
+  const drawDraftRef = useRef(drawDraft);
+  drawDraftRef.current = drawDraft;
+  const cellDraftRef = useRef(cellDraft);
+  cellDraftRef.current = cellDraft;
+  const panelDraftKindRef = useRef(panelDraftKind);
+  panelDraftKindRef.current = panelDraftKind;
+  const panelDraftFeatureIdRef = useRef(panelDraftFeatureId);
+  panelDraftFeatureIdRef.current = panelDraftFeatureId;
+  const panelDraftTextRef = useRef(panelDraftText);
+  panelDraftTextRef.current = panelDraftText;
+  const scheduleRecoverySnapshot = useCallback((delayMs = 150) => {
+    clearTimeout(recoveryTimer.current);
+    recoveryTimer.current = setTimeout(() => {
+      recoveryTimer.current = undefined;
+      if (exitPending.current || busyRef.current) {
+        if (!exitPending.current) recoveryPending.current = true;
+        return;
+      }
+      recoveryPending.current = false;
+      let content: TextContent;
+      const seqAtCapture = walSeq.current;
+      try {
+        content = snapshotWorkspaceContent(
+          currentLayers.current,
+          currentTree.current,
+          sessionRef.current,
+        );
+        const rev = peekRecoveryRevision(content);
+        recoverySnapshotRev.current = rev ?? recoverySnapshotRev.current + 1;
+        walBaseline.current = {
+          layers: currentLayers.current,
+          tree: currentTree.current,
+          editingLayerId: editingLayerIdRef.current,
+          editingSnapping: editingSnappingRef.current,
+          drawDraft: drawDraftRef.current,
+          cellDraft: cellDraftRef.current,
+          panelDraftKind: panelDraftKindRef.current,
+          panelDraftFeatureId: panelDraftFeatureIdRef.current,
+          panelDraftText: panelDraftTextRef.current,
+        };
+        writeRecoveryJournal(content, undefined, currentLayers.current);
+      } catch (reason) {
+        setError("恢复副本保存失败：" + errorText(reason));
+        return;
+      }
+      // debounce 后才准备安全元数据；传输队列只保留源引用，不保留完整正文。
+      void persistSnapshot(content, false, seqAtCapture).catch(() =>
+        setStatus("恢复副本保存失败"),
+      );
+    }, delayMs);
+  }, []);
+  useEffect(() => () => clearTimeout(recoveryTimer.current), []);
   useEffect(() => {
     if (
       !desktop ||
@@ -1710,7 +1863,65 @@ export default function App() {
       clearTimeout(recoveryTimer.current);
       return;
     }
-    scheduleRecoverySnapshot();
+    const currentDurable = {
+      layers,
+      tree,
+      editingLayerId,
+      editingSnapping,
+      drawDraft,
+      cellDraft,
+      panelDraftKind,
+      panelDraftFeatureId,
+      panelDraftText,
+    };
+    const prevDurable = walBaseline.current;
+    if (
+      prevDurable &&
+      prevDurable.tree === tree &&
+      prevDurable.editingLayerId === editingLayerId &&
+      prevDurable.editingSnapping === editingSnapping &&
+      prevDurable.drawDraft === drawDraft &&
+      prevDurable.cellDraft === cellDraft &&
+      prevDurable.panelDraftKind === panelDraftKind &&
+      prevDurable.panelDraftFeatureId === panelDraftFeatureId &&
+      prevDurable.panelDraftText === panelDraftText
+    ) {
+      if (
+        prevDurable.layers === layers ||
+        (prevDurable.layers.length === layers.length &&
+          prevDurable.layers.every((layer, index) => layer === layers[index]))
+      ) {
+        return;
+      }
+      let totalFeatures = 0;
+      for (const layer of layers) totalFeatures += layer.features.length;
+      if (totalFeatures >= 2000) {
+        const walOp = diffLayersForRecoveryWal(prevDurable.layers, layers, 64);
+        if (walOp) {
+          walBaseline.current = currentDurable;
+          const rev = recoverySnapshotRev.current + 1;
+          walSeq.current += 1;
+          walQueue.current = walQueue.current
+            .catch(() => {})
+            .then(async () => {
+              const ok = await api.recoveryWalAppend(rev, walOp);
+              if (!ok) {
+                if (!exitPending.current && !busyRef.current)
+                  scheduleRecoverySnapshot(150);
+                else if (!exitPending.current) recoveryPending.current = true;
+              }
+            })
+            .catch(() => {
+              if (!exitPending.current && !busyRef.current)
+                scheduleRecoverySnapshot(150);
+              else if (!exitPending.current) recoveryPending.current = true;
+            });
+          scheduleRecoverySnapshot(10_000);
+          return;
+        }
+      }
+    }
+    scheduleRecoverySnapshot(150);
   }, [
     layers,
     tree,
@@ -1873,13 +2084,48 @@ export default function App() {
     const start = performance.now();
     setStatus(`正在运行${definition.label}…`);
     try {
-      const raw = await api.runAnalysis(
-        request.operation,
-        request.parameters,
-        input,
-        target?.features,
-        jobId,
-      );
+      const useHandle =
+        desktop && !request.selectedOnly && input === source.features;
+      let raw: unknown;
+      if (useHandle) {
+        await waitForMcpSync();
+        if (isMcpSynced()) {
+          try {
+            raw = await api.runAnalysisById(
+              request.operation,
+              request.parameters,
+              source.id,
+              target?.id,
+              jobId,
+            );
+          } catch (reason) {
+            if (!errorText(reason).includes("LAYER_NOT_SYNCED")) throw reason;
+            raw = await api.runAnalysis(
+              request.operation,
+              request.parameters,
+              input,
+              target?.features,
+              jobId,
+            );
+          }
+        } else {
+          raw = await api.runAnalysis(
+            request.operation,
+            request.parameters,
+            input,
+            target?.features,
+            jobId,
+          );
+        }
+      } else {
+        raw = await api.runAnalysis(
+          request.operation,
+          request.parameters,
+          input,
+          target?.features,
+          jobId,
+        );
+      }
       if (!raw || typeof raw !== "object" || Array.isArray(raw))
         throw new Error("分析结果结构无效");
       const result = raw as Record<string, unknown>;

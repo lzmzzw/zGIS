@@ -785,9 +785,648 @@ impl CompiledExpression {
     }
 
     pub fn eval(&self, ctx: &EvalContext<'_>) -> Result<Value, String> {
+        self.eval_value(ctx)?.into_json()
+    }
+
+    pub fn eval_value(&self, ctx: &EvalContext<'_>) -> Result<ExprValue, String> {
         crate::checkpoint()?;
-        let val = eval_expr(&self.root, ctx)?;
-        val.into_json()
+        eval_expr(&self.root, ctx)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Instr {
+    PushConst(u16),
+    PushEmptyString,
+    LoadField(u16),
+    LoadBuiltin(BuiltinVar),
+    Unary(UnaryOp),
+    Binary(BinaryOp),
+    ToCondBool,
+    Jump(u16),
+    JumpIfFalse(u16),
+    JumpIfFalseAndPushFalse(u16),
+    JumpIfTrueAndPushTrue(u16),
+    JumpIfNotNullKeep(u16),
+    CheckNumberOrJumpNull(u16),
+    CheckStringOrJumpNull(u16),
+    CheckString,
+    CheckSubstrStart,
+    Round1,
+    Round2,
+    Abs,
+    Floor,
+    Ceil,
+    MinAccum,
+    MaxAccum,
+    ConcatAccum,
+    Lower,
+    Upper,
+    Trim,
+    Len,
+    Substr2,
+    Substr3,
+    Replace3,
+    ToNumber,
+    ToString,
+}
+
+/// 扁平字节码栈机表达式：一次编译 AST 为紧凑 `Vec<Instr>`，逐要素求值零递归枚举跳转。
+#[derive(Clone, Debug)]
+pub struct CompiledExpr {
+    code: Vec<Instr>,
+    consts: Vec<ExprValue>,
+    fields: Vec<String>,
+}
+
+struct Compiler {
+    code: Vec<Instr>,
+    consts: Vec<ExprValue>,
+    fields: Vec<String>,
+}
+
+impl Compiler {
+    fn new() -> Self {
+        Self {
+            code: Vec::new(),
+            consts: Vec::new(),
+            fields: Vec::new(),
+        }
+    }
+
+    fn push_const(&mut self, value: ExprValue) -> Result<u16, String> {
+        let idx = u16::try_from(self.consts.len()).map_err(|_| "表达式节点数超过上限 128")?;
+        self.consts.push(value);
+        Ok(idx)
+    }
+
+    fn intern_field(&mut self, name: &str) -> Result<u16, String> {
+        if let Some(pos) = self.fields.iter().position(|f| f == name) {
+            return Ok(pos as u16);
+        }
+        let idx = u16::try_from(self.fields.len()).map_err(|_| "表达式节点数超过上限 128")?;
+        self.fields.push(name.to_owned());
+        Ok(idx)
+    }
+
+    fn emit(&mut self, instr: Instr) -> usize {
+        let pos = self.code.len();
+        self.code.push(instr);
+        pos
+    }
+
+    fn patch_target(&mut self, pos: usize) -> Result<(), String> {
+        let target = u16::try_from(self.code.len()).map_err(|_| "表达式节点数超过上限 128")?;
+        match &mut self.code[pos] {
+            Instr::Jump(t)
+            | Instr::JumpIfFalse(t)
+            | Instr::JumpIfFalseAndPushFalse(t)
+            | Instr::JumpIfTrueAndPushTrue(t)
+            | Instr::JumpIfNotNullKeep(t)
+            | Instr::CheckNumberOrJumpNull(t)
+            | Instr::CheckStringOrJumpNull(t) => *t = target,
+            _ => unreachable!("non-jump instruction patched"),
+        }
+        Ok(())
+    }
+
+    fn compile_expr(&mut self, expr: &Expr) -> Result<(), String> {
+        match expr {
+            Expr::Literal(v) => {
+                let idx = self.push_const(v.clone())?;
+                self.emit(Instr::PushConst(idx));
+            }
+            Expr::Field(name) => {
+                let idx = self.intern_field(name)?;
+                self.emit(Instr::LoadField(idx));
+            }
+            Expr::Builtin(var) => {
+                self.emit(Instr::LoadBuiltin(*var));
+            }
+            Expr::Unary { op, expr } => {
+                self.compile_expr(expr)?;
+                self.emit(Instr::Unary(*op));
+            }
+            Expr::Binary { op, left, right } => match op {
+                BinaryOp::And => {
+                    self.compile_expr(left)?;
+                    let jump_pos = self.emit(Instr::JumpIfFalseAndPushFalse(0));
+                    self.compile_expr(right)?;
+                    self.emit(Instr::ToCondBool);
+                    self.patch_target(jump_pos)?;
+                }
+                BinaryOp::Or => {
+                    self.compile_expr(left)?;
+                    let jump_pos = self.emit(Instr::JumpIfTrueAndPushTrue(0));
+                    self.compile_expr(right)?;
+                    self.emit(Instr::ToCondBool);
+                    self.patch_target(jump_pos)?;
+                }
+                other => {
+                    self.compile_expr(left)?;
+                    self.compile_expr(right)?;
+                    self.emit(Instr::Binary(*other));
+                }
+            },
+            Expr::Call { func, args } => match func {
+                Func::If => {
+                    self.compile_expr(&args[0])?;
+                    let else_jump = self.emit(Instr::JumpIfFalse(0));
+                    self.compile_expr(&args[1])?;
+                    let end_jump = self.emit(Instr::Jump(0));
+                    self.patch_target(else_jump)?;
+                    self.compile_expr(&args[2])?;
+                    self.patch_target(end_jump)?;
+                }
+                Func::Coalesce => {
+                    let mut end_jumps = Vec::with_capacity(args.len().saturating_sub(1));
+                    for arg in &args[..args.len() - 1] {
+                        self.compile_expr(arg)?;
+                        end_jumps.push(self.emit(Instr::JumpIfNotNullKeep(0)));
+                    }
+                    self.compile_expr(&args[args.len() - 1])?;
+                    for jp in end_jumps {
+                        self.patch_target(jp)?;
+                    }
+                }
+                Func::Round => {
+                    self.compile_expr(&args[0])?;
+                    if args.len() == 2 {
+                        let null_jump = self.emit(Instr::CheckNumberOrJumpNull(0));
+                        self.compile_expr(&args[1])?;
+                        self.emit(Instr::Round2);
+                        self.patch_target(null_jump)?;
+                    } else {
+                        self.emit(Instr::Round1);
+                    }
+                }
+                Func::Abs => {
+                    self.compile_expr(&args[0])?;
+                    self.emit(Instr::Abs);
+                }
+                Func::Floor => {
+                    self.compile_expr(&args[0])?;
+                    self.emit(Instr::Floor);
+                }
+                Func::Ceil => {
+                    self.compile_expr(&args[0])?;
+                    self.emit(Instr::Ceil);
+                }
+                Func::Min | Func::Max => {
+                    let null_idx = self.push_const(ExprValue::Null)?;
+                    self.emit(Instr::PushConst(null_idx));
+                    let accum = if matches!(func, Func::Min) {
+                        Instr::MinAccum
+                    } else {
+                        Instr::MaxAccum
+                    };
+                    for arg in args {
+                        self.compile_expr(arg)?;
+                        self.emit(accum);
+                    }
+                }
+                Func::Concat => {
+                    self.emit(Instr::PushEmptyString);
+                    for arg in args {
+                        self.compile_expr(arg)?;
+                        self.emit(Instr::ConcatAccum);
+                    }
+                }
+                Func::Lower => {
+                    self.compile_expr(&args[0])?;
+                    self.emit(Instr::Lower);
+                }
+                Func::Upper => {
+                    self.compile_expr(&args[0])?;
+                    self.emit(Instr::Upper);
+                }
+                Func::Trim => {
+                    self.compile_expr(&args[0])?;
+                    self.emit(Instr::Trim);
+                }
+                Func::Len => {
+                    self.compile_expr(&args[0])?;
+                    self.emit(Instr::Len);
+                }
+                Func::Substr => {
+                    self.compile_expr(&args[0])?;
+                    let null_jump = self.emit(Instr::CheckStringOrJumpNull(0));
+                    self.compile_expr(&args[1])?;
+                    if args.len() == 3 {
+                        self.emit(Instr::CheckSubstrStart);
+                        self.compile_expr(&args[2])?;
+                        self.emit(Instr::Substr3);
+                    } else {
+                        self.emit(Instr::Substr2);
+                    }
+                    self.patch_target(null_jump)?;
+                }
+                Func::Replace => {
+                    self.compile_expr(&args[0])?;
+                    let null_jump = self.emit(Instr::CheckStringOrJumpNull(0));
+                    self.compile_expr(&args[1])?;
+                    self.emit(Instr::CheckString);
+                    self.compile_expr(&args[2])?;
+                    self.emit(Instr::Replace3);
+                    self.patch_target(null_jump)?;
+                }
+                Func::ToNumber => {
+                    self.compile_expr(&args[0])?;
+                    self.emit(Instr::ToNumber);
+                }
+                Func::ToString => {
+                    self.compile_expr(&args[0])?;
+                    self.emit(Instr::ToString);
+                }
+            },
+        }
+        Ok(())
+    }
+}
+
+impl CompiledExpr {
+    /// 解析并编译表达式源码为扁平字节码指令序列。
+    pub fn compile(source: &str) -> Result<Self, String> {
+        let parsed = CompiledExpression::parse(source)?;
+        let mut compiler = Compiler::new();
+        compiler.compile_expr(&parsed.root)?;
+        Ok(Self {
+            code: compiler.code,
+            consts: compiler.consts,
+            fields: compiler.fields,
+        })
+    }
+
+    /// 在给定要素上下文中执行栈机字节码，返回 `ExprValue`。
+    pub fn eval(&self, ctx: &EvalContext<'_>) -> Result<ExprValue, String> {
+        crate::checkpoint()?;
+        let mut stack: Vec<ExprValue> = Vec::with_capacity(16);
+        let mut ip = 0usize;
+        let len = self.code.len();
+
+        while ip < len {
+            let instr = self.code[ip];
+            ip += 1;
+            match instr {
+                Instr::PushConst(idx) => {
+                    stack.push(self.consts[idx as usize].clone());
+                }
+                Instr::PushEmptyString => {
+                    stack.push(ExprValue::String(String::new()));
+                }
+                Instr::LoadField(idx) => {
+                    let name = &self.fields[idx as usize];
+                    let val = match ctx
+                        .feature
+                        .get("properties")
+                        .and_then(Value::as_object)
+                        .and_then(|props| props.get(name))
+                    {
+                        Some(v) => ExprValue::from_json(v)?,
+                        None => ExprValue::Null,
+                    };
+                    stack.push(val);
+                }
+                Instr::LoadBuiltin(var) => {
+                    stack.push(eval_builtin(var, ctx)?);
+                }
+                Instr::Unary(op) => {
+                    let v = stack.pop().ok_or("表达式语法无效")?;
+                    let out = match op {
+                        UnaryOp::Neg => match v {
+                            ExprValue::Null => ExprValue::Null,
+                            ExprValue::Number(n) => {
+                                let neg = -n;
+                                if !neg.is_finite() {
+                                    return Err("算术计算结果溢出".into());
+                                }
+                                ExprValue::Number(neg)
+                            }
+                            _ => return Err("算术运算要求数值类型".into()),
+                        },
+                        UnaryOp::Not => ExprValue::Bool(!v.as_cond_bool()?),
+                    };
+                    stack.push(out);
+                }
+                Instr::Binary(op) => {
+                    let r = stack.pop().ok_or("表达式语法无效")?;
+                    let l = stack.pop().ok_or("表达式语法无效")?;
+                    let out = match op {
+                        BinaryOp::Eq => ExprValue::Bool(values_equal(&l, &r)),
+                        BinaryOp::Ne => ExprValue::Bool(!values_equal(&l, &r)),
+                        BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                            match (&l, &r) {
+                                (ExprValue::Null, _) | (_, ExprValue::Null) => {
+                                    ExprValue::Bool(false)
+                                }
+                                (ExprValue::Number(a), ExprValue::Number(b)) => {
+                                    ExprValue::Bool(match op {
+                                        BinaryOp::Lt => a < b,
+                                        BinaryOp::Le => a <= b,
+                                        BinaryOp::Gt => a > b,
+                                        BinaryOp::Ge => a >= b,
+                                        _ => unreachable!(),
+                                    })
+                                }
+                                (ExprValue::String(a), ExprValue::String(b)) => {
+                                    ExprValue::Bool(match op {
+                                        BinaryOp::Lt => a < b,
+                                        BinaryOp::Le => a <= b,
+                                        BinaryOp::Gt => a > b,
+                                        BinaryOp::Ge => a >= b,
+                                        _ => unreachable!(),
+                                    })
+                                }
+                                _ => return Err("比较运算要求相同类型的数值或字符串".into()),
+                            }
+                        }
+                        BinaryOp::Add
+                        | BinaryOp::Sub
+                        | BinaryOp::Mul
+                        | BinaryOp::Div
+                        | BinaryOp::Rem => match (l, r) {
+                            (ExprValue::Null, _) | (_, ExprValue::Null) => ExprValue::Null,
+                            (ExprValue::Number(a), ExprValue::Number(b)) => {
+                                if matches!(op, BinaryOp::Div | BinaryOp::Rem) && b == 0.0 {
+                                    return Err("除数不能为零".into());
+                                }
+                                let res = match op {
+                                    BinaryOp::Add => a + b,
+                                    BinaryOp::Sub => a - b,
+                                    BinaryOp::Mul => a * b,
+                                    BinaryOp::Div => a / b,
+                                    BinaryOp::Rem => a % b,
+                                    _ => unreachable!(),
+                                };
+                                if !res.is_finite() {
+                                    return Err("算术计算结果溢出".into());
+                                }
+                                ExprValue::Number(res)
+                            }
+                            _ => return Err("算术运算要求数值类型".into()),
+                        },
+                        BinaryOp::And | BinaryOp::Or => unreachable!(),
+                    };
+                    stack.push(out);
+                }
+                Instr::ToCondBool => {
+                    let v = stack.pop().ok_or("表达式语法无效")?;
+                    stack.push(ExprValue::Bool(v.as_cond_bool()?));
+                }
+                Instr::Jump(target) => {
+                    ip = target as usize;
+                }
+                Instr::JumpIfFalse(target) => {
+                    let v = stack.pop().ok_or("表达式语法无效")?;
+                    if !v.as_cond_bool()? {
+                        ip = target as usize;
+                    }
+                }
+                Instr::JumpIfFalseAndPushFalse(target) => {
+                    let v = stack.pop().ok_or("表达式语法无效")?;
+                    if !v.as_cond_bool()? {
+                        stack.push(ExprValue::Bool(false));
+                        ip = target as usize;
+                    }
+                }
+                Instr::JumpIfTrueAndPushTrue(target) => {
+                    let v = stack.pop().ok_or("表达式语法无效")?;
+                    if v.as_cond_bool()? {
+                        stack.push(ExprValue::Bool(true));
+                        ip = target as usize;
+                    }
+                }
+                Instr::JumpIfNotNullKeep(target) => match stack.last() {
+                    Some(ExprValue::Null) => {
+                        stack.pop();
+                    }
+                    Some(_) => {
+                        ip = target as usize;
+                    }
+                    None => return Err("表达式语法无效".into()),
+                },
+                Instr::CheckNumberOrJumpNull(target) => match stack.last() {
+                    Some(ExprValue::Null) => {
+                        ip = target as usize;
+                    }
+                    Some(ExprValue::Number(_)) => {}
+                    _ => return Err("数学函数要求数值参数".into()),
+                },
+                Instr::CheckStringOrJumpNull(target) => match stack.last() {
+                    Some(ExprValue::Null) => {
+                        ip = target as usize;
+                    }
+                    Some(ExprValue::String(_)) => {}
+                    _ => return Err("字符串函数要求字符串参数".into()),
+                },
+                Instr::CheckString => match stack.last() {
+                    Some(ExprValue::String(_)) => {}
+                    _ => return Err("字符串函数要求字符串参数".into()),
+                },
+                Instr::CheckSubstrStart => match stack.last() {
+                    Some(ExprValue::Number(n)) if n.is_finite() && n.fract() == 0.0 => {}
+                    _ => return Err("substr 起始位置必须为整数".into()),
+                },
+                Instr::Round1 => match stack.pop().ok_or("表达式语法无效")? {
+                    ExprValue::Null => stack.push(ExprValue::Null),
+                    ExprValue::Number(x) => {
+                        let out = x.round();
+                        if !out.is_finite() {
+                            return Err("算术计算结果溢出".into());
+                        }
+                        stack.push(ExprValue::Number(out));
+                    }
+                    _ => return Err("数学函数要求数值参数".into()),
+                },
+                Instr::Round2 => {
+                    let digits = match stack.pop().ok_or("表达式语法无效")? {
+                        ExprValue::Number(d) if d.is_finite() && d.fract() == 0.0 => {
+                            let d_int = d as i32;
+                            if !(-15..=15).contains(&d_int) {
+                                return Err("round 小数位数必须在 -15 至 15 之间".into());
+                            }
+                            d_int
+                        }
+                        _ => return Err("round 小数位数必须为整数".into()),
+                    };
+                    let ExprValue::Number(x) = stack.pop().ok_or("表达式语法无效")? else {
+                        unreachable!()
+                    };
+                    let factor = 10f64.powi(digits);
+                    let out = (x * factor).round() / factor;
+                    if !out.is_finite() {
+                        return Err("算术计算结果溢出".into());
+                    }
+                    stack.push(ExprValue::Number(out));
+                }
+                Instr::Abs | Instr::Floor | Instr::Ceil => {
+                    match stack.pop().ok_or("表达式语法无效")? {
+                        ExprValue::Null => stack.push(ExprValue::Null),
+                        ExprValue::Number(x) => {
+                            let res = match instr {
+                                Instr::Abs => x.abs(),
+                                Instr::Floor => x.floor(),
+                                Instr::Ceil => x.ceil(),
+                                _ => unreachable!(),
+                            };
+                            stack.push(ExprValue::Number(res));
+                        }
+                        _ => return Err("数学函数要求数值参数".into()),
+                    }
+                }
+                Instr::MinAccum | Instr::MaxAccum => {
+                    let val = stack.pop().ok_or("表达式语法无效")?;
+                    let acc = stack.pop().ok_or("表达式语法无效")?;
+                    let next = match val {
+                        ExprValue::Null => acc,
+                        ExprValue::Number(n) => match acc {
+                            ExprValue::Null => ExprValue::Number(n),
+                            ExprValue::Number(cur) => ExprValue::Number(if matches!(instr, Instr::MinAccum) {
+                                cur.min(n)
+                            } else {
+                                cur.max(n)
+                            }),
+                            _ => unreachable!(),
+                        },
+                        _ => return Err("数学函数要求数值参数".into()),
+                    };
+                    stack.push(next);
+                }
+                Instr::ConcatAccum => {
+                    let val = stack.pop().ok_or("表达式语法无效")?;
+                    let piece = val.format_display();
+                    let Some(ExprValue::String(out)) = stack.last_mut() else {
+                        return Err("表达式语法无效".into());
+                    };
+                    if out.len().saturating_add(piece.len()) > MAX_STRING_OUTPUT_BYTES {
+                        return Err("字符串结果超过 64 KiB 上限".into());
+                    }
+                    out.push_str(&piece);
+                }
+                Instr::Lower | Instr::Upper | Instr::Trim => {
+                    match stack.pop().ok_or("表达式语法无效")? {
+                        ExprValue::Null => stack.push(ExprValue::Null),
+                        ExprValue::String(s) => {
+                            let out = match instr {
+                                Instr::Lower => s.to_lowercase(),
+                                Instr::Upper => s.to_uppercase(),
+                                Instr::Trim => s.trim().to_owned(),
+                                _ => unreachable!(),
+                            };
+                            if out.len() > MAX_STRING_OUTPUT_BYTES {
+                                return Err("字符串结果超过 64 KiB 上限".into());
+                            }
+                            stack.push(ExprValue::String(out));
+                        }
+                        _ => return Err("字符串函数要求字符串参数".into()),
+                    }
+                }
+                Instr::Len => match stack.pop().ok_or("表达式语法无效")? {
+                    ExprValue::Null => stack.push(ExprValue::Null),
+                    ExprValue::String(s) => {
+                        stack.push(ExprValue::Number(s.chars().count() as f64));
+                    }
+                    _ => return Err("字符串函数要求字符串参数".into()),
+                },
+                Instr::Substr2 => {
+                    let start = match stack.pop().ok_or("表达式语法无效")? {
+                        ExprValue::Number(n) if n.is_finite() && n.fract() == 0.0 => n as isize,
+                        _ => return Err("substr 起始位置必须为整数".into()),
+                    };
+                    let ExprValue::String(s) = stack.pop().ok_or("表达式语法无效")? else {
+                        unreachable!()
+                    };
+                    let chars: Vec<char> = s.chars().collect();
+                    let char_len = chars.len();
+                    let start_idx = if start < 0 {
+                        char_len.saturating_sub(start.unsigned_abs())
+                    } else {
+                        (start as usize).min(char_len)
+                    };
+                    let out: String = chars.into_iter().skip(start_idx).collect();
+                    stack.push(ExprValue::String(out));
+                }
+                Instr::Substr3 => {
+                    let take_len = match stack.pop().ok_or("表达式语法无效")? {
+                        ExprValue::Number(n) if n.is_finite() && n.fract() == 0.0 && n >= 0.0 => {
+                            n as usize
+                        }
+                        _ => return Err("substr 长度必须为非负整数".into()),
+                    };
+                    let ExprValue::Number(start_f) = stack.pop().ok_or("表达式语法无效")? else {
+                        unreachable!()
+                    };
+                    let start = start_f as isize;
+                    let ExprValue::String(s) = stack.pop().ok_or("表达式语法无效")? else {
+                        unreachable!()
+                    };
+                    let chars: Vec<char> = s.chars().collect();
+                    let char_len = chars.len();
+                    let start_idx = if start < 0 {
+                        char_len.saturating_sub(start.unsigned_abs())
+                    } else {
+                        (start as usize).min(char_len)
+                    };
+                    let out: String = chars.into_iter().skip(start_idx).take(take_len).collect();
+                    stack.push(ExprValue::String(out));
+                }
+                Instr::Replace3 => {
+                    let to = match stack.pop().ok_or("表达式语法无效")? {
+                        ExprValue::String(t) => t,
+                        _ => return Err("字符串函数要求字符串参数".into()),
+                    };
+                    let ExprValue::String(from) = stack.pop().ok_or("表达式语法无效")? else {
+                        unreachable!()
+                    };
+                    let ExprValue::String(s) = stack.pop().ok_or("表达式语法无效")? else {
+                        unreachable!()
+                    };
+                    if from.is_empty() {
+                        stack.push(ExprValue::String(s));
+                    } else {
+                        let matches = s.matches(&from).count();
+                        let out_len = s
+                            .len()
+                            .saturating_sub(matches.saturating_mul(from.len()))
+                            .saturating_add(matches.saturating_mul(to.len()));
+                        if out_len > MAX_STRING_OUTPUT_BYTES {
+                            return Err("字符串结果超过 64 KiB 上限".into());
+                        }
+                        stack.push(ExprValue::String(s.replace(&from, &to)));
+                    }
+                }
+                Instr::ToNumber => match stack.pop().ok_or("表达式语法无效")? {
+                    ExprValue::Null => stack.push(ExprValue::Null),
+                    ExprValue::Number(n) => stack.push(ExprValue::Number(n)),
+                    ExprValue::Bool(b) => stack.push(ExprValue::Number(if b { 1.0 } else { 0.0 })),
+                    ExprValue::String(s) => {
+                        let n = s
+                            .trim()
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|n| n.is_finite())
+                            .ok_or_else(|| "无法转换为有限数值".to_string())?;
+                        stack.push(ExprValue::Number(n));
+                    }
+                },
+                Instr::ToString => match stack.pop().ok_or("表达式语法无效")? {
+                    ExprValue::Null => stack.push(ExprValue::Null),
+                    other => {
+                        let s = other.format_display();
+                        if s.len() > MAX_STRING_OUTPUT_BYTES {
+                            return Err("字符串结果超过 64 KiB 上限".into());
+                        }
+                        stack.push(ExprValue::String(s));
+                    }
+                },
+            }
+        }
+        stack.pop().ok_or_else(|| "表达式语法无效".into())
+    }
+
+    /// 求值并转换为规范 JSON `Value`。
+    pub fn eval_json(&self, ctx: &EvalContext<'_>) -> Result<Value, String> {
+        self.eval(ctx)?.into_json()
     }
 }
 
