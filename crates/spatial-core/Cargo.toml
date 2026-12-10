@@ -20,3 +20,6 @@ geo = "0.32"
 geo = { version = "0.32", default-features = false, features = ["earcutr", "spade"] }
 getrandom = { version = "0.2", features = ["js"] }
 time = { version = "0.3", features = ["wasm-bindgen"] }
+
+[dev-dependencies]
+proptest = "1"

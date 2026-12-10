@@ -7,7 +7,7 @@ use calamine::{open_workbook_auto_from_rs, Data, ExcelDateTime, Range, Reader, S
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Number, Value};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     io::{Cursor, Read},
     path::Path,
@@ -237,13 +237,14 @@ fn validate_zip_budget(bytes: &[u8], max_uncompressed: u64) -> Result<u64, Strin
     Ok(actual_total)
 }
 
-fn open_workbook(path: &Path) -> Result<Sheets<Cursor<Vec<u8>>>, String> {
-    let bytes = read_checked_excel_bytes(path)?;
-    open_workbook_auto_from_rs(Cursor::new(bytes)).map_err(|e| format!("无法解析电子表格文件：{e}"))
+type ExactIntMap = HashMap<(u32, u32), String>;
+
+struct OpenedWorkbook {
+    sheets: Sheets<Cursor<Vec<u8>>>,
+    exact_large_ints: HashMap<String, ExactIntMap>,
 }
 
-fn validate_range_budget(sheet_name: &str, range: &Range<Data>) -> Result<(usize, usize), String> {
-    let (rows, cols) = range.get_size();
+fn validate_dims_budget(sheet_name: &str, rows: usize, cols: usize) -> Result<(usize, usize), String> {
     if rows > MAX_SHEET_ROWS {
         return Err(format!(
             "工作表「{sheet_name}」行数 ({rows}) 超过上限 {MAX_SHEET_ROWS}"
@@ -263,6 +264,543 @@ fn validate_range_budget(sheet_name: &str, range: &Range<Data>) -> Result<(usize
         ));
     }
     Ok((rows, cols))
+}
+
+fn parse_a1_ref(raw: &str) -> Option<(u32, u32)> {
+    let bytes = raw.trim().as_bytes();
+    let mut i = 0usize;
+    if bytes.get(i) == Some(&b'$') {
+        i += 1;
+    }
+    let col_start = i;
+    let mut col_1based: u64 = 0;
+    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+        let digit = (bytes[i].to_ascii_uppercase() - b'A') as u64 + 1;
+        col_1based = col_1based.checked_mul(26)?.checked_add(digit)?;
+        i += 1;
+    }
+    if i == col_start {
+        return None;
+    }
+    if bytes.get(i) == Some(&b'$') {
+        i += 1;
+    }
+    let row_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == row_start || i != bytes.len() {
+        return None;
+    }
+    let row_1based: u64 = std::str::from_utf8(&bytes[row_start..i]).ok()?.parse().ok()?;
+    if col_1based == 0 || row_1based == 0 {
+        return None;
+    }
+    let row_0 = u32::try_from(row_1based - 1).ok()?;
+    let col_0 = u32::try_from(col_1based - 1).ok()?;
+    Some((row_0, col_0))
+}
+
+fn parse_exact_large_integer(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (negative, rest) = if let Some(s) = trimmed.strip_prefix('-') {
+        (true, s)
+    } else if let Some(s) = trimmed.strip_prefix('+') {
+        (false, s)
+    } else {
+        (false, trimmed)
+    };
+    if rest.len() < 16 || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let digits = rest.trim_start_matches('0');
+    if digits.len() < 16 {
+        return None;
+    }
+    if digits.len() == 16 {
+        let val = digits.parse::<u64>().ok()?;
+        if val <= MAX_SAFE_JS_INT as u64 {
+            return None;
+        }
+    }
+    Some(if negative {
+        format!("-{digits}")
+    } else {
+        digits.to_string()
+    })
+}
+
+fn xml_unescape(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp + 1..];
+        let Some(semi) = rest.find(';') else {
+            out.push('&');
+            break;
+        };
+        let entity = &rest[..semi];
+        match entity {
+            "amp" => out.push('&'),
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "quot" => out.push('"'),
+            "apos" => out.push('\''),
+            _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                if let Some(ch) = u32::from_str_radix(&entity[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                {
+                    out.push(ch);
+                } else {
+                    out.push('&');
+                    out.push_str(entity);
+                    out.push(';');
+                }
+            }
+            _ if entity.starts_with('#') => {
+                if let Some(ch) = entity[1..].parse::<u32>().ok().and_then(char::from_u32) {
+                    out.push(ch);
+                } else {
+                    out.push('&');
+                    out.push_str(entity);
+                    out.push(';');
+                }
+            }
+            _ => {
+                out.push('&');
+                out.push_str(entity);
+                out.push(';');
+            }
+        }
+        rest = &rest[semi + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn xml_local_name(name: &str) -> &str {
+    name.rsplit_once(':').map_or(name, |(_, local)| local)
+}
+
+fn xml_find_attr<'a>(attrs: &'a str, target_local: &str) -> Option<&'a str> {
+    let bytes = attrs.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        if i == name_start {
+            i += 1;
+            continue;
+        }
+        let attr_name = &attrs[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let quote = bytes[i];
+        if quote != b'"' && quote != b'\'' {
+            continue;
+        }
+        i += 1;
+        let val_start = i;
+        while i < bytes.len() && bytes[i] != quote {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let val = &attrs[val_start..i];
+        i += 1;
+        if xml_local_name(attr_name) == target_local {
+            return Some(val);
+        }
+    }
+    None
+}
+
+enum XmlTagKind {
+    Open,
+    Close,
+    Empty,
+}
+
+fn scan_xml_tags(
+    xml: &str,
+    mut on_tag: impl FnMut(XmlTagKind, &str, &str, usize, usize) -> Result<(), String>,
+) -> Result<(), String> {
+    let bytes = xml.as_bytes();
+    let mut i = 0usize;
+    let mut tag_count = 0usize;
+    while i < bytes.len() {
+        let Some(rel_lt) = xml[i..].find('<') else {
+            break;
+        };
+        let tag_start = i + rel_lt;
+        let rest = &xml[tag_start..];
+        if rest.starts_with("<!--") {
+            if let Some(end) = rest.find("-->") {
+                i = tag_start + end + 3;
+                continue;
+            }
+            break;
+        }
+        if rest.starts_with("<![CDATA[") {
+            if let Some(end) = rest.find("]]>") {
+                i = tag_start + end + 3;
+                continue;
+            }
+            break;
+        }
+        if rest.starts_with("<?") {
+            if let Some(end) = rest.find("?>") {
+                i = tag_start + end + 2;
+                continue;
+            }
+            break;
+        }
+        if rest.starts_with("<!") {
+            if let Some(end) = rest.find('>') {
+                i = tag_start + end + 1;
+                continue;
+            }
+            break;
+        }
+
+        // 查找闭合 `>`，跳过引号内属性值
+        let mut j = tag_start + 1;
+        let mut quote: Option<u8> = None;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = Some(b);
+            } else if b == b'>' {
+                break;
+            }
+            j += 1;
+        }
+        if j >= bytes.len() {
+            break;
+        }
+        let tag_end = j + 1;
+        i = tag_end;
+
+        tag_count += 1;
+        if tag_count & 0x0FFF == 0 {
+            crate::analysis_runtime::checkpoint()?;
+        }
+
+        let inner = xml[tag_start + 1..j].trim();
+        if inner.is_empty() {
+            continue;
+        }
+        let (kind, body) = if let Some(s) = inner.strip_prefix('/') {
+            (XmlTagKind::Close, s.trim())
+        } else if let Some(s) = inner.strip_suffix('/') {
+            (XmlTagKind::Empty, s.trim())
+        } else {
+            (XmlTagKind::Open, inner)
+        };
+        let split_at = body
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(body.len());
+        let name = xml_local_name(&body[..split_at]);
+        let attrs = &body[split_at..];
+        on_tag(kind, name, attrs, tag_start, tag_end)?;
+    }
+    Ok(())
+}
+
+fn normalize_xlsx_target(raw_target: &str) -> String {
+    let cleaned = raw_target.trim().replace('\\', "/");
+    let combined = if let Some(abs) = cleaned.strip_prefix('/') {
+        abs.to_string()
+    } else if cleaned.starts_with("xl/") {
+        cleaned
+    } else {
+        format!("xl/{cleaned}")
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in combined.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+fn scan_xlsx_worksheet_xml(sheet_label: &str, xml: &str) -> Result<ExactIntMap, String> {
+    let mut min_row: Option<u32> = None;
+    let mut max_row: Option<u32> = None;
+    let mut min_col: Option<u32> = None;
+    let mut max_col: Option<u32> = None;
+    let mut cur_row: Option<u32> = None;
+    let mut next_col: u32 = 0;
+    let mut in_numeric_cell: Option<(u32, u32)> = None;
+    let mut in_value_tag = false;
+    let mut value_start = 0usize;
+    let mut exact_ints = ExactIntMap::new();
+
+    scan_xml_tags(xml, |kind, name, attrs, tag_start, tag_end| {
+        match (kind, name) {
+            (XmlTagKind::Open | XmlTagKind::Empty, "dimension") => {
+                if let Some(dim_ref) = xml_find_attr(attrs, "ref") {
+                    let (start_s, end_s) = dim_ref
+                        .split_once(':')
+                        .unwrap_or((dim_ref, dim_ref));
+                    if let (Some((sr, sc)), Some((er, ec))) =
+                        (parse_a1_ref(start_s), parse_a1_ref(end_s))
+                    {
+                        let r0 = sr.min(er) as usize;
+                        let r1 = sr.max(er) as usize;
+                        let c0 = sc.min(ec) as usize;
+                        let c1 = sc.max(ec) as usize;
+                        validate_dims_budget(sheet_label, r1 - r0 + 1, c1 - c0 + 1)?;
+                        validate_dims_budget(sheet_label, r1 + 1, c1 + 1)?;
+                    }
+                }
+            }
+            (XmlTagKind::Open | XmlTagKind::Empty, "row") => {
+                cur_row = xml_find_attr(attrs, "r")
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                    .filter(|&r| r >= 1)
+                    .map(|r| r - 1)
+                    .or_else(|| Some(cur_row.map_or(0, |r| r.saturating_add(1))));
+                next_col = 0;
+            }
+            (kind @ (XmlTagKind::Open | XmlTagKind::Empty), "c") => {
+                let (r, c) = if let Some(cell_ref) = xml_find_attr(attrs, "r") {
+                    if let Some((rr, cc)) = parse_a1_ref(cell_ref) {
+                        next_col = cc.saturating_add(1);
+                        (rr, cc)
+                    } else {
+                        let rr = cur_row.unwrap_or(0);
+                        let cc = next_col;
+                        next_col = next_col.saturating_add(1);
+                        (rr, cc)
+                    }
+                } else {
+                    let rr = cur_row.unwrap_or(0);
+                    let cc = next_col;
+                    next_col = next_col.saturating_add(1);
+                    (rr, cc)
+                };
+
+                if r as usize >= MAX_SHEET_ROWS {
+                    return Err(format!(
+                        "工作表「{sheet_label}」行数 ({}) 超过上限 {MAX_SHEET_ROWS}",
+                        r as usize + 1
+                    ));
+                }
+                if c as usize >= MAX_SHEET_COLS {
+                    return Err(format!(
+                        "工作表「{sheet_label}」列数 ({}) 超过上限 {MAX_SHEET_COLS}",
+                        c as usize + 1
+                    ));
+                }
+                min_row = Some(min_row.map_or(r, |v| v.min(r)));
+                max_row = Some(max_row.map_or(r, |v| v.max(r)));
+                min_col = Some(min_col.map_or(c, |v| v.min(c)));
+                max_col = Some(max_col.map_or(c, |v| v.max(c)));
+                let span_rows = (max_row.unwrap() - min_row.unwrap()) as usize + 1;
+                let span_cols = (max_col.unwrap() - min_col.unwrap()) as usize + 1;
+                validate_dims_budget(sheet_label, span_rows, span_cols)?;
+
+                if matches!(kind, XmlTagKind::Open) {
+                    let cell_type = xml_find_attr(attrs, "t");
+                    if cell_type.is_none() || cell_type == Some("n") {
+                        in_numeric_cell = Some((r, c));
+                    } else {
+                        in_numeric_cell = None;
+                    }
+                    in_value_tag = false;
+                } else {
+                    in_numeric_cell = None;
+                    in_value_tag = false;
+                }
+            }
+            (XmlTagKind::Close, "c") => {
+                in_numeric_cell = None;
+                in_value_tag = false;
+            }
+            (XmlTagKind::Open, "v") if in_numeric_cell.is_some() => {
+                in_value_tag = true;
+                value_start = tag_end;
+            }
+            (XmlTagKind::Close, "v") if in_value_tag => {
+                if let Some(coord) = in_numeric_cell {
+                    let raw_val = &xml[value_start..tag_start];
+                    if let Some(exact) = parse_exact_large_integer(raw_val) {
+                        exact_ints.insert(coord, exact);
+                    }
+                }
+                in_value_tag = false;
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+
+    Ok(exact_ints)
+}
+
+fn read_zip_entry_string(
+    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
+    entry_name: &str,
+) -> Result<Option<String>, String> {
+    let mut entry = match archive.by_name(entry_name) {
+        Ok(e) => e,
+        Err(zip::result::ZipError::FileNotFound) => return Ok(None),
+        Err(e) => return Err(format!("读取电子表格 ZIP 条目失败：{e}")),
+    };
+    let mut text = String::new();
+    entry
+        .read_to_string(&mut text)
+        .map_err(|e| format!("读取电子表格 XML 内容失败：{e}"))?;
+    Ok(Some(text))
+}
+
+/// 在调用 `calamine::worksheet_range` 构造稠密矩阵之前，对 `.xlsx`/`.xlsm` 工作表 XML 执行维度预算预检，
+/// 并同步提取超过 IEEE-754 53-bit 安全整数边界的精确整数原文本，避免精度丢失与稀疏表 OOM。
+fn preflight_xlsx_archive(bytes: &[u8]) -> Result<HashMap<String, ExactIntMap>, String> {
+    let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(bytes)) else {
+        return Ok(HashMap::new());
+    };
+
+    let mut lower_to_entry: HashMap<String, String> = HashMap::with_capacity(archive.len());
+    for i in 0..archive.len() {
+        if let Ok(entry) = archive.by_index(i) {
+            let name = entry.name().to_string();
+            let normalized = name.replace('\\', "/").trim_start_matches('/').to_ascii_lowercase();
+            lower_to_entry.insert(normalized, name);
+        }
+    }
+
+    let mut sheet_entries: Vec<(String, String)> = Vec::new();
+    if let (Some(wb_entry), Some(rels_entry)) = (
+        lower_to_entry.get("xl/workbook.xml").cloned(),
+        lower_to_entry.get("xl/_rels/workbook.xml.rels").cloned(),
+    ) {
+        let mut rel_targets: HashMap<String, String> = HashMap::new();
+        if let Some(rels_xml) = read_zip_entry_string(&mut archive, &rels_entry)? {
+            scan_xml_tags(&rels_xml, |kind, name, attrs, _, _| {
+                if matches!(kind, XmlTagKind::Open | XmlTagKind::Empty) && name == "Relationship" {
+                    if let (Some(id), Some(target)) =
+                        (xml_find_attr(attrs, "Id"), xml_find_attr(attrs, "Target"))
+                    {
+                        rel_targets.insert(id.to_string(), normalize_xlsx_target(target));
+                    }
+                }
+                Ok(())
+            })?;
+        }
+
+        if let Some(wb_xml) = read_zip_entry_string(&mut archive, &wb_entry)? {
+            scan_xml_tags(&wb_xml, |kind, name, attrs, _, _| {
+                if matches!(kind, XmlTagKind::Open | XmlTagKind::Empty) && name == "sheet" {
+                    if let (Some(sheet_name), Some(rel_id)) =
+                        (xml_find_attr(attrs, "name"), xml_find_attr(attrs, "id"))
+                    {
+                        if let Some(target) = rel_targets.get(rel_id) {
+                            let key = target.to_ascii_lowercase();
+                            if let Some(actual_entry) = lower_to_entry.get(&key) {
+                                sheet_entries.push((xml_unescape(sheet_name), actual_entry.clone()));
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        }
+    }
+
+    let mut exact_large_ints: HashMap<String, ExactIntMap> = HashMap::new();
+    let mut scanned: HashSet<String> = HashSet::new();
+
+    for (sheet_name, entry_name) in sheet_entries {
+        crate::analysis_runtime::checkpoint()?;
+        if let Some(xml) = read_zip_entry_string(&mut archive, &entry_name)? {
+            let ints = scan_xlsx_worksheet_xml(&sheet_name, &xml)?;
+            if !ints.is_empty() {
+                exact_large_ints.insert(sheet_name, ints);
+            }
+        }
+        scanned.insert(entry_name);
+    }
+
+    // 兜底检查所有未被 workbook.xml 映射的工作表 XML，防止畸形清单绕过稀疏表预算拦截。
+    let mut extra_sheets: Vec<String> = lower_to_entry
+        .iter()
+        .filter(|(lower, actual)| {
+            lower.starts_with("xl/worksheets/")
+                && lower.ends_with(".xml")
+                && !scanned.contains(*actual)
+        })
+        .map(|(_, actual)| actual.clone())
+        .collect();
+    extra_sheets.sort();
+
+    for entry_name in extra_sheets {
+        crate::analysis_runtime::checkpoint()?;
+        if let Some(xml) = read_zip_entry_string(&mut archive, &entry_name)? {
+            let _ = scan_xlsx_worksheet_xml(&entry_name, &xml)?;
+        }
+    }
+
+    Ok(exact_large_ints)
+}
+
+fn open_workbook(path: &Path) -> Result<OpenedWorkbook, String> {
+    let bytes = read_checked_excel_bytes(path)?;
+    let exact_large_ints = if bytes.starts_with(b"PK\x03\x04") {
+        preflight_xlsx_archive(&bytes)?
+    } else {
+        HashMap::new()
+    };
+    let sheets = open_workbook_auto_from_rs(Cursor::new(bytes))
+        .map_err(|e| format!("无法解析电子表格文件：{e}"))?;
+    Ok(OpenedWorkbook {
+        sheets,
+        exact_large_ints,
+    })
+}
+
+fn validate_range_budget(sheet_name: &str, range: &Range<Data>) -> Result<(usize, usize), String> {
+    let (rows, cols) = range.get_size();
+    validate_dims_budget(sheet_name, rows, cols)
 }
 
 fn col_index_to_letter(mut col: usize) -> String {
@@ -308,9 +846,13 @@ fn cell_to_json(
     sheet: &str,
     row_1based: usize,
     col_name: &str,
+    exact_large_int: Option<&str>,
 ) -> Result<Value, String> {
     match cell {
         Data::Int(i) => {
+            if let Some(exact) = exact_large_int {
+                return Ok(Value::String(exact.to_string()));
+            }
             if i.unsigned_abs() <= MAX_SAFE_JS_INT as u64 {
                 Ok(Value::from(*i))
             } else {
@@ -322,6 +864,9 @@ fn cell_to_json(
                 return Err(format!(
                     "工作表「{sheet}」第 {row_1based} 行「{col_name}」列包含非有限数值"
                 ));
+            }
+            if let Some(exact) = exact_large_int {
+                return Ok(Value::String(exact.to_string()));
             }
             if f.fract() == 0.0 && f.abs() > MAX_SAFE_JS_INT as f64 {
                 let text = if *f >= i128::MIN as f64 && *f <= i128::MAX as f64 {
@@ -613,12 +1158,13 @@ fn transform_epsg_3857_to_wgs84(features: &mut [Value]) -> Result<(), String> {
 /// 枚举工作簿中的所有工作表及其维度信息。
 #[allow(dead_code)]
 pub fn inspect_sheets(path: &Path) -> Result<Vec<ExcelSheetInfo>, String> {
-    let mut workbook = open_workbook(path)?;
-    let sheet_names = workbook.sheet_names().to_vec();
+    let mut opened = open_workbook(path)?;
+    let sheet_names = opened.sheets.sheet_names().to_vec();
     let mut sheets = Vec::with_capacity(sheet_names.len());
     for name in sheet_names {
         crate::analysis_runtime::checkpoint()?;
-        let range = workbook
+        let range = opened
+            .sheets
             .worksheet_range(&name)
             .map_err(|e| format!("读取工作表「{name}」失败：{e}"))?;
         let (rows, cols) = validate_range_budget(&name, &range)?;
@@ -629,8 +1175,8 @@ pub fn inspect_sheets(path: &Path) -> Result<Vec<ExcelSheetInfo>, String> {
 
 /// 预览工作表列名、前 20 条样例数据及自动识别的几何列配置。
 pub fn preview_excel(path: &Path, sheet: Option<&str>) -> Result<ExcelPreview, String> {
-    let mut workbook = open_workbook(path)?;
-    let sheet_names = workbook.sheet_names().to_vec();
+    let mut opened = open_workbook(path)?;
+    let sheet_names = opened.sheets.sheet_names().to_vec();
     if sheet_names.is_empty() {
         return Err("电子表格不包含任何工作表".into());
     }
@@ -638,7 +1184,8 @@ pub fn preview_excel(path: &Path, sheet: Option<&str>) -> Result<ExcelPreview, S
     let mut sheets = Vec::with_capacity(sheet_names.len());
     for name in &sheet_names {
         crate::analysis_runtime::checkpoint()?;
-        let range = workbook
+        let range = opened
+            .sheets
             .worksheet_range(name)
             .map_err(|e| format!("读取工作表「{name}」失败：{e}"))?;
         let (rows, cols) = validate_range_budget(name, &range)?;
@@ -659,10 +1206,12 @@ pub fn preview_excel(path: &Path, sheet: Option<&str>) -> Result<ExcelPreview, S
         None => sheet_names[0].clone(),
     };
 
-    let range = workbook
+    let range = opened
+        .sheets
         .worksheet_range(&active_sheet)
         .map_err(|e| format!("读取工作表「{active_sheet}」失败：{e}"))?;
     validate_range_budget(&active_sheet, &range)?;
+    let exact_ints = opened.exact_large_ints.get(&active_sheet);
 
     let mut rows_iter = range.rows();
     let Some(header_row) = rows_iter.next() else {
@@ -679,7 +1228,10 @@ pub fn preview_excel(path: &Path, sheet: Option<&str>) -> Result<ExcelPreview, S
         });
     };
 
-    let start_row = range.start().map(|(r, _)| r as usize).unwrap_or(0);
+    let (start_row, start_col) = range
+        .start()
+        .map(|(r, c)| (r as usize, c as usize))
+        .unwrap_or((0, 0));
     let columns = extract_headers(header_row, &active_sheet, start_row + 1)?;
     let detected = detect_geometry_columns(&columns);
 
@@ -692,13 +1244,18 @@ pub fn preview_excel(path: &Path, sheet: Option<&str>) -> Result<ExcelPreview, S
         }
         total_rows += 1;
         if sample_rows.len() < PREVIEW_SAMPLE_ROWS {
-            let row_1based = start_row + offset + 2;
+            let row_0based = start_row + offset + 1;
+            let row_1based = row_0based + 1;
             let mut obj = Map::with_capacity(columns.len());
             for (col_idx, col_name) in columns.iter().enumerate() {
                 let cell = row.get(col_idx).unwrap_or(&Data::Empty);
+                let col_0based = start_col + col_idx;
+                let exact = exact_ints
+                    .and_then(|m| m.get(&(row_0based as u32, col_0based as u32)))
+                    .map(String::as_str);
                 obj.insert(
                     col_name.clone(),
-                    cell_to_json(cell, &active_sheet, row_1based, col_name)?,
+                    cell_to_json(cell, &active_sheet, row_1based, col_name, exact)?,
                 );
             }
             sample_rows.push(Value::Object(obj));
@@ -736,8 +1293,8 @@ where
         return Err("options 必须为 JSON 对象".into());
     }
 
-    let mut workbook = open_workbook(path)?;
-    let sheet_names = workbook.sheet_names().to_vec();
+    let mut opened = open_workbook(path)?;
+    let sheet_names = opened.sheets.sheet_names().to_vec();
     if sheet_names.is_empty() {
         return Err("电子表格不包含任何工作表".into());
     }
@@ -778,10 +1335,12 @@ where
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "EPSG:4326".to_string());
 
-    let range = workbook
+    let range = opened
+        .sheets
         .worksheet_range(&sheet_name)
         .map_err(|e| format!("读取工作表「{sheet_name}」失败：{e}"))?;
     let (rows, _) = validate_range_budget(&sheet_name, &range)?;
+    let exact_ints = opened.exact_large_ints.get(&sheet_name);
 
     if rows == 0 {
         return Ok(ExcelLoadResult {
@@ -800,7 +1359,10 @@ where
         ));
     }
 
-    let start_row = range.start().map(|(r, _)| r as usize).unwrap_or(0);
+    let (start_row, start_col) = range
+        .start()
+        .map(|(r, c)| (r as usize, c as usize))
+        .unwrap_or((0, 0));
     let mut rows_iter = range.rows().skip(header_row_index);
     let header_row = rows_iter
         .next()
@@ -876,7 +1438,8 @@ where
         if features.len() >= MAX_SHEET_ROWS {
             return Err(format!("要素数量超过上限 {MAX_SHEET_ROWS}"));
         }
-        let row_1based = start_row + header_row_index + offset + 2;
+        let row_0based = start_row + header_row_index + offset + 1;
+        let row_1based = row_0based + 1;
 
         let geometry = match effective_mode {
             ExcelGeometryMode::Wkt => {
@@ -952,7 +1515,11 @@ where
                 continue;
             }
             let cell = row.get(col_idx).unwrap_or(&Data::Empty);
-            let value = cell_to_json(cell, &sheet_name, row_1based, col_name)?;
+            let col_0based = start_col + col_idx;
+            let exact = exact_ints
+                .and_then(|m| m.get(&(row_0based as u32, col_0based as u32)))
+                .map(String::as_str);
+            let value = cell_to_json(cell, &sheet_name, row_1based, col_name, exact)?;
             props.insert(col_name.clone(), value);
         }
 
@@ -1290,33 +1857,64 @@ mod tests {
     fn preserves_large_integers_as_strings_and_rejects_formula_errors() {
         // 精确测试 Data::Int 安全边界
         assert_eq!(
-            cell_to_json(&Data::Int(MAX_SAFE_JS_INT), "S1", 2, "id").unwrap(),
+            cell_to_json(&Data::Int(MAX_SAFE_JS_INT), "S1", 2, "id", None).unwrap(),
             json!(MAX_SAFE_JS_INT)
         );
         assert_eq!(
-            cell_to_json(&Data::Int(MAX_SAFE_JS_INT + 2), "S1", 2, "id").unwrap(),
+            cell_to_json(&Data::Int(MAX_SAFE_JS_INT + 2), "S1", 2, "id", None).unwrap(),
             json!("9007199254740993")
         );
         assert_eq!(
-            cell_to_json(&Data::Int(-(MAX_SAFE_JS_INT + 2)), "S1", 2, "id").unwrap(),
+            cell_to_json(&Data::Int(-(MAX_SAFE_JS_INT + 2)), "S1", 2, "id", None).unwrap(),
             json!("-9007199254740993")
         );
 
-        // 端到端 .xlsx 测试超大整数转字符串
+        // 端到端 .xlsx 测试超过 53-bit 精度的整数无损转字符串（9007199254740993 不得被 f64 舍入为 ...992）
         let dir = tempfile::tempdir().unwrap();
         let big_path = dir.path().join("bigint.xlsx");
         let big_bytes = build_minimal_xlsx(
             "BigInt",
             &[
-                vec![TestCell::Str("snowflake_id")],
-                vec![TestCell::Num("10000000000000000")],
+                vec![
+                    TestCell::Str("snowflake_id"),
+                    TestCell::Str("odd_53bit"),
+                    TestCell::Str("neg_odd_53bit"),
+                    TestCell::Str("safe_max"),
+                ],
+                vec![
+                    TestCell::Num("10000000000000000"),
+                    TestCell::Num("9007199254740993"),
+                    TestCell::Num("-9007199254740993"),
+                    TestCell::Num("9007199254740991"),
+                ],
             ],
         );
         fs::write(&big_path, big_bytes).unwrap();
+        let preview = preview_excel(&big_path, None).unwrap();
+        assert_eq!(
+            preview.sample_rows[0]["odd_53bit"],
+            Value::String("9007199254740993".into())
+        );
+        assert_eq!(
+            preview.sample_rows[0]["neg_odd_53bit"],
+            Value::String("-9007199254740993".into())
+        );
         let loaded = load_excel(&big_path, &json!({})).unwrap();
         assert_eq!(
             loaded.features[0]["properties"]["snowflake_id"],
             Value::String("10000000000000000".into())
+        );
+        assert_eq!(
+            loaded.features[0]["properties"]["odd_53bit"],
+            Value::String("9007199254740993".into())
+        );
+        assert_eq!(
+            loaded.features[0]["properties"]["neg_odd_53bit"],
+            Value::String("-9007199254740993".into())
+        );
+        assert_eq!(
+            loaded.features[0]["properties"]["safe_max"].as_f64(),
+            Some(9007199254740991.0)
         );
 
         // 端到端 .xlsx 测试公式错误单元格显式报错并包含表名、行号和列名
@@ -1379,5 +1977,85 @@ mod tests {
         fs::write(&bomb_path, bomb_bytes).unwrap();
         let bomb_err = load_excel(&bomb_path, &json!({})).unwrap_err();
         assert!(bomb_err.contains("200 MiB"), "unexpected error: {bomb_err}");
+    }
+
+    fn build_raw_sheet_xlsx(sheet_name: &str, sheet_xml: &str) -> Vec<u8> {
+        let content_types = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>"#;
+        let rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#;
+        let workbook = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="{}" sheetId="1" r:id="rId1"/>
+  </sheets>
+</workbook>"#,
+            xml_escape(sheet_name)
+        );
+        let workbook_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#;
+
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for (path, body) in [
+            ("[Content_Types].xml", content_types.as_bytes()),
+            ("_rels/.rels", rels.as_bytes()),
+            ("xl/workbook.xml", workbook.as_bytes()),
+            ("xl/_rels/workbook.xml.rels", workbook_rels.as_bytes()),
+            ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes()),
+        ] {
+            writer.start_file(path, opts).unwrap();
+            writer.write_all(body).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn rejects_sparse_sheet_dense_matrix_oom_before_calamine_allocation() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 场景 A：带 <dimension ref="A1:XFD1048576"/> 的极小稀疏工作表（< 5 KiB）
+        let with_dim_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <dimension ref="A1:XFD1048576"/>
+  <sheetData>
+    <row r="1"><c r="A1"><v>1</v></c></row>
+    <row r="1048576"><c r="XFD1048576"><v>2</v></c></row>
+  </sheetData>
+</worksheet>"#;
+        let with_dim_bytes = build_raw_sheet_xlsx("SparseDim", with_dim_xml);
+        assert!(with_dim_bytes.len() < 5 * 1024);
+        let with_dim_path = dir.path().join("sparse_dim.xlsx");
+        fs::write(&with_dim_path, with_dim_bytes).unwrap();
+        let err_preview = preview_excel(&with_dim_path, None).unwrap_err();
+        assert!(err_preview.contains("超过上限"), "unexpected error: {err_preview}");
+        let err_load = load_excel(&with_dim_path, &json!({})).unwrap_err();
+        assert!(err_load.contains("超过上限"), "unexpected error: {err_load}");
+
+        // 场景 B：缺少 <dimension> 标签但存在 A1 与 XFD1048576 两个稀疏单元格
+        let no_dim_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1"><v>1</v></c></row>
+    <row r="1048576"><c r="XFD1048576"><v>2</v></c></row>
+  </sheetData>
+</worksheet>"#;
+        let no_dim_bytes = build_raw_sheet_xlsx("SparseNoDim", no_dim_xml);
+        assert!(no_dim_bytes.len() < 5 * 1024);
+        let no_dim_path = dir.path().join("sparse_no_dim.xlsx");
+        fs::write(&no_dim_path, no_dim_bytes).unwrap();
+        let err_no_dim = load_excel(&no_dim_path, &json!({})).unwrap_err();
+        assert!(err_no_dim.contains("超过上限"), "unexpected error: {err_no_dim}");
     }
 }

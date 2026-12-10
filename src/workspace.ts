@@ -66,14 +66,16 @@ export function selectRecoverySnapshot(
   local: string | null,
 ): string | null {
   const candidate = (raw: string | null): { raw: string | null; data?: unknown; revision: number; valid: boolean } => {
+    if (!raw) return { raw, revision: 0, valid: false };
     try {
-      const value: unknown = raw ? selectedRecovery?.raw === raw ? selectedRecovery.data : JSON.parse(raw) : null;
+      const value: unknown = selectedRecovery?.raw === raw ? selectedRecovery.data : JSON.parse(raw);
+      const valid = Array.isArray(value) || isRecord(value);
       const revision = isRecord(value) &&
         Number.isSafeInteger(value.recoveryRevision) &&
         Number(value.recoveryRevision) > 0
         ? Number(value.recoveryRevision)
         : 0;
-      return { raw, data: value, revision, valid: true };
+      return { raw, data: value, revision, valid };
     } catch {
       return { raw, revision: 0, valid: false };
     }
@@ -81,9 +83,18 @@ export function selectRecoverySnapshot(
   const nativeCandidate = candidate(native);
   const localCandidate = native === local ? nativeCandidate : candidate(local);
   recoveryRevision = Math.max(recoveryRevision, nativeCandidate.revision, localCandidate.revision);
-  const chosen = !local ? nativeCandidate : !native ? localCandidate
-    : !nativeCandidate.revision && !localCandidate.revision ? localCandidate
-    : localCandidate.revision > nativeCandidate.revision ? localCandidate : nativeCandidate;
+  const chosen =
+    nativeCandidate.valid && localCandidate.valid
+      ? localCandidate.revision > nativeCandidate.revision
+        ? localCandidate
+        : nativeCandidate
+      : nativeCandidate.valid
+        ? nativeCandidate
+        : localCandidate.valid
+          ? localCandidate
+          : nativeCandidate.raw !== null
+            ? nativeCandidate
+            : localCandidate;
   selectedRecovery = chosen.raw && chosen.valid ? { raw: chosen.raw, data: chosen.data } : undefined;
   return chosen.raw;
 }

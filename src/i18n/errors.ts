@@ -1300,6 +1300,19 @@ featureIds 数量必须为 1 至 5000 条|featureIds count must be between 1 and
 写入临时导出文件失败：{0}|Failed to write temporary export file: {0}
 同步导出文件落盘失败：{0}|Failed to flush temporary export file: {0}
 {0} 必须二选一指定 layerId 或 resultId|{0} requires either layerId or resultId
+UI_CONTROL_UNAVAILABLE: 桌面窗口已关闭，无法确认磁盘写入操作|UI_CONTROL_UNAVAILABLE: Desktop window is closed; cannot confirm disk write operation
+REVISION_CONFLICT: 外层与内层 ifRevision 冲突（预期 {0}）|REVISION_CONFLICT: Outer and inner ifRevision conflict (expected {0})
+会话授权或工作区版本已改变|Session authorization or workspace revision changed
+禁止访问网络共享路径或设备路径|Access to network share or device paths is forbidden
+路径包含非法字符|Path contains illegal characters
+路径包含非法冒号或备用数据流|Path contains illegal colon or alternate data stream
+禁止访问凭据目录|Access to credentials directory is forbidden
+BATCH_ATOMIC_UI_FORBIDDEN: atomic=true 时禁止在 zgis_batch 中调用无法后端回滚的界面变更工具，请改传 atomic=false 或单独调用|BATCH_ATOMIC_UI_FORBIDDEN: UI mutation tools cannot run inside atomic=true zgis_batch; pass atomic=false or invoke individually
+读取电子表格 XML 内容失败：{0}|Failed to read spreadsheet XML content: {0}
+输出目录包含非法路径字符|Output directory contains illegal path characters
+禁止导出至网络共享或设备路径|Exporting to network share or device paths is forbidden
+解析输出目录真实路径失败：{0}|Failed to resolve canonical output directory path: {0}
+检查输出目录状态失败：{0}|Failed to check output directory status: {0}
 `.trim().split('\n').map((line) => {
   const separator = line.indexOf('|');
   return [line.slice(0, separator), line.slice(separator + 1)];

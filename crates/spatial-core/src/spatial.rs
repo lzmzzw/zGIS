@@ -469,8 +469,38 @@ fn promote_xyz(coordinates: &mut Value) {
     }
 }
 impl Elevations {
-    fn for_overlay(source: &Value, a: &MultiPolygon<f64>, b: &MultiPolygon<f64>) -> Self {
+    fn for_overlay(
+        source: &Value,
+        target: Option<&Value>,
+        a: &MultiPolygon<f64>,
+        b: &MultiPolygon<f64>,
+    ) -> Self {
+        match target {
+            Some(t) => Self::for_overlay_targets(source, std::slice::from_ref(&t), a, b),
+            None => Self::for_overlay_targets(source, &[], a, b),
+        }
+    }
+    fn for_overlay_targets(
+        source: &Value,
+        targets: &[&Value],
+        a: &MultiPolygon<f64>,
+        b: &MultiPolygon<f64>,
+    ) -> Self {
         let mut result = Self::from_geometry(&source["geometry"]);
+        if !targets.is_empty() {
+            let mut target_elev = Self::default();
+            for t in targets {
+                if Self::has_z(&t["geometry"]["coordinates"]) {
+                    target_elev.add(&t["geometry"]["coordinates"]);
+                }
+            }
+            if target_elev.xyz {
+                result.xyz = true;
+                for (key, z) in target_elev.values {
+                    result.values.entry(key).or_insert(z);
+                }
+            }
+        }
         if result.xyz {
             result.quantize(a, b);
         }
@@ -523,6 +553,9 @@ impl Elevations {
             .chain(b.coords_iter())
             .map(|c| [c.x, c.y])
             .collect();
+        if points.is_empty() {
+            return;
+        }
         let adapter =
             i_float::adapter::FloatPointAdapter::<[f64; 2], f64>::with_iter(points.iter());
         let prior = std::mem::take(&mut self.values);
@@ -1522,6 +1555,10 @@ fn analyze_registered(
     ) {
         let tp = t.iter().map(polygon).collect::<Result<Vec<_>, _>>()?;
         if operation == Operation::Intersection {
+            let any_xyz = source
+                .iter()
+                .chain(target.unwrap().iter())
+                .any(|f| Elevations::has_z(&f["geometry"]["coordinates"]));
             for (i, g) in s.iter().enumerate() {
                 crate::checkpoint()?;
                 for j in target_index.candidates(source_bounds[i], &mut pair_budget)? {
@@ -1534,13 +1571,17 @@ fn analyze_registered(
                             if result.0.is_empty() {
                                 continue;
                             }
-                            let elevations = Elevations::for_overlay(&source[i], &a, b);
+                            let elevations =
+                                Elevations::for_overlay(&source[i], Some(&target.unwrap()[j]), &a, b);
                             let mut f = derived_with_elevations(
                                 &source[i],
                                 Some(&Geometry::MultiPolygon(result)),
                                 source[i]["properties"].clone(),
                                 Some(&elevations),
                             );
+                            if any_xyz {
+                                promote_xyz(&mut f["geometry"]["coordinates"]);
+                            }
                             merge_target_properties(&mut f, &target.unwrap()[j]);
                             push_bounded(&mut out, &mut output_budget, without_id(f))?;
                         }
@@ -1551,6 +1592,9 @@ fn analyze_registered(
                                 Ok(b.intersects(pt))
                             })?;
                             if let Some(mut f) = kept {
+                                if any_xyz {
+                                    promote_xyz(&mut f["geometry"]["coordinates"]);
+                                }
                                 merge_target_properties(&mut f, &target.unwrap()[j]);
                                 push_bounded(&mut out, &mut output_budget, without_id(f))?;
                             }
@@ -1571,6 +1615,9 @@ fn analyze_registered(
                                 source[i]["properties"].clone(),
                                 Some(&elevations),
                             );
+                            if any_xyz {
+                                promote_xyz(&mut f["geometry"]["coordinates"]);
+                            }
                             merge_target_properties(&mut f, &target.unwrap()[j]);
                             push_bounded(&mut out, &mut output_budget, without_id(f))?;
                         }
@@ -1592,7 +1639,8 @@ fn analyze_registered(
                         let target_union = local_mask(&tp, &candidates, &mut overlay_budget)?;
                         overlay_budget.charge(&a, &target_union)?;
                         let result = a.difference(&target_union);
-                        let elevations = Elevations::for_overlay(&source[i], &a, &target_union);
+                        let elevations =
+                            Elevations::for_overlay(&source[i], None, &a, &target_union);
                         if !result.0.is_empty() {
                             push_bounded(
                                 &mut out,
@@ -1651,7 +1699,7 @@ fn analyze_registered(
         } else {
             // SymmetricDifference or Union (Polygon x Polygon)
             let sp = s.iter().map(polygon).collect::<Result<Vec<_>, _>>()?;
-            let any_xyz = operation == Operation::Union
+            let any_xyz = matches!(operation, Operation::Union | Operation::SymmetricDifference)
                 && source
                     .iter()
                     .chain(target.unwrap().iter())
@@ -1667,7 +1715,8 @@ fn analyze_registered(
                         if inter.0.is_empty() {
                             continue;
                         }
-                        let elevations = Elevations::for_overlay(&source[i], a, b);
+                        let elevations =
+                            Elevations::for_overlay(&source[i], Some(&target.unwrap()[j]), a, b);
                         let mut f = derived_with_elevations(
                             &source[i],
                             Some(&Geometry::MultiPolygon(inter)),
@@ -1705,7 +1754,10 @@ fn analyze_registered(
                 let target_union = local_mask(&tp, &candidates, &mut overlay_budget)?;
                 overlay_budget.charge(a, &target_union)?;
                 let result = a.difference(&target_union);
-                let elevations = Elevations::for_overlay(&source[i], a, &target_union);
+                let target_refs: Vec<&Value> =
+                    candidates.iter().map(|&j| &target.unwrap()[j]).collect();
+                let elevations =
+                    Elevations::for_overlay_targets(&source[i], &target_refs, a, &target_union);
                 if !result.0.is_empty() {
                     let mut f = derived_with_elevations(
                         &source[i],
@@ -1743,7 +1795,13 @@ fn analyze_registered(
                 let source_union = local_mask(&sp, &candidates, &mut overlay_budget)?;
                 overlay_budget.charge(b, &source_union)?;
                 let result = b.difference(&source_union);
-                let elevations = Elevations::for_overlay(&target.unwrap()[i], b, &source_union);
+                let source_refs: Vec<&Value> = candidates.iter().map(|&j| &source[j]).collect();
+                let elevations = Elevations::for_overlay_targets(
+                    &target.unwrap()[i],
+                    &source_refs,
+                    b,
+                    &source_union,
+                );
                 if !result.0.is_empty() {
                     let mut f = without_id(derived_with_elevations(
                         &target.unwrap()[i],
@@ -1765,6 +1823,10 @@ fn analyze_registered(
     }
     if operation == Operation::Clip {
         let tp = t.iter().map(polygon).collect::<Result<Vec<_>, _>>()?;
+        let any_xyz = source
+            .iter()
+            .chain(target.unwrap().iter())
+            .any(|f| Elevations::has_z(&f["geometry"]["coordinates"]));
         for (i, g) in s.iter().enumerate() {
             crate::checkpoint()?;
             let candidates = target_index.candidates(source_bounds[i], &mut pair_budget)?;
@@ -1777,18 +1839,21 @@ fn analyze_registered(
                     let mask = local_mask(&tp, &candidates, &mut overlay_budget)?;
                     overlay_budget.charge(&input, &mask)?;
                     let clipped = input.intersection(&mask);
-                    let elevations = Elevations::for_overlay(&source[i], &input, &mask);
+                    let target_refs: Vec<&Value> =
+                        candidates.iter().map(|&j| &target.unwrap()[j]).collect();
+                    let elevations =
+                        Elevations::for_overlay_targets(&source[i], &target_refs, &input, &mask);
                     if !clipped.0.is_empty() {
-                        push_bounded(
-                            &mut out,
-                            &mut output_budget,
-                            derived_with_elevations(
-                                &source[i],
-                                Some(&Geometry::MultiPolygon(clipped)),
-                                source[i]["properties"].clone(),
-                                Some(&elevations),
-                            ),
-                        )?;
+                        let mut f = derived_with_elevations(
+                            &source[i],
+                            Some(&Geometry::MultiPolygon(clipped)),
+                            source[i]["properties"].clone(),
+                            Some(&elevations),
+                        );
+                        if any_xyz {
+                            promote_xyz(&mut f["geometry"]["coordinates"]);
+                        }
+                        push_bounded(&mut out, &mut output_budget, f)?;
                     }
                 }
                 Geometry::Point(_) | Geometry::MultiPoint(_) => {
@@ -1801,7 +1866,10 @@ fn analyze_registered(
                         }
                         Ok(false)
                     })?;
-                    if let Some(f) = kept {
+                    if let Some(mut f) = kept {
+                        if any_xyz {
+                            promote_xyz(&mut f["geometry"]["coordinates"]);
+                        }
                         push_bounded(&mut out, &mut output_budget, f)?;
                     }
                 }
@@ -1814,16 +1882,16 @@ fn analyze_registered(
                     if !clipped.0.is_empty() {
                         let out_geom = line_output_geometry(g, clipped);
                         let elevations = Elevations::for_line_overlay(&source[i], &mls, &mask);
-                        push_bounded(
-                            &mut out,
-                            &mut output_budget,
-                            derived_with_elevations(
-                                &source[i],
-                                Some(&out_geom),
-                                source[i]["properties"].clone(),
-                                Some(&elevations),
-                            ),
-                        )?;
+                        let mut f = derived_with_elevations(
+                            &source[i],
+                            Some(&out_geom),
+                            source[i]["properties"].clone(),
+                            Some(&elevations),
+                        );
+                        if any_xyz {
+                            promote_xyz(&mut f["geometry"]["coordinates"]);
+                        }
+                        push_bounded(&mut out, &mut output_budget, f)?;
                     }
                 }
                 _ => return Err("此工具仅支持点、线或面几何".into()),
@@ -2407,11 +2475,19 @@ fn raw_point_to_json(p: &RawPoint) -> Value {
     }
 }
 
+fn same_z(a: &Option<Value>, b: &Option<Value>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(va), Some(vb)) => va.as_f64() == vb.as_f64(),
+        _ => false,
+    }
+}
+
 fn dedup_consecutive_points(pts: Vec<RawPoint>) -> Vec<RawPoint> {
     let mut out: Vec<RawPoint> = Vec::with_capacity(pts.len());
     for pt in pts {
         if let Some(last) = out.last() {
-            if last.0 == pt.0 && last.1 == pt.1 {
+            if last.0 == pt.0 && last.1 == pt.1 && same_z(&last.2, &pt.2) {
                 continue;
             }
         }
@@ -2448,7 +2524,9 @@ fn clean_ring(
         let first_xy = (deduped[0].0, deduped[0].1);
         let last_xy = (deduped.last().unwrap().0, deduped.last().unwrap().1);
         if first_xy == last_xy {
-            deduped.last_mut().unwrap().2 = deduped[0].2.clone();
+            if !same_z(&deduped[0].2, &deduped.last().unwrap().2) {
+                deduped.last_mut().unwrap().2 = deduped[0].2.clone();
+            }
         } else if deduped.len() >= 3 {
             let first = deduped[0].clone();
             deduped.push(first);
@@ -2623,7 +2701,7 @@ fn build_fixed_geometry(
                 let mut out_val =
                     json!(geojson::Geometry::new(geojson::Value::from(&out_geom)));
                 if dim == Some(3) {
-                    let elevations = Elevations::for_overlay(f, &mp_in, &empty);
+                    let elevations = Elevations::for_overlay(f, None, &mp_in, &empty);
                     elevations.apply(&mut out_val);
                 }
                 out_val
@@ -2690,7 +2768,8 @@ fn build_fixed_geometry(
                     return Err("自交多面重构为空，无法修复".into());
                 }
                 if dim == Some(3) && !elev.xyz {
-                    elev = Elevations::for_overlay(f, &mp_direct, &MultiPolygon::new(vec![]));
+                    elev =
+                        Elevations::for_overlay(f, None, &mp_direct, &MultiPolygon::new(vec![]));
                 }
                 let mut out_val = json!(geojson::Geometry::new(geojson::Value::from(
                     &Geometry::MultiPolygon(merged)

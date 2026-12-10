@@ -55,6 +55,7 @@ libc = "0.2"
 
 [dev-dependencies]
 aes-gcm = "0.10"
+proptest = "1"
 
 [profile.release]
 lto = "thin"

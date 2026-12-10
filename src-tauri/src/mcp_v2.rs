@@ -228,15 +228,25 @@ fn redact_error_hint(code: &str, err: &str) -> String {
         "ANALYSIS_CANCELLED" => "分析已被取消".into(),
         "ANALYSIS_TIMEOUT" => "分析超过时间预算，请先过滤或简化图层数据".into(),
         _ => {
-            let clean: String = err
-                .chars()
-                .take(120)
-                .filter(|c| !c.is_control())
-                .collect();
-            if clean.contains("Bearer ") || clean.contains("token") || clean.contains(":\\") || clean.contains("/Users/") {
+            let full_clean: String = err.chars().filter(|c| !c.is_control()).collect();
+            let lower = full_clean.to_ascii_lowercase();
+            const SENSITIVE_MARKERS: &[&str] = &[
+                "bearer ",
+                "token",
+                "password",
+                "secret",
+                "postgres://",
+                "mysql://",
+                ":\\",
+                ":/",
+                "/users/",
+                "/home/",
+                "\\\\",
+            ];
+            if SENSITIVE_MARKERS.iter().any(|marker| lower.contains(marker)) {
                 "参数校验或执行失败，请调用 zgis_discover_tools 核对参数 Schema".into()
             } else {
-                clean
+                full_clean.chars().take(120).collect()
             }
         }
     }
@@ -654,4 +664,57 @@ pub fn compact_text_summary(tool: &str, value: &Value) -> String {
         .map(|o| o.keys().map(String::as_str).take(6).collect())
         .unwrap_or_default();
     format!("{tool}: ok ({})", keys.join(", "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn vary_case(s: &str, mask: u64) -> String {
+        s.chars()
+            .enumerate()
+            .map(|(idx, ch)| {
+                if ch.is_ascii_alphabetic() && ((mask >> (idx % 64)) & 1 == 1) {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch.to_ascii_lowercase()
+                }
+            })
+            .collect()
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+        #[test]
+        fn redact_error_hint_never_leaks_case_varied_secrets_or_paths(
+            prefix in "[a-zA-Z0-9 _\\-]{0,40}",
+            marker_idx in 0usize..11,
+            case_mask in any::<u64>(),
+            secret_payload in "[a-zA-Z0-9_\\-]{8,24}",
+        ) {
+            const MARKERS: [&str; 11] = [
+                "bearer ",
+                "token",
+                "password",
+                "secret",
+                "postgres://",
+                "mysql://",
+                ":\\",
+                ":/",
+                "/users/",
+                "/home/",
+                "\\\\",
+            ];
+            let varied = vary_case(MARKERS[marker_idx], case_mask);
+            let raw = format!("{prefix}{varied}SECRETPAYLOAD_{secret_payload}");
+            let hint = redact_error_hint("TOOL_ERROR", &raw);
+            prop_assert_eq!(
+                hint.as_str(),
+                "参数校验或执行失败，请调用 zgis_discover_tools 核对参数 Schema"
+            );
+            prop_assert!(!hint.contains(&secret_payload));
+            prop_assert!(!hint.contains("SECRETPAYLOAD_"));
+        }
+    }
 }

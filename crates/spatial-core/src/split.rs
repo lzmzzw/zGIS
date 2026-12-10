@@ -15,14 +15,20 @@ pub struct SplitGroup {
 }
 
 fn is_windows_reserved_device_name(stem: &str) -> bool {
-    let trimmed = stem.trim_end_matches(' ');
-    let upper = trimmed.to_ascii_uppercase();
+    let base = stem
+        .split('.')
+        .next()
+        .unwrap_or(stem)
+        .trim_end_matches(|c: char| c.is_whitespace() || c == '.');
+    let upper = base.to_ascii_uppercase();
     matches!(
         upper.as_str(),
         "CON"
             | "PRN"
             | "AUX"
             | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
             | "COM1"
             | "COM2"
             | "COM3"
@@ -92,14 +98,13 @@ pub fn sanitize_split_filename(raw: &str, max_chars: usize) -> String {
             .to_owned();
     }
 
-    // 5. 空结果回退 `_empty`
-    if result.is_empty() {
+    // 5. 空结果或全下划线回退 `_empty`
+    if result.is_empty() || result.chars().all(|c| c == '_') {
         return truncate_chars("_empty", limit);
     }
 
     // 6. 拦截 Windows 保留设备名（忽略大小写及首点之后的扩展名）
-    let stem = result.split('.').next().unwrap_or(&result);
-    if is_windows_reserved_device_name(stem) {
+    if is_windows_reserved_device_name(&result) {
         let mut prefixed = String::with_capacity(result.len() + 1);
         prefixed.push('_');
         prefixed.push_str(&result);
@@ -110,7 +115,7 @@ pub fn sanitize_split_filename(raw: &str, max_chars: usize) -> String {
         } else {
             prefixed
         };
-        if result.is_empty() {
+        if result.is_empty() || result.chars().all(|c| c == '_') {
             return truncate_chars("_empty", limit);
         }
     }
@@ -133,7 +138,7 @@ fn deduplicate_filename(base: &str, used_lower: &mut HashSet<String>, max_chars:
     } else {
         max_chars
     };
-    let lower = base.to_ascii_lowercase();
+    let lower = base.to_lowercase();
     if used_lower.insert(lower) {
         return base.to_owned();
     }
@@ -145,12 +150,19 @@ fn deduplicate_filename(base: &str, used_lower: &mut HashSet<String>, max_chars:
         let prefix = truncate_chars(base, prefix_budget)
             .trim_end_matches(|c: char| c.is_whitespace() || c == '.')
             .to_owned();
-        let candidate = if prefix.is_empty() {
+        let mut candidate = if prefix.is_empty() {
             format!("_empty{suffix}")
         } else {
             format!("{prefix}{suffix}")
         };
-        let cand_lower = candidate.to_ascii_lowercase();
+        if is_windows_reserved_device_name(&candidate) {
+            let reserved_budget = limit.saturating_sub(suffix_chars + 1).max(1);
+            let reserved_prefix = truncate_chars(base, reserved_budget)
+                .trim_end_matches(|c: char| c.is_whitespace() || c == '.')
+                .to_owned();
+            candidate = format!("_{reserved_prefix}{suffix}");
+        }
+        let cand_lower = candidate.to_lowercase();
         if used_lower.insert(cand_lower) {
             return candidate;
         }
@@ -267,10 +279,16 @@ mod tests {
         assert!(!sanitize_split_filename("../../etc/passwd", 80).contains('/'));
         assert_eq!(sanitize_split_filename("CON", 80), "_CON");
         assert_eq!(sanitize_split_filename("con.txt", 80), "_con.txt");
+        assert_eq!(sanitize_split_filename("CON .txt", 80), "_CON .txt");
+        assert_eq!(sanitize_split_filename("CONIN$", 80), "_CONIN$");
+        assert_eq!(sanitize_split_filename("CONOUT$.geojson", 80), "_CONOUT$.geojson");
+        assert_eq!(sanitize_split_filename("NUL.", 80), "_NUL");
         assert_eq!(sanitize_split_filename("NUL.geojson", 80), "_NUL.geojson");
         assert_eq!(sanitize_split_filename("com1", 80), "_com1");
         assert_eq!(sanitize_split_filename("LPT9", 80), "_LPT9");
         assert_eq!(sanitize_split_filename("   ...  ", 80), "_empty");
+        assert_eq!(sanitize_split_filename("___", 80), "_empty");
+        assert_eq!(sanitize_split_filename("///", 80), "_empty");
         assert_eq!(sanitize_split_filename("", 80), "_empty");
         assert_eq!(sanitize_split_filename("hello\x00world\n", 80), "hello_world_");
         let long = "区".repeat(120);
@@ -305,6 +323,22 @@ mod tests {
         assert_eq!(groups[5].sanitized_name, "_empty");
         assert_eq!(groups[6].key_display, "_missing");
         assert_eq!(groups[6].sanitized_name, "_missing");
+    }
+
+    #[test]
+    fn deduplicates_unicode_case_collisions() {
+        let features = vec![
+            json!({"type":"Feature","geometry":{"type":"Point","coordinates":[0,0]},"properties":{"k":"Ä"}}),
+            json!({"type":"Feature","geometry":{"type":"Point","coordinates":[0,0]},"properties":{"k":"ä"}}),
+        ];
+        let groups = group_features_by_attribute(&features, "k", 50).unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].sanitized_name, "Ä");
+        assert_eq!(groups[1].sanitized_name, "ä_2");
+        assert_ne!(
+            groups[0].sanitized_name.to_lowercase(),
+            groups[1].sanitized_name.to_lowercase()
+        );
     }
 
     #[test]

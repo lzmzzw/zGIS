@@ -84,17 +84,31 @@ export interface FeatureAttributeUpdate {
   unset?: string[];
 }
 
+export interface FeatureAttributePatchRecord {
+  featureId: string;
+  previousProperties: Record<string, unknown>;
+  existed: boolean;
+}
+
+export interface DeletedFeatureRecord {
+  feature: GeoFeature;
+  originalIndex?: number;
+}
+
 export interface ApplyAttributeUpdatesResult {
   features: GeoFeature[];
   fieldNames: string[];
   updatedCount: number;
   missingIds: string[];
+  patchRecords: FeatureAttributePatchRecord[];
+  addedFields: string[];
 }
 
 export interface ApplyFeatureDeletionsResult {
   features: GeoFeature[];
   deletedCount: number;
   missingIds: string[];
+  deletedFeatures: DeletedFeatureRecord[];
 }
 
 const MAX_BATCH_FEATURES = 5000;
@@ -399,10 +413,12 @@ export function applyFeatureAttributeUpdates(
 
   const nextFeatures = [...layer.features];
   const updatedIds = new Set<string>();
+  const patchById = new Map<string, FeatureAttributePatchRecord>();
   const missingIds: string[] = [];
   const missingSet = new Set<string>();
   const fieldNames = [...displayFields(layer)];
   const fieldSet = new Set(fieldNames);
+  const addedFields: string[] = [];
 
   for (const item of updates) {
     if (!isPlainObject(item)) {
@@ -412,8 +428,15 @@ export function applyFeatureAttributeUpdates(
     if (typeof featureId !== "string" || !featureId.trim()) {
       throw new Error("属性更新项缺少有效的 featureId");
     }
-    if (set !== undefined && !isPlainObject(set)) {
-      throw new Error("属性更新的 set 必须是键值对象");
+    if (set !== undefined) {
+      if (!isPlainObject(set)) {
+        throw new Error("属性更新的 set 必须是键值对象");
+      }
+      const proto = Object.getPrototypeOf(set);
+      if (proto !== Object.prototype && proto !== null) {
+        const forbidden = "__proto__";
+        throw new Error(`字段名“${forbidden}”无效`);
+      }
     }
     if (
       unset !== undefined &&
@@ -453,6 +476,14 @@ export function applyFeatureAttributeUpdates(
       continue;
     }
 
+    if (!patchById.has(featureId)) {
+      patchById.set(featureId, {
+        featureId,
+        previousProperties: structuredClone(layer.features[index].properties),
+        existed: true,
+      });
+    }
+
     const current = nextFeatures[index];
     const nextProperties: Record<string, unknown> = { ...current.properties };
     for (const [key, value] of setEntries) {
@@ -463,6 +494,7 @@ export function applyFeatureAttributeUpdates(
         }
         fieldSet.add(key);
         fieldNames.push(key);
+        addedFields.push(key);
       }
     }
     for (const key of unsetKeys) {
@@ -481,7 +513,57 @@ export function applyFeatureAttributeUpdates(
     fieldNames,
     updatedCount: updatedIds.size,
     missingIds,
+    patchRecords: [...patchById.values()],
+    addedFields,
   };
+}
+
+export function revertFeatureAttributePatch(
+  currentFeatures: GeoFeature[],
+  currentFieldNames: string[] | undefined,
+  patchRecords: FeatureAttributePatchRecord[],
+  addedFields?: string[],
+): { features: GeoFeature[]; fieldNames: string[] } {
+  const patchById = new Map<string, FeatureAttributePatchRecord>();
+  for (const record of patchRecords) {
+    if (!patchById.has(record.featureId)) {
+      patchById.set(record.featureId, record);
+    }
+  }
+
+  const features = currentFeatures.map((feature) => {
+    const patch = patchById.get(feature.id);
+    if (!patch || !patch.existed) return feature;
+    return {
+      ...feature,
+      properties: structuredClone(patch.previousProperties),
+    };
+  });
+
+  const presentKeys = new Set<string>();
+  for (const feature of features) {
+    for (const key of Object.keys(feature.properties)) {
+      presentKeys.add(key);
+    }
+  }
+
+  const removableAdded = new Set(addedFields ?? []);
+  const fieldNames: string[] = [];
+  const seenFields = new Set<string>();
+  for (const name of currentFieldNames ?? []) {
+    if (seenFields.has(name)) continue;
+    if (removableAdded.has(name) && !presentKeys.has(name)) continue;
+    seenFields.add(name);
+    fieldNames.push(name);
+  }
+  for (const key of presentKeys) {
+    if (!seenFields.has(key)) {
+      seenFields.add(key);
+      fieldNames.push(key);
+    }
+  }
+
+  return { features, fieldNames };
 }
 
 export function applyFeatureDeletions(
@@ -512,16 +594,80 @@ export function applyFeatureDeletions(
     }
   }
 
-  const features =
-    deleteSet.size > 0
-      ? layer.features.filter((feature) => !deleteSet.has(feature.id))
-      : layer.features;
+  const deletedFeatures: DeletedFeatureRecord[] = [];
+  let features: GeoFeature[];
+  if (deleteSet.size > 0) {
+    features = [];
+    layer.features.forEach((feature, index) => {
+      if (deleteSet.has(feature.id)) {
+        deletedFeatures.push({
+          feature: structuredClone(feature),
+          originalIndex: index,
+        });
+      } else {
+        features.push(feature);
+      }
+    });
+  } else {
+    features = layer.features;
+  }
 
   return {
     features,
-    deletedCount: layer.features.length - features.length,
+    deletedCount: deletedFeatures.length,
     missingIds,
+    deletedFeatures,
   };
+}
+
+function isDeletedFeatureRecord(
+  item: DeletedFeatureRecord | GeoFeature,
+): item is DeletedFeatureRecord {
+  return "feature" in item && isPlainObject(item.feature);
+}
+
+export function revertFeatureDeletionPatch(
+  currentFeatures: GeoFeature[],
+  deletedFeatures: ReadonlyArray<DeletedFeatureRecord | GeoFeature>,
+): GeoFeature[] {
+  if (deletedFeatures.length === 0) return currentFeatures;
+
+  const seenIds = new Set(currentFeatures.map((feature) => feature.id));
+  const withIndex: Array<{ feature: GeoFeature; originalIndex: number; order: number }> = [];
+  const withoutIndex: GeoFeature[] = [];
+
+  deletedFeatures.forEach((item, order) => {
+    const feature = isDeletedFeatureRecord(item) ? item.feature : item;
+    if (!feature || typeof feature.id !== "string" || !feature.id || seenIds.has(feature.id)) {
+      return;
+    }
+    seenIds.add(feature.id);
+    const originalIndex = isDeletedFeatureRecord(item) ? item.originalIndex : undefined;
+    if (
+      typeof originalIndex === "number" &&
+      Number.isInteger(originalIndex) &&
+      originalIndex >= 0
+    ) {
+      withIndex.push({ feature, originalIndex, order });
+    } else {
+      withoutIndex.push(feature);
+    }
+  });
+
+  if (withIndex.length === 0 && withoutIndex.length === 0) {
+    return currentFeatures;
+  }
+
+  withIndex.sort((a, b) => a.originalIndex - b.originalIndex || a.order - b.order);
+  const result = [...currentFeatures];
+  for (const { feature, originalIndex } of withIndex) {
+    const insertAt = Math.min(originalIndex, result.length);
+    result.splice(insertAt, 0, structuredClone(feature));
+  }
+  for (const feature of withoutIndex) {
+    result.push(structuredClone(feature));
+  }
+  return result;
 }
 
 export function summarizeLayerForAgent(layer: DocumentLayer): AgentContextLayerSummary {

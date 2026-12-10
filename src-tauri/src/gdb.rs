@@ -285,6 +285,17 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Opt
     }
 }
 
+fn build_gdal_service_envelope(req_id: Option<u64>, result: Result<Value, String>) -> Value {
+    let mut envelope = match result {
+        Ok(value) => json!({"ok": true, "result": value}),
+        Err(error) => json!({"ok": false, "error": error}),
+    };
+    if let Some(id) = req_id {
+        envelope["reqId"] = json!(id);
+    }
+    envelope
+}
+
 /// Called before Tauri initialization; worker mode never opens a desktop window or database.
 pub fn worker_entry() -> Option<i32> {
     let args: Vec<_> = std::env::args_os().collect();
@@ -300,7 +311,7 @@ pub fn worker_entry() -> Option<i32> {
                 Ok(Some(bytes)) => bytes,
                 Ok(None) => return Some(0),
                 Err(error) => {
-                    let envelope = json!({"ok": false, "error": error});
+                    let envelope = build_gdal_service_envelope(None, Err(error));
                     if serde_json::to_writer(&mut stdout, &envelope).is_err() || stdout.write_all(b"\n").is_err() || stdout.flush().is_err() {
                         return Some(1);
                     }
@@ -308,14 +319,15 @@ pub fn worker_entry() -> Option<i32> {
                 }
             };
             if line.iter().all(|b| b.is_ascii_whitespace()) { continue; }
-            let result = match serde_json::from_slice::<Value>(&line) {
-                Ok(request) => crate::gdb_native::handle_request(root, &request),
-                Err(_) => Err("GDB_REQUEST_INVALID: invalid input JSON".into()),
+            let (req_id, result) = match serde_json::from_slice::<Value>(&line) {
+                Ok(request) => {
+                    let req_id = request.get("reqId").and_then(Value::as_u64);
+                    let res = crate::gdb_native::handle_request(root, &request);
+                    (req_id, res)
+                }
+                Err(_) => (None, Err("GDB_REQUEST_INVALID: invalid input JSON".into())),
             };
-            let envelope = match result {
-                Ok(value) => json!({"ok": true, "result": value}),
-                Err(error) => json!({"ok": false, "error": error}),
-            };
+            let envelope = build_gdal_service_envelope(req_id, result);
             if serde_json::to_writer(&mut stdout, &envelope).is_err() || stdout.write_all(b"\n").is_err() || stdout.flush().is_err() {
                 return Some(1);
             }
@@ -384,5 +396,24 @@ mod tests {
         assert!(read_bounded_line(&mut reader, 10).is_err());
         assert_eq!(read_bounded_line(&mut reader, 64).unwrap().unwrap(), b"{\"ok\":true}");
         assert!(read_bounded_line(&mut reader, 64).unwrap().is_none());
+    }
+    #[test]
+    fn gdal_service_envelope_echoes_req_id_and_gdb_source_rejects_credentials() {
+        let ok_env = build_gdal_service_envelope(Some(42), Ok(json!({"layers": []})));
+        assert_eq!(ok_env["ok"], true);
+        assert_eq!(ok_env["reqId"], 42);
+        let err_env = build_gdal_service_envelope(Some(43), Err("GDB_FAILED".into()));
+        assert_eq!(err_env["ok"], false);
+        assert_eq!(err_env["reqId"], 43);
+        let no_id = build_gdal_service_envelope(None, Err("GDB_REQUEST_INVALID".into()));
+        assert!(no_id.get("reqId").is_none());
+
+        let temp = tempfile::tempdir().unwrap();
+        let cred_gdb = temp.path().join("_credentials").join("secret.gdb");
+        fs::create_dir_all(&cred_gdb).unwrap();
+        assert!(source_path(&cred_gdb).is_err());
+        assert!(source_path(Path::new(r"\\attacker\share\data.gdb")).is_err());
+        assert!(source_path(Path::new(r"C:\tmp\data.gdb:stream")).is_err());
+        assert!(source_path(&temp.path().join("_CREDE~1").join("data.gdb")).is_err());
     }
 }

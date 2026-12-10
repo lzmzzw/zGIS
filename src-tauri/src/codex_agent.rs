@@ -883,4 +883,53 @@ mod tests {
         remove_session_root(&root, AgentCli::Codex);
         assert!(!root.exists());
     }
+
+    mod redactor_proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(64))]
+            #[test]
+            fn stream_redactor_matches_whole_string_replace_across_arbitrary_utf8_splits(
+                token in "[a-zA-Z0-9_\\-密钥αβ]{1,16}",
+                parts in prop::collection::vec(prop_oneof![
+                    Just("__TOKEN__".to_string()),
+                    "[a-zA-Z0-9 中文🎯\\r\\n\\t:=/\\\\]{0,20}",
+                ], 1..12),
+                split_weights in prop::collection::vec(0usize..100, 1..20),
+            ) {
+                let text: String = parts
+                    .into_iter()
+                    .map(|p| if p == "__TOKEN__" { token.clone() } else { p })
+                    .collect();
+                let boundaries: Vec<usize> = text
+                    .char_indices()
+                    .map(|(i, _)| i)
+                    .chain(std::iter::once(text.len()))
+                    .collect();
+                let mut cut_indices = vec![0usize];
+                for w in split_weights {
+                    let pos = boundaries[w % boundaries.len()];
+                    cut_indices.push(pos);
+                }
+                cut_indices.push(text.len());
+                cut_indices.sort_unstable();
+                cut_indices.dedup();
+
+                let mut redactor = StreamRedactor::new(token.clone());
+                let mut combined = String::new();
+                for pair in cut_indices.windows(2) {
+                    combined.push_str(&redactor.push(&text[pair[0]..pair[1]], false));
+                }
+                combined.push_str(&redactor.push("", true));
+
+                let expected = text.replace(&token, "[已脱敏]");
+                prop_assert_eq!(&combined, &expected);
+                if !"[已脱敏]".contains(&token) {
+                    prop_assert!(!combined.contains(&token));
+                }
+            }
+        }
+    }
 }

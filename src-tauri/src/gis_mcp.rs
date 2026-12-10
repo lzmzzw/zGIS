@@ -216,7 +216,6 @@ impl GisMcp {
         }
     }
     fn stop_listener(&self) -> Option<JoinHandle<()>> {
-        self.ui_bridge.cancel_pending();
         let mut i = self.lock_inner();
         crate::analysis_runtime::global().cancel_owner(&self.owner(i.generation));
         i.generation += 1;
@@ -232,6 +231,7 @@ impl GisMcp {
         // Accepted publications survive transport restarts until the desktop acknowledges them.
         i.startup_error = None;
         drop(i);
+        self.ui_bridge.cancel_pending();
         drop(results);
         if let Some(path) = conn_file {
             mcp_v2::remove_connection_file_if_owned(&path, &self.instance_id);
@@ -598,14 +598,14 @@ async fn health(
     ))
 }
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+    let max_len = a.len().max(b.len());
+    let mut diff = std::hint::black_box((a.len() ^ b.len()) as u64);
+    for idx in 0..max_len {
+        let x = if idx < a.len() { a[idx] } else { 0 };
+        let y = if idx < b.len() { b[idx] } else { 0 };
+        diff |= std::hint::black_box(u64::from(x ^ y));
     }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 async fn handle(
@@ -815,6 +815,8 @@ fn is_heavy_tool(name: &str, args: &Value) -> bool {
 fn classify_error_code(e: &str) -> &'static str {
     if e.starts_with("BATCH_L3_FORBIDDEN:") {
         "BATCH_L3_FORBIDDEN"
+    } else if e.starts_with("BATCH_ATOMIC_UI_FORBIDDEN:") {
+        "BATCH_ATOMIC_UI_FORBIDDEN"
     } else if e.starts_with("BATCH_STEP_FAILED:") {
         "BATCH_STEP_FAILED"
     } else if e.starts_with("UI_CONTROL_UNAVAILABLE:") {
@@ -1608,14 +1610,35 @@ fn call(m: &GisMcp, name: &str, args: &Value) -> Result<Value, String> {
 fn call_expected(m: &GisMcp, name: &str, args: &Value, generation: u64) -> Result<Value, String> {
     call_expected_session(m, name, args, generation, "default")
 }
-fn check_if_revision(i: &Inner, args: &Value) -> Result<(), String> {
-    if let Some(expected) = args["ifRevision"].as_u64() {
-        if i.workspace_revision != expected {
+fn check_expected_revision(i: &Inner, expected: Option<u64>) -> Result<(), String> {
+    if let Some(exp) = expected {
+        if i.workspace_revision != exp {
             return Err(format!(
-                "REVISION_CONFLICT: 预期工作区版本 {expected}，当前为 {}，请重新调用 zgis_context",
+                "REVISION_CONFLICT: 预期工作区版本 {exp}，当前为 {}，请重新调用 zgis_context",
                 i.workspace_revision
             ));
         }
+    }
+    Ok(())
+}
+fn check_if_revision(i: &Inner, args: &Value) -> Result<(), String> {
+    check_expected_revision(i, args["ifRevision"].as_u64())
+}
+fn forward_if_revision(inner_args: &mut Value, expected: Option<u64>) -> Result<(), String> {
+    let Some(rev) = expected else {
+        return Ok(());
+    };
+    let Some(obj) = inner_args.as_object_mut() else {
+        return Ok(());
+    };
+    if let Some(existing) = obj.get("ifRevision") {
+        if existing.as_u64() != Some(rev) {
+            return Err(format!(
+                "REVISION_CONFLICT: 外层与内层 ifRevision 冲突（预期 {rev}）"
+            ));
+        }
+    } else {
+        obj.insert("ifRevision".into(), json!(rev));
     }
     Ok(())
 }
@@ -1742,7 +1765,8 @@ fn call_expected_with_sample(
                 if matches!(target_tool, "zgis_call" | "zgis_context" | "zgis_discover_tools" | "zgis_read" | "zgis_jobs") {
                     return Err("zgis_call 仅用于调用目录中的具体分析或管理工具，禁止嵌套调用自身".into());
                 }
-                let inner_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let mut inner_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let outer_rev = args["ifRevision"].as_u64();
                 let sample_limit = args["sampleLimit"].as_u64().unwrap_or(0) as usize;
                 let idem_key = args["idempotencyKey"].as_str().map(str::to_owned);
                 let args_hash = idem_key
@@ -1750,12 +1774,15 @@ fn call_expected_with_sample(
                     .map(|_| IdempotencyStore::hash_args(target_tool, &inner_args));
                 {
                     let mut i = current_inner(m, generation)?;
-                    check_if_revision(&i, args)?;
+                    check_expected_revision(&i, outer_rev)?;
                     if let (Some(key), Some(hash)) = (&idem_key, &args_hash) {
                         if let Some(replayed) = i.idempotency.lookup(session_id, key, hash)? {
                             return Ok(replayed);
                         }
                     }
+                }
+                if matches!(target_tool, "publish_result" | "zgis_batch") {
+                    forward_if_revision(&mut inner_args, outer_rev)?;
                 }
                 let response = call_expected_with_sample(
                     m,
@@ -1902,11 +1929,13 @@ fn call_expected_with_sample(
         }
         "inspect_excel_sheets" => {
             let path = std::path::Path::new(args["path"].as_str().unwrap());
+            crate::reject_credentials_path(path)?;
             let preview = crate::excel_import::preview_excel(path, args["sheet"].as_str())?;
             serde_json::to_value(preview).map_err(|_| "序列化 Excel 预览失败".into())
         }
         "inspect_gdb_layers" => {
             let path = std::path::Path::new(args["path"].as_str().unwrap());
+            crate::reject_credentials_path(path)?;
             let root = crate::proj_crs::default_runtime_root()?;
             crate::proj_crs::inspect_dataset(&root, path)
         }
@@ -1935,15 +1964,16 @@ fn call_expected_with_sample(
         "plan_split_by_attribute" => {
             let (features, _) = source_for_session(m, &args["source"], generation, session_id)?;
             let field = args["field"].as_str().unwrap();
-            let output_dir = std::path::Path::new(args["outputDir"].as_str().unwrap());
+            let output_dir = crate::ensure_safe_local_path(args["outputDir"].as_str().unwrap(), true)?;
             let format = args["format"].as_str().unwrap_or("geojson");
             let prefix = args["prefix"].as_str();
-            let plan = crate::split_export::plan_split_export(&features, field, output_dir, format, prefix)?;
+            let plan = crate::split_export::plan_split_export(&features, field, &output_dir, format, prefix)?;
             serde_json::to_value(plan).map_err(|_| "序列化拆分计划失败".into())
         }
         "load_vector_file" => {
             let path_str = args["path"].as_str().unwrap();
             let path = std::path::Path::new(path_str);
+            crate::reject_credentials_path(path)?;
             let lower = path_str.to_ascii_lowercase();
             let sample_limit = args["sampleLimit"]
                 .as_u64()
@@ -2243,14 +2273,15 @@ fn execute_zgis_batch(
     let mut step_summaries: Vec<Value> = Vec::with_capacity(parsed.steps.len());
     let mut created_results: Vec<String> = Vec::new();
     let mut created_publications: Vec<String> = Vec::new();
+    let mut expected_rev = parsed.if_revision;
 
     for (idx, step) in parsed.steps.iter().enumerate() {
         crate::analysis_runtime::checkpoint()?;
-        let resolved_args = match crate::mcp_batch::resolve_refs(&step.args, &outputs) {
+        let mut resolved_args = match crate::mcp_batch::resolve_refs(&step.args, &outputs) {
             Ok(v) => v,
             Err(err) => {
                 if parsed.atomic {
-                    rollback_batch(m, generation, session_id, &created_results, &created_publications, initial_revision);
+                    rollback_batch(m, generation, session_id, &created_results, &created_publications);
                 }
                 return Err(format!(
                     "BATCH_STEP_FAILED: 步骤 {} ({}, index={idx}) 引用解析失败：{err}",
@@ -2258,11 +2289,22 @@ fn execute_zgis_batch(
                 ));
             }
         };
+        if step.tool == "publish_result" {
+            if let Err(err) = forward_if_revision(&mut resolved_args, expected_rev) {
+                if parsed.atomic {
+                    rollback_batch(m, generation, session_id, &created_results, &created_publications);
+                }
+                return Err(format!(
+                    "BATCH_STEP_FAILED: 步骤 {} ({}, index={idx}) 执行失败：{err}",
+                    step.id, step.tool
+                ));
+            }
+        }
         let step_out = match call_expected_with_sample(m, &step.tool, &resolved_args, generation, session_id, 0) {
             Ok(v) => v,
             Err(err) => {
                 if parsed.atomic {
-                    rollback_batch(m, generation, session_id, &created_results, &created_publications, initial_revision);
+                    rollback_batch(m, generation, session_id, &created_results, &created_publications);
                 }
                 return Err(format!(
                     "BATCH_STEP_FAILED: 步骤 {} ({}, index={idx}) 执行失败：{err}",
@@ -2276,6 +2318,11 @@ fn execute_zgis_batch(
             {
                 if let Some(pid) = step_out["resultId"].as_str() {
                     created_publications.push(pid.to_owned());
+                }
+                if expected_rev.is_some() {
+                    expected_rev = step_out["workspaceRevision"]
+                        .as_u64()
+                        .or_else(|| expected_rev.map(|r| r.saturating_add(1)));
                 }
             }
         } else if let Some(rid) = step_out["resultId"].as_str() {
@@ -2336,7 +2383,6 @@ fn rollback_batch(
     session_id: &str,
     created_results: &[String],
     created_publications: &[String],
-    initial_revision: u64,
 ) {
     let mut dropped_results = Vec::new();
     let mut dropped_pubs = Vec::new();
@@ -2358,7 +2404,10 @@ fn rollback_batch(
                 idx += 1;
             }
         }
-        i.workspace_revision = initial_revision;
+        // Keep workspace_revision strictly monotonic; never rewind across concurrent updates.
+        if !dropped_pubs.is_empty() {
+            i.workspace_revision = i.workspace_revision.saturating_add(1);
+        }
     }
     drop(dropped_results);
     drop(dropped_pubs);
@@ -2392,7 +2441,8 @@ async fn dispatch_mcp_tool(
         ) {
             return Err("zgis_call 仅用于调用目录中的具体分析或管理工具，禁止嵌套调用自身".into());
         }
-        let inner_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        let mut inner_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        let outer_rev = args["ifRevision"].as_u64();
         let sample_limit = args["sampleLimit"].as_u64().unwrap_or(0) as usize;
         let is_l3 = is_l3_tool(&target_tool);
         let idem_key = if is_l3 {
@@ -2405,7 +2455,7 @@ async fn dispatch_mcp_tool(
             .map(|_| IdempotencyStore::hash_args(&target_tool, &inner_args));
         {
             let mut i = current_inner(m, generation)?;
-            check_if_revision(&i, args)?;
+            check_expected_revision(&i, outer_rev)?;
             if let (Some(key), Some(hash)) = (&idem_key, &args_hash) {
                 if let Some(replayed) = i.idempotency.lookup(session_id, key, hash)? {
                     return Ok(replayed);
@@ -2413,8 +2463,9 @@ async fn dispatch_mcp_tool(
             }
         }
         let response = if is_bridge_tool(&target_tool) {
-            call_bridge_tool(m, &target_tool, &inner_args, generation, session_id).await?
+            call_bridge_tool(m, &target_tool, &inner_args, generation, session_id, outer_rev).await?
         } else if target_tool == "zgis_batch" {
+            forward_if_revision(&mut inner_args, outer_rev)?;
             execute_zgis_batch_dispatch(
                 m,
                 &inner_args,
@@ -2425,6 +2476,9 @@ async fn dispatch_mcp_tool(
             )
             .await?
         } else {
+            if target_tool == "publish_result" {
+                forward_if_revision(&mut inner_args, outer_rev)?;
+            }
             run_sync_tool_on_blocking(
                 m,
                 &target_tool,
@@ -2448,7 +2502,7 @@ async fn dispatch_mcp_tool(
     }
 
     if is_bridge_tool(name) {
-        return call_bridge_tool(m, name, args, generation, session_id).await;
+        return call_bridge_tool(m, name, args, generation, session_id, None).await;
     }
 
     if name == "zgis_batch" {
@@ -2556,31 +2610,24 @@ async fn execute_zgis_batch_dispatch(
         .idempotency_key
         .as_ref()
         .map(|_| IdempotencyStore::hash_args("zgis_batch", args));
-    let initial_revision = {
+    {
         let mut i = current_inner(m, generation)?;
-        if let Some(expected) = parsed.if_revision {
-            if i.workspace_revision != expected {
-                return Err(format!(
-                    "REVISION_CONFLICT: 预期工作区版本 {expected}，当前为 {}，请重新调用 zgis_context",
-                    i.workspace_revision
-                ));
-            }
-        }
+        check_expected_revision(&i, parsed.if_revision)?;
         if let (Some(key), Some(hash)) = (&parsed.idempotency_key, &args_hash) {
             if let Some(replayed) = i.idempotency.lookup(session_id, key, hash)? {
                 return Ok(replayed);
             }
         }
-        i.workspace_revision
-    };
+    }
 
     let mut outputs: HashMap<String, Value> = HashMap::new();
     let mut step_summaries: Vec<Value> = Vec::with_capacity(parsed.steps.len());
     let mut created_results: Vec<String> = Vec::new();
     let mut created_publications: Vec<String> = Vec::new();
+    let mut expected_rev = parsed.if_revision;
 
     for (idx, step) in parsed.steps.iter().enumerate() {
-        let resolved_args = match crate::mcp_batch::resolve_refs(&step.args, &outputs) {
+        let mut resolved_args = match crate::mcp_batch::resolve_refs(&step.args, &outputs) {
             Ok(v) => v,
             Err(err) => {
                 if parsed.atomic {
@@ -2590,7 +2637,6 @@ async fn execute_zgis_batch_dispatch(
                         session_id,
                         &created_results,
                         &created_publications,
-                        initial_revision,
                     );
                 }
                 return Err(format!(
@@ -2599,8 +2645,25 @@ async fn execute_zgis_batch_dispatch(
                 ));
             }
         };
+        if step.tool == "publish_result" {
+            if let Err(err) = forward_if_revision(&mut resolved_args, expected_rev) {
+                if parsed.atomic {
+                    rollback_batch(
+                        m,
+                        generation,
+                        session_id,
+                        &created_results,
+                        &created_publications,
+                    );
+                }
+                return Err(format!(
+                    "BATCH_STEP_FAILED: 步骤 {} ({}, index={idx}) 执行失败：{err}",
+                    step.id, step.tool
+                ));
+            }
+        }
         let step_result = if is_bridge_tool(&step.tool) {
-            call_bridge_tool(m, &step.tool, &resolved_args, generation, session_id).await
+            call_bridge_tool(m, &step.tool, &resolved_args, generation, session_id, expected_rev).await
         } else {
             let step_job = format!("{runtime_job_id}:{}", step.id);
             run_sync_tool_on_blocking(
@@ -2626,7 +2689,6 @@ async fn execute_zgis_batch_dispatch(
                         session_id,
                         &created_results,
                         &created_publications,
-                        initial_revision,
                     );
                 }
                 return Err(format!(
@@ -2641,6 +2703,11 @@ async fn execute_zgis_batch_dispatch(
             {
                 if let Some(pid) = step_out["resultId"].as_str() {
                     created_publications.push(pid.to_owned());
+                }
+                if expected_rev.is_some() {
+                    expected_rev = step_out["workspaceRevision"]
+                        .as_u64()
+                        .or_else(|| expected_rev.map(|r| r.saturating_add(1)));
                 }
             }
         } else if let Some(rid) = step_out["resultId"].as_str() {
@@ -2739,42 +2806,7 @@ fn validate_wgs84_bbox(raw: &Value) -> Result<[f64; 4], String> {
 }
 
 fn validate_export_path(raw: &str, allow_dir: bool) -> Result<PathBuf, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("导出路径不能为空".into());
-    }
-    if trimmed.contains('\0') {
-        return Err("导出路径包含非法字符".into());
-    }
-    let path = PathBuf::from(trimmed);
-    if !path.is_absolute() {
-        return Err("导出路径必须为绝对路径".into());
-    }
-    for comp in path.components() {
-        if matches!(comp, std::path::Component::ParentDir) {
-            return Err("导出路径不能包含上级目录跳转".into());
-        }
-        if comp
-            .as_os_str()
-            .to_string_lossy()
-            .eq_ignore_ascii_case("_credentials")
-        {
-            return Err("禁止导出至凭据目录".into());
-        }
-    }
-    if allow_dir {
-        if path.exists() && !path.is_dir() {
-            return Err("指定的输出路径已存在且不是目录".into());
-        }
-    } else {
-        if path.file_name().is_none() {
-            return Err("导出路径缺少有效文件名".into());
-        }
-        if path.is_dir() {
-            return Err("导出目标路径不能是目录".into());
-        }
-    }
-    Ok(path)
+    crate::ensure_safe_local_path(raw, allow_dir)
 }
 
 fn extract_source_features(
@@ -2823,15 +2855,41 @@ fn extract_source_features(
     }
 }
 
+async fn send_ui_command_checked(
+    m: &GisMcp,
+    generation: u64,
+    expected_revision: Option<u64>,
+    tool: &str,
+    level: &str,
+    summary: String,
+    payload: Value,
+) -> Result<Value, String> {
+    {
+        let i = current_inner(m, generation)?;
+        check_expected_revision(&i, expected_revision)?;
+    }
+    let res = m
+        .ui_bridge
+        .ui
+        .send_command(tool, level, summary, payload)
+        .await?;
+    if m.lock_inner().generation != generation {
+        return Err("会话授权已改变".into());
+    }
+    Ok(res)
+}
+
 async fn call_bridge_tool(
     m: &GisMcp,
     name: &str,
     args: &Value,
     generation: u64,
     session_id: &str,
+    expected_revision: Option<u64>,
 ) -> Result<Value, String> {
-    if m.lock_inner().generation != generation {
-        return Err("会话授权已改变".into());
+    {
+        let i = current_inner(m, generation)?;
+        check_expected_revision(&i, expected_revision)?;
     }
     let d = definition_catalog()
         .iter()
@@ -2855,21 +2913,32 @@ async fn call_bridge_tool(
             } else {
                 format!("隐藏图层「{label}」")
             };
-            m.ui_bridge
-                .ui
-                .send_command("set_layer_visibility", "L1", summary, args.clone())
-                .await
+            send_ui_command_checked(
+                m,
+                generation,
+                expected_revision,
+                "set_layer_visibility",
+                "L1",
+                summary,
+                args.clone(),
+            )
+            .await
         }
         "set_layer_style" => {
             let layer_id = args["layerId"].as_str().unwrap();
             let label = layer_display_label(m, layer_id);
             let mode = args["mode"].as_str().unwrap_or("style");
             let summary = format!("调整图层「{label}」样式（{mode}）");
-            let res = m
-                .ui_bridge
-                .ui
-                .send_command("set_layer_style", "L1", summary, args.clone())
-                .await?;
+            let res = send_ui_command_checked(
+                m,
+                generation,
+                expected_revision,
+                "set_layer_style",
+                "L1",
+                summary,
+                args.clone(),
+            )
+            .await?;
             if let Ok(mut i) = current_inner(m, generation) {
                 i.style_revision = i.style_revision.saturating_add(1);
             }
@@ -2887,10 +2956,16 @@ async fn call_bridge_tool(
             } else {
                 "缩放至全部可见图层".to_owned()
             };
-            m.ui_bridge
-                .ui
-                .send_command("zoom_to_layer", "L1", summary, args.clone())
-                .await
+            send_ui_command_checked(
+                m,
+                generation,
+                expected_revision,
+                "zoom_to_layer",
+                "L1",
+                summary,
+                args.clone(),
+            )
+            .await
         }
         "select_features" => {
             let layer_id = args["layerId"].as_str().unwrap();
@@ -2901,10 +2976,16 @@ async fn call_bridge_tool(
             } else {
                 format!("在图层「{label}」中选中 {count} 个要素")
             };
-            m.ui_bridge
-                .ui
-                .send_command("select_features", "L1", summary, args.clone())
-                .await
+            send_ui_command_checked(
+                m,
+                generation,
+                expected_revision,
+                "select_features",
+                "L1",
+                summary,
+                args.clone(),
+            )
+            .await
         }
         "set_basemap" => {
             if args.get("basemapId").is_none() && args.get("visible").is_none() {
@@ -2924,10 +3005,16 @@ async fn call_bridge_tool(
                 }
                 (None, None) => unreachable!(),
             };
-            m.ui_bridge
-                .ui
-                .send_command("set_basemap", "L1", summary, args.clone())
-                .await
+            send_ui_command_checked(
+                m,
+                generation,
+                expected_revision,
+                "set_basemap",
+                "L1",
+                summary,
+                args.clone(),
+            )
+            .await
         }
         "rename_layer" => {
             let layer_id = args["layerId"].as_str().unwrap();
@@ -2941,10 +3028,16 @@ async fn call_bridge_tool(
                 "layerId": layer_id,
                 "displayName": trimmed,
             });
-            m.ui_bridge
-                .ui
-                .send_command("rename_layer", "L1", summary, payload)
-                .await
+            send_ui_command_checked(
+                m,
+                generation,
+                expected_revision,
+                "rename_layer",
+                "L1",
+                summary,
+                payload,
+            )
+            .await
         }
         "update_feature_attributes" => {
             let layer_id = args["layerId"].as_str().unwrap();
@@ -2967,10 +3060,16 @@ async fn call_bridge_tool(
             }
             let label = layer_display_label(m, layer_id);
             let summary = format!("更新图层「{label}」中 {} 条要素属性", updates.len());
-            m.ui_bridge
-                .ui
-                .send_command("update_feature_attributes", "L2", summary, args.clone())
-                .await
+            send_ui_command_checked(
+                m,
+                generation,
+                expected_revision,
+                "update_feature_attributes",
+                "L2",
+                summary,
+                args.clone(),
+            )
+            .await
         }
         "delete_features" => {
             let layer_id = args["layerId"].as_str().unwrap();
@@ -2980,10 +3079,16 @@ async fn call_bridge_tool(
             }
             let label = layer_display_label(m, layer_id);
             let summary = format!("从图层「{label}」工作副本删除 {} 个要素", ids.len());
-            m.ui_bridge
-                .ui
-                .send_command("delete_features", "L2", summary, args.clone())
-                .await
+            send_ui_command_checked(
+                m,
+                generation,
+                expected_revision,
+                "delete_features",
+                "L2",
+                summary,
+                args.clone(),
+            )
+            .await
         }
         "split_layer_to_memory" => {
             let (features, source_label) =
@@ -3006,11 +3111,16 @@ async fn call_bridge_tool(
                 "layers": layers,
                 "sourceLabel": source_label,
             });
-            let ack = m
-                .ui_bridge
-                .ui
-                .send_command("split_layer_to_memory", "L2", summary, payload)
-                .await?;
+            let ack = send_ui_command_checked(
+                m,
+                generation,
+                expected_revision,
+                "split_layer_to_memory",
+                "L2",
+                summary,
+                payload,
+            )
+            .await?;
             Ok(json!({
                 "split": true,
                 "field": field,
@@ -3019,9 +3129,9 @@ async fn call_bridge_tool(
                 "uiResult": ack,
             }))
         }
-        "export_layer" => export_layer_tool(m, args, generation, session_id).await,
+        "export_layer" => export_layer_tool(m, args, generation, session_id, expected_revision).await,
         "export_split_by_attribute" => {
-            export_split_by_attribute_tool(m, args, generation, session_id).await
+            export_split_by_attribute_tool(m, args, generation, session_id, expected_revision).await
         }
         _ => Err("未知工具".into()),
     }
@@ -3032,6 +3142,7 @@ async fn export_layer_tool(
     args: &Value,
     generation: u64,
     session_id: &str,
+    expected_revision: Option<u64>,
 ) -> Result<Value, String> {
     let path_str = args["path"].as_str().unwrap();
     let format = args["format"].as_str().unwrap();
@@ -3118,6 +3229,7 @@ async fn export_layer_tool(
         return Err("目标文件已存在，如需覆盖请显式传 overwrite=true 并经桌面确认".into());
     }
 
+    let overwrite_warning = exists;
     let req = L3RequestInput {
         session_id: session_id.to_owned(),
         tool: "export_layer".into(),
@@ -3127,8 +3239,25 @@ async fn export_layer_tool(
         summary: format!("将 {feature_count} 个要素导出为 {format} 文件"),
         file_count: 1,
         estimated_bytes,
-        overwrite_warning: exists,
+        overwrite_warning,
     };
+
+    if let Err(err) = (|| {
+        let i = current_inner(m, generation)?;
+        check_expected_revision(&i, expected_revision)
+    })() {
+        m.log_l3_audit(
+            "export_layer",
+            "error",
+            false,
+            &target_name,
+            format,
+            0,
+            0,
+            "会话授权或工作区版本已改变",
+        );
+        return Err(err);
+    }
 
     if let Err(err) = m.ui_bridge.l3.request_approval(req).await {
         let status = if err.starts_with("USER_REJECTED:") {
@@ -3149,7 +3278,10 @@ async fn export_layer_tool(
         return Err(err);
     }
 
-    if m.lock_inner().generation != generation {
+    if let Err(err) = (|| {
+        let i = current_inner(m, generation)?;
+        check_expected_revision(&i, expected_revision)
+    })() {
         m.log_l3_audit(
             "export_layer",
             "error",
@@ -3158,14 +3290,16 @@ async fn export_layer_tool(
             format,
             0,
             0,
-            "会话授权已改变",
+            "会话授权或工作区版本已改变",
         );
-        return Err("会话授权已改变".into());
+        return Err(err);
     }
 
     let gdal_root = resolve_gdal_root_opt(m);
     let format_owned = format.to_owned();
     let target_clone = target_path.clone();
+    // Only allow overwriting if the user explicitly saw & approved overwrite_warning=true.
+    let allow_overwrite = overwrite_warning;
     let export_result = tokio::task::spawn_blocking(move || {
         export_layer_blocking(
             gdal_root.as_deref(),
@@ -3175,7 +3309,7 @@ async fn export_layer_tool(
             layer_name_arg.as_deref(),
             &default_label,
             crs_arg.as_deref(),
-            overwrite,
+            allow_overwrite,
         )
     })
     .await
@@ -3223,6 +3357,7 @@ async fn export_split_by_attribute_tool(
     args: &Value,
     generation: u64,
     session_id: &str,
+    expected_revision: Option<u64>,
 ) -> Result<Value, String> {
     let field = args["field"].as_str().unwrap().to_owned();
     let output_dir_str = args["outputDir"].as_str().unwrap().to_owned();
@@ -3341,6 +3476,23 @@ async fn export_split_by_attribute_tool(
         overwrite_warning: !plan.conflicts.is_empty(),
     };
 
+    if let Err(err) = (|| {
+        let i = current_inner(m, generation)?;
+        check_expected_revision(&i, expected_revision)
+    })() {
+        m.log_l3_audit(
+            "export_split_by_attribute",
+            "error",
+            false,
+            &dir_name,
+            &format,
+            0,
+            0,
+            "会话授权或工作区版本已改变",
+        );
+        return Err(err);
+    }
+
     if let Err(err) = m.ui_bridge.l3.request_approval(req).await {
         let status = if err.starts_with("USER_REJECTED:") {
             "rejected"
@@ -3360,7 +3512,10 @@ async fn export_split_by_attribute_tool(
         return Err(err);
     }
 
-    if m.lock_inner().generation != generation {
+    if let Err(err) = (|| {
+        let i = current_inner(m, generation)?;
+        check_expected_revision(&i, expected_revision)
+    })() {
         m.log_l3_audit(
             "export_split_by_attribute",
             "error",
@@ -3369,9 +3524,9 @@ async fn export_split_by_attribute_tool(
             &format,
             0,
             0,
-            "会话授权已改变",
+            "会话授权或工作区版本已改变",
         );
-        return Err("会话授权已改变".into());
+        return Err(err);
     }
 
     let gdal_root = resolve_gdal_root_opt(m);
@@ -4961,7 +5116,10 @@ mod tests {
         let err = call(&m, "zgis_batch", &fail_batch).unwrap_err();
         assert!(err.starts_with("BATCH_STEP_FAILED:"));
         assert_eq!(m.inner.lock().unwrap().queue.len(), before_queue);
-        assert_eq!(m.inner.lock().unwrap().workspace_revision, before_rev);
+        assert!(
+            m.inner.lock().unwrap().workspace_revision > before_rev,
+            "workspace_revision must stay strictly monotonic after rollback"
+        );
     }
 
     #[tokio::test]
@@ -5425,6 +5583,351 @@ mod tests {
         assert!(audit.iter().any(|e| e["tool"] == "export_layer" && e["approved"] == false));
         assert!(audit.iter().any(|e| e["tool"] == "export_layer" && e["approved"] == true && e["fileCount"] == 1));
         assert!(audit.iter().any(|e| e["tool"] == "export_split_by_attribute" && e["approved"] == true && e["fileCount"] == 2));
+    }
+
+    #[test]
+    fn ct_eq_verifies_equal_unequal_and_different_lengths() {
+        assert!(ct_eq(b"", b""));
+        assert!(ct_eq(b"Bearer abc-123", b"Bearer abc-123"));
+        assert!(!ct_eq(b"Bearer abc-123", b"Bearer abc-124"));
+        assert!(!ct_eq(b"Bearer abc-123", b"Bearer abc-12"));
+        assert!(!ct_eq(b"Bearer abc-12", b"Bearer abc-123"));
+        assert!(!ct_eq(b"", b"x"));
+    }
+
+    #[tokio::test]
+    async fn stop_listener_bumps_generation_before_cancel_and_bridge_rejects_stale_generation() {
+        let m = GisMcp::default();
+        let layer = json!({"id": "l1", "name": "L1", "features": [test_feature(0)]});
+        sync_workspace(&m, vec![layer], Some("l1".into()), false, vec![]).unwrap();
+
+        m.ui_bridge().ui.set_test_hook(Some(Arc::new(|_cmd| {})));
+        m.ui_bridge()
+            .ui
+            .set_timeout_override(Some(Duration::from_secs(30)));
+
+        let gen0 = m.lock_inner().generation;
+        let m_task = m.clone();
+        let pending_ui = tokio::spawn(async move {
+            call_bridge_tool(
+                &m_task,
+                "set_layer_visibility",
+                &json!({"layerId": "l1", "visible": false}),
+                gen0,
+                "s1",
+                None,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let _ = m.stop_listener();
+        assert_eq!(m.lock_inner().generation, gen0 + 1);
+        let cancelled = pending_ui.await.unwrap().unwrap_err();
+        assert!(
+            cancelled.starts_with("UI_CONTROL_UNAVAILABLE:") || cancelled.contains("会话授权已改变"),
+            "unexpected error after stop_listener: {cancelled}"
+        );
+
+        // Stale generation call is immediately rejected before touching UI bridge
+        let stale_err = call_bridge_tool(
+            &m,
+            "set_layer_visibility",
+            &json!({"layerId": "l1", "visible": true}),
+            gen0,
+            "s1",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(stale_err.contains("会话授权已改变"));
+    }
+
+    #[tokio::test]
+    async fn rollback_keeps_monotonic_revision_and_if_revision_is_rechecked_at_commit() {
+        let m = GisMcp::default();
+        let layer = json!({"id": "l1", "name": "L1", "features": [test_feature(0)]});
+        sync_workspace(&m, vec![layer.clone()], Some("l1".into()), false, vec![]).unwrap();
+        let rev1 = m.lock_inner().workspace_revision;
+
+        // 1. Concurrent sync advances revision; rollback must NOT rewind below concurrent revision
+        let res = cache(&m, vec![test_feature(0)], json!({}), vec![], 0, true).unwrap();
+        let rid = res["resultId"].as_str().unwrap().to_owned();
+        call(&m, "publish_result", &json!({"resultId": rid, "name": "p1"})).unwrap();
+        // Simulate concurrent workspace sync raising revision further
+        sync_workspace(&m, vec![layer.clone()], Some("l1".into()), false, vec![]).unwrap();
+        let rev_after_concurrent_sync = m.lock_inner().workspace_revision;
+        rollback_batch(
+            &m,
+            0,
+            "default",
+            std::slice::from_ref(&rid),
+            std::slice::from_ref(&rid),
+        );
+        assert!(
+            m.lock_inner().workspace_revision > rev_after_concurrent_sync,
+            "rollback must never rewind workspace_revision"
+        );
+
+        // 2. zgis_call forwards ifRevision to publish_result and detects mismatch
+        let res2 = cache(&m, vec![test_feature(0)], json!({}), vec![], 0, true).unwrap();
+        let rid2 = res2["resultId"].as_str().unwrap().to_owned();
+        let stale_pub = dispatch_mcp_tool(
+            &m,
+            "zgis_call",
+            &json!({
+                "tool": "publish_result",
+                "arguments": {"resultId": rid2, "name": "stale"},
+                "ifRevision": rev1
+            }),
+            0,
+            "default",
+            "owner",
+            "j1",
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(stale_pub.starts_with("REVISION_CONFLICT:"));
+
+        // 3. zgis_call with ifRevision on export_layer re-checks revision AFTER L3 approval!
+        let dir = tempfile::tempdir().unwrap();
+        let out_path = dir.path().join("rev_check.geojson");
+        let current_rev = m.lock_inner().workspace_revision;
+        let m_for_hook = m.clone();
+        let layer_for_hook = layer.clone();
+        m.ui_bridge().l3.set_on_request_hook(Some(Arc::new(move |action| {
+            // Mutate workspace revision during the L3 approval window
+            sync_workspace(&m_for_hook, vec![layer_for_hook.clone()], Some("l1".into()), false, vec![]).unwrap();
+            m_for_hook.ui_bridge().l3.decide(&action.request_id, true);
+        })));
+        let rev_export_err = dispatch_mcp_tool(
+            &m,
+            "zgis_call",
+            &json!({
+                "tool": "export_layer",
+                "arguments": {"layerId": "l1", "path": out_path.to_string_lossy(), "format": "geojson"},
+                "ifRevision": current_rev
+            }),
+            0,
+            "default",
+            "owner",
+            "j2",
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(rev_export_err.starts_with("REVISION_CONFLICT:"));
+        assert!(!out_path.exists());
+    }
+
+    #[tokio::test]
+    async fn export_layer_with_new_file_prompt_never_overwrites_file_created_during_confirm_window() {
+        let m = GisMcp::default();
+        let layer = json!({"id": "l1", "name": "L1", "features": [test_feature(0)]});
+        sync_workspace(&m, vec![layer], Some("l1".into()), false, vec![]).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("raced.geojson");
+        assert!(!target.exists());
+
+        // Caller sends overwrite=true, but file does not exist yet -> overwrite_warning == false!
+        // During confirmation window, another process creates `target` before user clicks approve.
+        let target_hook = target.clone();
+        let bridge_hook = m.ui_bridge().clone();
+        m.ui_bridge().l3.set_on_request_hook(Some(Arc::new(move |action| {
+            assert!(!action.overwrite_warning, "prompt must show new-file (overwrite_warning=false)");
+            std::fs::write(&target_hook, b"concurrent-victim").unwrap();
+            bridge_hook.l3.decide(&action.request_id, true);
+        })));
+
+        let err = dispatch_mcp_tool(
+            &m,
+            "export_layer",
+            &json!({
+                "layerId": "l1",
+                "path": target.to_string_lossy(),
+                "format": "geojson",
+                "overwrite": true
+            }),
+            0,
+            "s-race",
+            "owner",
+            "j-race",
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("已存在") || err.contains("新文件保存失败"),
+            "expected fail-if-exists error, got: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"concurrent-victim",
+            "concurrently created file must survive when prompt had overwrite_warning=false"
+        );
+    }
+
+    mod security_proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(48))]
+            #[test]
+            fn validate_export_path_always_rejects_unc_ads_traversal_and_credentials(
+                host in "[a-z0-9-]{2,12}",
+                share in "[a-z0-9_]{2,12}",
+                name in "[a-z0-9_]{1,12}",
+                stream in "[a-z0-9_]{1,8}",
+                short_idx in 1u8..9u8,
+            ) {
+                let unc_win = format!(r"\\{host}\{share}\{name}.geojson");
+                let unc_slash = format!("//{host}/{share}/{name}.geojson");
+                let dev_path = format!(r"\\.\{name}");
+                let verbatim_unc = format!(r"\\?\UNC\{host}\{share}\{name}.geojson");
+                let ads_file = format!(r"C:\tmp\{name}.geojson:{stream}");
+                let ads_cred = format!(r"C:\tmp\_credentials::$INDEX_ALLOCATION\{name}.geojson");
+                let parent_dir = format!(r"C:\tmp\..\{name}.geojson");
+                let cred_dir = format!(r"C:\tmp\_CrEdEnTiAlS\{name}.geojson");
+                let cred_short = format!(r"C:\tmp\_CREDE~{short_idx}\{name}.geojson");
+                let relative = format!("sub/{name}.geojson");
+
+                for bad in [
+                    unc_win,
+                    unc_slash,
+                    dev_path,
+                    verbatim_unc,
+                    ads_file,
+                    ads_cred,
+                    parent_dir,
+                    cred_dir,
+                    cred_short,
+                    relative,
+                ] {
+                    prop_assert!(
+                        validate_export_path(&bad, false).is_err(),
+                        "must reject unsafe export path: {}",
+                        bad
+                    );
+                }
+            }
+
+            #[test]
+            fn pagination_next_offset_reconstructs_exact_feature_sequence(
+                count in 0usize..135usize,
+                limit in 1usize..50usize,
+                include_geometry in any::<bool>(),
+            ) {
+                let rows: Vec<Value> = (0..count)
+                    .map(|idx| {
+                        json!({
+                            "type": "Feature",
+                            "id": format!("f-{idx}"),
+                            "geometry": {"type": "Point", "coordinates": [114.0 + (idx as f64) * 0.001, 30.0]},
+                            "properties": {"idx": idx}
+                        })
+                    })
+                    .collect();
+
+                let mut collected = Vec::new();
+                let mut offset = 0usize;
+                let mut pages = 0usize;
+                loop {
+                    let resp = page(
+                        &rows,
+                        &json!({"offset": offset, "limit": limit, "includeGeometry": include_geometry}),
+                        json!({}),
+                        "features",
+                    )
+                    .unwrap();
+                    let bytes = serde_json::to_vec(&resp).unwrap().len();
+                    prop_assert!(bytes <= 512 * 1024);
+                    let batch = resp["features"].as_array().unwrap();
+                    prop_assert_eq!(resp["returnedCount"].as_u64().unwrap() as usize, batch.len());
+                    collected.extend(batch.iter().cloned());
+                    pages += 1;
+                    prop_assert!(pages <= count + 2);
+                    if let Some(next) = resp["nextOffset"].as_u64() {
+                        prop_assert_eq!(resp["hasMore"].as_bool(), Some(true));
+                        prop_assert!(next as usize > offset);
+                        offset = next as usize;
+                    } else {
+                        prop_assert_eq!(resp["hasMore"].as_bool(), Some(false));
+                        break;
+                    }
+                }
+
+                prop_assert_eq!(collected.len(), count);
+                for (idx, item) in collected.iter().enumerate() {
+                    prop_assert_eq!(item["properties"]["idx"].as_u64(), Some(idx as u64));
+                    prop_assert_eq!(item.get("geometry").is_some(), include_geometry);
+                }
+            }
+
+            #[test]
+            fn cache_quotas_are_never_exceeded_under_random_multi_session_ops(
+                ops in prop::collection::vec((0u8..4u8, 0u8..4u8, 0usize..15usize), 1..60),
+            ) {
+                let m = GisMcp::default();
+                let sessions = ["s0", "s1", "s2", "s3"];
+                let mut known_ids: Vec<(String, String)> = Vec::new();
+
+                for (op_kind, sess_idx, feat_count) in ops {
+                    let sess = sessions[sess_idx as usize];
+                    match op_kind {
+                        0 | 1 => {
+                            let feats: Vec<Value> = (0..feat_count).map(|_| test_feature(32)).collect();
+                            if let Ok(resp) = cache_for_session(&m, feats, json!({}), vec![], 0, true, sess, 0) {
+                                if let Some(rid) = resp["resultId"].as_str() {
+                                    known_ids.push((sess.to_owned(), rid.to_owned()));
+                                }
+                            }
+                        }
+                        2 => {
+                            if let Some((s, rid)) = known_ids.pop() {
+                                let _ = call_expected_session(&m, "release_result", &json!({"resultId": rid}), 0, &s);
+                            }
+                        }
+                        _ => {
+                            if let Some((_, rid)) = known_ids.last() {
+                                let mut inner = m.lock_inner();
+                                if let Some(entry) = inner.results.get_mut(rid) {
+                                    entry.pinned = !entry.pinned;
+                                }
+                            }
+                        }
+                    }
+
+                    let inner = m.lock_inner();
+                    let g_count = inner.results.len();
+                    let g_feats: usize = inner.results.values().map(|r| r.features.len()).sum();
+                    let g_bytes: usize = inner.results.values().map(|r| r.bytes).sum();
+                    prop_assert!(g_count <= GLOBAL_MAX_RESULTS);
+                    prop_assert!(g_feats <= GLOBAL_MAX_FEATURES);
+                    prop_assert!(g_bytes <= GLOBAL_MAX_BYTES);
+                    for s in sessions {
+                        let s_count = inner.results.values().filter(|r| r.session_id == s).count();
+                        let s_feats: usize = inner
+                            .results
+                            .values()
+                            .filter(|r| r.session_id == s)
+                            .map(|r| r.features.len())
+                            .sum();
+                        let s_bytes: usize = inner
+                            .results
+                            .values()
+                            .filter(|r| r.session_id == s)
+                            .map(|r| r.bytes)
+                            .sum();
+                        prop_assert!(s_count <= SESSION_MAX_RESULTS);
+                        prop_assert!(s_feats <= SESSION_MAX_FEATURES);
+                        prop_assert!(s_bytes <= SESSION_MAX_BYTES);
+                    }
+                }
+            }
+        }
     }
 }
 

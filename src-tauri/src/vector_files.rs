@@ -287,8 +287,10 @@ fn normalize_geojson_metadata(v: &mut Value, source_crs: &str) -> Result<(), Str
 }
 
 pub fn load_with_metadata(path: &str, args: &Value) -> Result<LoadedVector, String> {
+    crate::reject_credentials_path(Path::new(path))?;
     // 解析实际文件位置，使 SHP 符号链接仍能找到目标文件组的配套文件。
     let p = Path::new(path).canonicalize().map_err(|_| "文件不存在或不可访问")?;
+    crate::reject_credentials_path(&p)?;
     crate::analysis_runtime::checkpoint()?;
     let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let bytes = if matches!(ext.as_str(), "json" | "geojson") { Vec::new() } else { read(&p)? };
@@ -1026,7 +1028,7 @@ mod tests {
         assert_eq!(out[0]["geometry"]["coordinates"], json!([116.4, 39.9]));
     }
     #[test]
-    fn loads_external_geojson_without_path_permissions() {
+    fn loads_external_geojson_and_rejects_credentials_dir() {
         let dir = tempfile::tempdir().unwrap();
         let feature = json!({"type":"Feature","geometry":{"type":"Point","coordinates":[1,2]},"properties":{"name":"external"}});
         let p = dir.path().join("a.geojson");
@@ -1036,7 +1038,7 @@ mod tests {
         fs::create_dir(&named_dir).unwrap();
         let p = named_dir.join("a.geojson");
         fs::write(&p, feature.to_string()).unwrap();
-        assert_eq!(load(p.to_str().unwrap(), &json!({})).unwrap(), vec![feature]);
+        assert!(load(p.to_str().unwrap(), &json!({})).is_err());
     }
     #[test]
     fn loads_external_wkt_csv_without_grants() {
@@ -1142,5 +1144,114 @@ mod tests {
         assert!(validate_geometry(&json!({"type":"Point","coordinates":[1,2,3]})).is_ok());
         assert!(validate_geometry(&json!({"type":"Point","coordinates":[1,2,3,4]})).is_err());
         assert!(validate_geometry(&json!({"type":"Point","coordinates":[181,2]})).is_err());
+    }
+
+    #[test]
+    fn rejects_credentials_ads_and_unc_paths_in_vector_loader() {
+        let dir = tempfile::tempdir().unwrap();
+        let cred = dir.path().join("_credentials");
+        fs::create_dir(&cred).unwrap();
+        let f = cred.join("p.geojson");
+        fs::write(&f, r#"{"type":"Feature","geometry":{"type":"Point","coordinates":[1,2]},"properties":{}}"#).unwrap();
+        assert!(load_with_metadata(f.to_str().unwrap(), &json!({})).is_err());
+        assert!(load_with_metadata(r"\\attacker\share\p.geojson", &json!({})).is_err());
+        assert!(load_with_metadata(r"C:\tmp\p.geojson:stream", &json!({})).is_err());
+        assert!(load_with_metadata(&dir.path().join("_CREDE~1").join("p.geojson").to_string_lossy(), &json!({})).is_err());
+    }
+
+    mod vector_proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(36))]
+            #[test]
+            fn geojson_crs_normalization_is_idempotent_and_preserves_properties_and_xyz(
+                lon in -179.5f64..179.5f64,
+                lat in -84.0f64..84.0f64,
+                z in -1000.0f64..8848.0f64,
+                crs_idx in 0usize..3,
+                prop_label in "[a-zA-Z0-9_中文]{1,16}",
+                prop_num in -1_000_000i64..1_000_000i64,
+            ) {
+                const CRS_LIST: [&str; 3] = ["EPSG:4326", "EPSG:4490", "EPSG:3857"];
+                let crs = CRS_LIST[crs_idx];
+                // Normalize signed zero so JSON formatting is canonical.
+                let lon = if lon == 0.0 { 0.0 } else { (lon * 1e6).round() / 1e6 };
+                let lat = if lat == 0.0 { 0.0 } else { (lat * 1e6).round() / 1e6 };
+                let z = if z == 0.0 { 0.0 } else { (z * 1e3).round() / 1e3 };
+
+                let (in_x, in_y) = if crs == "EPSG:3857" {
+                    let x = lon * std::f64::consts::PI / 180.0 * 6378137.0;
+                    let lat_rad = lat * std::f64::consts::PI / 180.0;
+                    let y = ((std::f64::consts::FRAC_PI_4 + lat_rad / 2.0).tan().ln()) * 6378137.0;
+                    (x, y)
+                } else {
+                    (lon, lat)
+                };
+
+                let props = json!({
+                    "label": prop_label,
+                    "count": prop_num,
+                    "crs": "business-crs-field",
+                    "bbox": [1, 2, 3, 4]
+                });
+                let doc = json!({
+                    "type": "FeatureCollection",
+                    "crs": {"type": "name", "properties": {"name": crs}},
+                    "bbox": [in_x, in_y, in_x, in_y],
+                    "features": [{
+                        "type": "Feature",
+                        "id": "f-1",
+                        "crs": {"type": "name", "properties": {"name": crs}},
+                        "bbox": [in_x, in_y, z, in_x, in_y, z],
+                        "geometry": {
+                            "type": "Point",
+                            "crs": {"type": "name", "properties": {"name": crs}},
+                            "bbox": [in_x, in_y, z, in_x, in_y, z],
+                            "coordinates": [in_x, in_y, z]
+                        },
+                        "properties": props
+                    }]
+                });
+
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("prop.geojson");
+                fs::write(&path, doc.to_string()).unwrap();
+
+                let first = load_with_metadata(path.to_str().unwrap(), &json!({})).unwrap();
+                prop_assert_eq!(first.source_crs.as_str(), crs);
+                prop_assert_eq!(first.working_crs, "EPSG:4326");
+                let f1 = &first.features[0];
+                prop_assert!(f1.get("crs").is_none());
+                prop_assert!(f1.get("bbox").is_none());
+                prop_assert!(f1["geometry"].get("crs").is_none());
+                prop_assert!(f1["geometry"].get("bbox").is_none());
+                prop_assert_eq!(&f1["properties"], &props);
+
+                let out_x = f1["geometry"]["coordinates"][0].as_f64().unwrap();
+                let out_y = f1["geometry"]["coordinates"][1].as_f64().unwrap();
+                let out_z = f1["geometry"]["coordinates"][2].as_f64().unwrap();
+                prop_assert_eq!(out_z.to_bits(), z.to_bits());
+                if crs == "EPSG:3857" {
+                    prop_assert!((out_x - lon).abs() < 1e-7);
+                    prop_assert!((out_y - lat).abs() < 1e-7);
+                } else {
+                    prop_assert_eq!(out_x.to_bits(), lon.to_bits());
+                    prop_assert_eq!(out_y.to_bits(), lat.to_bits());
+                }
+
+                // Second load of normalized output is bit-for-bit idempotent
+                let normalized_doc = json!({"type": "FeatureCollection", "features": first.features});
+                fs::write(&path, normalized_doc.to_string()).unwrap();
+                let second = load_with_metadata(path.to_str().unwrap(), &json!({})).unwrap();
+                prop_assert_eq!(second.source_crs.as_str(), "EPSG:4326");
+                prop_assert_eq!(&second.features, &first.features);
+                let c2 = second.features[0]["geometry"]["coordinates"].as_array().unwrap();
+                prop_assert_eq!(c2[0].as_f64().unwrap().to_bits(), out_x.to_bits());
+                prop_assert_eq!(c2[1].as_f64().unwrap().to_bits(), out_y.to_bits());
+                prop_assert_eq!(c2[2].as_f64().unwrap().to_bits(), out_z.to_bits());
+            }
+        }
     }
 }

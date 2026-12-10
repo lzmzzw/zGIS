@@ -150,6 +150,8 @@ import {
   applyFeatureDeletions,
   buildLayerStylePatch,
   extractLayerDisplayPatch,
+  revertFeatureAttributePatch,
+  revertFeatureDeletionPatch,
   summarizeLayerForAgent,
   type AgentContextSnapshot,
   type AiTimelineEntry,
@@ -943,9 +945,10 @@ export default function App() {
             layer,
             payload.updates as FeatureAttributeUpdate[],
           );
-          const prevFeatures = layer.features;
-          const prevFieldNames = layer.fieldNames;
           const prevDirty = layer.dirty;
+          const postOpFeatures = res.features;
+          const patchRecords = res.patchRecords;
+          const addedFields = res.addedFields;
           pushLayerHistory(layer);
           const next = currentLayers.current.map((l) =>
             l.id === layer.id
@@ -960,17 +963,29 @@ export default function App() {
           currentLayers.current = next;
           setLayers(next);
           recordAiTimeline(cmd, () => {
+            const currentLayer = currentLayers.current.find(
+              (l) => l.id === layer.id,
+            );
+            if (!currentLayer) return;
+            pushLayerHistory(currentLayer);
             setLayers((old) => {
-              const restored = old.map((l) =>
-                l.id === layer.id
-                  ? {
-                      ...l,
-                      features: prevFeatures,
-                      fieldNames: prevFieldNames,
-                      dirty: prevDirty,
-                    }
-                  : l,
-              );
+              const restored = old.map((l) => {
+                if (l.id !== layer.id) return l;
+                const reverted = revertFeatureAttributePatch(
+                  l.features,
+                  l.fieldNames,
+                  patchRecords,
+                  addedFields,
+                );
+                const diverged =
+                  l.features !== postOpFeatures || !l.dirty;
+                return {
+                  ...l,
+                  features: reverted.features,
+                  fieldNames: reverted.fieldNames,
+                  dirty: diverged ? true : prevDirty,
+                };
+              });
               currentLayers.current = restored;
               return restored;
             });
@@ -993,8 +1008,9 @@ export default function App() {
             layer,
             payload.featureIds as string[],
           );
-          const prevFeatures = layer.features;
           const prevDirty = layer.dirty;
+          const postOpFeatures = res.features;
+          const deletedFeatures = res.deletedFeatures;
           const prevSelectedId = selectedIdRef.current;
           pushLayerHistory(layer);
           const next = currentLayers.current.map((l) =>
@@ -1012,17 +1028,38 @@ export default function App() {
             setSelectedId(undefined);
           }
           recordAiTimeline(cmd, () => {
+            const currentLayer = currentLayers.current.find(
+              (l) => l.id === layer.id,
+            );
+            if (!currentLayer) return;
+            pushLayerHistory(currentLayer);
+            let restoredFeatures: GeoFeature[] | undefined;
             setLayers((old) => {
-              const restored = old.map((l) =>
-                l.id === layer.id
-                  ? { ...l, features: prevFeatures, dirty: prevDirty }
-                  : l,
-              );
+              const restored = old.map((l) => {
+                if (l.id !== layer.id) return l;
+                const features = revertFeatureDeletionPatch(
+                  l.features,
+                  deletedFeatures,
+                );
+                restoredFeatures = features;
+                const diverged =
+                  l.features !== postOpFeatures || !l.dirty;
+                return {
+                  ...l,
+                  features,
+                  dirty: diverged ? true : prevDirty,
+                };
+              });
               currentLayers.current = restored;
               return restored;
             });
-            if (activeIdRef.current === layer.id) {
-              setSelectedId(prevSelectedId);
+            if (
+              activeIdRef.current === layer.id &&
+              prevSelectedId &&
+              (!restoredFeatures ||
+                restoredFeatures.some((f) => f.id === prevSelectedId))
+            ) {
+              setSelectedId((curr) => curr ?? prevSelectedId);
             }
           });
           setStatus("已删除要素，可撤销或保存编辑");
@@ -1167,6 +1204,22 @@ export default function App() {
   useMcpSync(layers, activeId, recoveryReady, setError);
   const pendingAnalysis = useRef<AnalysisLayer[]>([]);
   const analysisInFlight = useRef<Promise<void> | null>(null);
+  const dismissedPublications = useRef(new Set<string>());
+  const dismissPublicationLayers = useCallback((layerIds: Iterable<string>) => {
+    const pubIds: string[] = [];
+    for (const id of layerIds) {
+      if (id.startsWith("mcp-publication-")) {
+        const pubId = id.slice("mcp-publication-".length);
+        if (pubId) {
+          dismissedPublications.current.add(pubId);
+          pubIds.push(pubId);
+        }
+      }
+    }
+    if (pubIds.length > 0 && desktop) {
+      void api.mcpResultsAck(pubIds).catch(() => {});
+    }
+  }, []);
   async function importPendingAnalysis(forExit = false) {
     if (
       !recoveryReady ||
@@ -1182,7 +1235,11 @@ export default function App() {
     ];
     const existing = new Set(currentLayers.current.map((layer) => layer.id));
     const added = publications
-      .filter((result) => !existing.has(`mcp-publication-${result.id}`))
+      .filter(
+        (result) =>
+          !dismissedPublications.current.has(result.id) &&
+          !existing.has(`mcp-publication-${result.id}`),
+      )
       .map((result) =>
         makeLayer(
           result.name,
@@ -1200,22 +1257,32 @@ export default function App() {
           },
         ),
       );
-    const next = [...currentLayers.current, ...added];
-    currentLayers.current = next;
-    setLayers(next);
-    // A publication remains in Rust until its stable layer ID is durable.
-    await writeSnapshot(next);
+    if (added.length > 0) {
+      const next = [...currentLayers.current, ...added];
+      currentLayers.current = next;
+      setLayers(next);
+      // A publication remains in Rust until its stable layer ID is durable.
+      await writeSnapshot(next);
+    }
     await api.mcpResultsAck(publications.map((result) => result.id));
     const acknowledged = new Set(publications.map((result) => result.id));
     pendingAnalysis.current = pendingAnalysis.current.filter(
       (result) => !acknowledged.has(result.id),
     );
-    if (!forExit && added.length) {
-      setActiveId(added.at(-1)?.id);
+    const survivingAdded = added.filter(
+      (layer) =>
+        !dismissedPublications.current.has(
+          layer.id.slice("mcp-publication-".length),
+        ) && currentLayers.current.some((l) => l.id === layer.id),
+    );
+    if (!forExit && survivingAdded.length) {
+      setActiveId(survivingAdded.at(-1)?.id);
       setLayersOpen(true);
       setFitNonce((n) => n + 1);
     }
-    setStatus(`已添加 ${added.length} 个空间分析结果图层`);
+    if (survivingAdded.length) {
+      setStatus(`已添加 ${survivingAdded.length} 个空间分析结果图层`);
+    }
   }
   const importAnalysisRef = useRef(importPendingAnalysis);
   importAnalysisRef.current = importPendingAnalysis;
@@ -3281,6 +3348,7 @@ export default function App() {
   }
   async function closeLayer(targetId = active?.id) {
     if (!targetId || !currentLayers.current.some((layer) => layer.id === targetId)) return;
+    dismissPublicationLayers([targetId]);
     await task(async () => {
       const next = currentLayers.current.filter((l) => l.id !== targetId);
       if (desktop)
@@ -4323,6 +4391,7 @@ export default function App() {
                   return;
                 }
                 void task(async () => {
+                  dismissPublicationLayers(ids);
                   const next = currentLayers.current.filter(
                     (l) => !ids.has(l.id),
                   );

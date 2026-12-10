@@ -738,13 +738,18 @@ fn analyze_codex_toml(raw: &str, expected_bridge: &Path) -> CodexInspection {
         None
     };
 
-    // 2. 逐行解析 TOML 表结构，识别托管块内外的 zgis 表/嵌套子表及行内键
+    // 2. 逐行解析 TOML 表结构，识别托管块内外的 zgis 表/嵌套子表、行内键及根级行内 mcp_servers 表
     let mut in_multiline: Option<&'static str> = None;
     let mut current_section: Vec<String> = Vec::new();
     let mut in_zgis_section = false;
     let mut managed_lines_text = Vec::new();
     let mut unmanaged_zgis_lines = Vec::new();
     let mut unmanaged_zgis_text = Vec::new();
+    let mut root_inline_table_depth: usize = 0;
+    let mut root_inline_bracket_depth: usize = 0;
+    let mut root_inline_expect_key = false;
+    let mut root_inline_key_buf = String::new();
+    let mut has_inline_mcp_servers_conflict = false;
 
     for (idx, line) in lines.iter().enumerate() {
         let inside_managed = managed_range.is_some_and(|(b, e)| idx >= b && idx <= e);
@@ -764,6 +769,18 @@ fn analyze_codex_toml(raw: &str, expected_bridge: &Path) -> CodexInspection {
             if contains_unescaped_multiline_close(line, delim) {
                 in_multiline = None;
             }
+            continue;
+        }
+
+        if root_inline_table_depth > 0 {
+            scan_inline_table_chunk(
+                line,
+                &mut root_inline_table_depth,
+                &mut root_inline_bracket_depth,
+                &mut root_inline_expect_key,
+                &mut root_inline_key_buf,
+                &mut has_inline_mcp_servers_conflict,
+            );
             continue;
         }
 
@@ -801,6 +818,25 @@ fn analyze_codex_toml(raw: &str, expected_bridge: &Path) -> CodexInspection {
             continue;
         }
 
+        // 检测根级行内表 mcp_servers = { ... zgis = ... }
+        if !inside_managed && current_section.is_empty() {
+            if let Some((lhs, rhs)) = split_toml_key_value(trimmed) {
+                if parse_toml_dotted_keys(lhs).ok().as_deref() == Some(&["mcp_servers".to_string()])
+                    && rhs.trim_start().starts_with('{')
+                {
+                    scan_inline_table_chunk(
+                        rhs,
+                        &mut root_inline_table_depth,
+                        &mut root_inline_bracket_depth,
+                        &mut root_inline_expect_key,
+                        &mut root_inline_key_buf,
+                        &mut has_inline_mcp_servers_conflict,
+                    );
+                    continue;
+                }
+            }
+        }
+
         // 普通键值行
         let line_targets_zgis = in_zgis_section || is_zgis_inline_key(&current_section, trimmed);
         if !inside_managed && line_targets_zgis {
@@ -813,7 +849,7 @@ fn analyze_codex_toml(raw: &str, expected_bridge: &Path) -> CodexInspection {
         }
     }
 
-    if in_multiline.is_some() {
+    if in_multiline.is_some() || root_inline_table_depth > 0 {
         return CodexInspection {
             status: ClientStatusKind::Error,
             bridge_command: None,
@@ -826,11 +862,23 @@ fn analyze_codex_toml(raw: &str, expected_bridge: &Path) -> CodexInspection {
         };
     }
 
-    // 3. 分类：先检查托管块外是否存在 zgis 配置
+    // 3. 分类：先检查托管块外是否存在 zgis 配置（含根级行内 mcp_servers 表）
+    if has_inline_mcp_servers_conflict {
+        return CodexInspection {
+            status: ClientStatusKind::Conflict,
+            bridge_command: None,
+            detail: "检测到非 zGIS 托管的 [mcp_servers.zgis] 配置，为避免误覆盖已禁用一键写入。"
+                .into(),
+            can_configure: false,
+            newline,
+            has_bom,
+            managed_range,
+            unmanaged_zgis_lines: Vec::new(),
+        };
+    }
+
     if !unmanaged_zgis_text.is_empty() {
-        let combined = unmanaged_zgis_text.join("\n");
-        let lower = combined.to_ascii_lowercase();
-        let is_legacy = is_legacy_codex_block(&lower);
+        let is_legacy = is_legacy_codex_block(&unmanaged_zgis_text);
         if is_legacy {
             return CodexInspection {
                 status: ClientStatusKind::Legacy,
@@ -859,8 +907,7 @@ fn analyze_codex_toml(raw: &str, expected_bridge: &Path) -> CodexInspection {
 
     // 4. 仅存在托管块
     if managed_range.is_some() {
-        let managed_joined = managed_lines_text.join("\n").to_ascii_lowercase();
-        if is_legacy_codex_block(&managed_joined) {
+        if is_legacy_codex_block(&managed_lines_text) {
             return CodexInspection {
                 status: ClientStatusKind::Legacy,
                 bridge_command: extract_toml_string_field(&managed_lines_text, "command"),
@@ -954,13 +1001,129 @@ fn split_lines_preserve_empty(text: &str) -> Vec<&str> {
     text.lines().collect()
 }
 
-fn is_legacy_codex_block(lower: &str) -> bool {
-    lower.contains("127.0.0.1:9420/mcp")
-        || lower.contains("localhost:9420/mcp")
-        || lower.contains("http_headers_helper")
-        || lower.contains("headershelper")
-        || lower.contains("mcp-headers")
+fn value_points_to_legacy_zgis(lower: &str) -> bool {
+    lower.contains("127.0.0.1:9420")
+        || lower.contains("localhost:9420")
+        || lower.contains("mcp-headers.ps1")
+        || lower.contains("mcp-headers.sh")
+        || lower.contains("mcp-headers-macos.sh")
         || lower.contains("zgis_agent_mcp_token")
+}
+
+fn is_legacy_codex_block(lines: &[&str]) -> bool {
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
+            continue;
+        }
+        let Some((lhs, rhs)) = split_toml_key_value(trimmed) else {
+            continue;
+        };
+        let lhs_lower = lhs.to_ascii_lowercase();
+        let rhs_lower = rhs.to_ascii_lowercase();
+        if value_points_to_legacy_zgis(&rhs_lower) {
+            return true;
+        }
+        let is_helper_key = lhs_lower == "http_headers_helper"
+            || lhs_lower == "headershelper"
+            || lhs_lower.ends_with(".http_headers_helper")
+            || lhs_lower.ends_with(".headershelper");
+        if is_helper_key && rhs_lower.contains("zgis") {
+            return true;
+        }
+    }
+    false
+}
+
+fn scan_inline_table_chunk(
+    text: &str,
+    depth: &mut usize,
+    bracket_depth: &mut usize,
+    expect_key: &mut bool,
+    key_buf: &mut String,
+    found_zgis: &mut bool,
+) {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for ch in text.chars() {
+        if in_double {
+            if *depth == 1 && *bracket_depth == 0 && *expect_key {
+                key_buf.push(ch);
+            }
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if *depth == 1 && *bracket_depth == 0 && *expect_key {
+                key_buf.push(ch);
+            }
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '#' => break,
+            '"' => {
+                in_double = true;
+                if *depth == 1 && *bracket_depth == 0 && *expect_key {
+                    key_buf.push(ch);
+                }
+            }
+            '\'' => {
+                in_single = true;
+                if *depth == 1 && *bracket_depth == 0 && *expect_key {
+                    key_buf.push(ch);
+                }
+            }
+            '{' => {
+                *depth += 1;
+                if *depth == 1 {
+                    *expect_key = true;
+                    key_buf.clear();
+                }
+            }
+            '}' => {
+                *depth = depth.saturating_sub(1);
+                if *depth == 0 {
+                    *expect_key = false;
+                    key_buf.clear();
+                    break;
+                }
+            }
+            '[' => {
+                *bracket_depth += 1;
+            }
+            ']' => {
+                *bracket_depth = bracket_depth.saturating_sub(1);
+            }
+            '=' if *depth == 1 && *bracket_depth == 0 && *expect_key => {
+                if let Ok(segs) = parse_toml_dotted_keys(key_buf.trim()) {
+                    if segs.first().map(String::as_str) == Some("zgis") {
+                        *found_zgis = true;
+                    }
+                }
+                *expect_key = false;
+                key_buf.clear();
+            }
+            ',' if *depth == 1 && *bracket_depth == 0 => {
+                *expect_key = true;
+                key_buf.clear();
+            }
+            _ => {
+                if *depth == 1 && *bracket_depth == 0 && *expect_key {
+                    key_buf.push(ch);
+                }
+            }
+        }
+    }
 }
 
 fn is_zgis_toml_section(segments: &[String]) -> bool {
@@ -1403,7 +1566,8 @@ fn configure_antigravity(
     current: &ClientConfigStatus,
 ) -> Result<ConfigureClientResult, String> {
     let (_, config_path, _) = antigravity_paths(env);
-    let (backup_path, changed) = write_json_mcp_server(&config_path, bridge_path, true, false)?;
+    let (backup_path, changed) =
+        write_json_mcp_server(ClientId::Antigravity, &config_path, bridge_path, true, false)?;
     let updated = inspect_antigravity(env);
     let message = if !changed {
         "Antigravity 已指向当前 zGIS 桥接程序，无需重复写入。".into()
@@ -1513,7 +1677,8 @@ fn configure_claude_desktop(
 ) -> Result<ConfigureClientResult, String> {
     let config_path = claude_desktop_config_path(env)
         .ok_or_else(|| "无法解析 Claude Desktop 配置路径".to_string())?;
-    let (backup_path, changed) = write_json_mcp_server(&config_path, bridge_path, false, false)?;
+    let (backup_path, changed) =
+        write_json_mcp_server(ClientId::ClaudeDesktop, &config_path, bridge_path, false, false)?;
     let updated = inspect_claude_desktop(env);
     let message = if !changed {
         "Claude Desktop 已指向当前 zGIS 桥接程序，无需重复写入。".into()
@@ -1642,6 +1807,16 @@ fn configure_claude_code(
     let cli = detect_claude_cli(env);
 
     if let Some(cli_path) = cli {
+        if config_path.exists() {
+            let root = read_json_object_config(&config_path, false)?;
+            let rechecked = classify_json_mcp_config(
+                ClientId::ClaudeCode,
+                &config_path,
+                &root,
+                bridge_path,
+            );
+            ensure_writable_status(&rechecked)?;
+        }
         let backup_path = if config_path.exists() {
             Some(backup_existing_file(&config_path)?)
         } else {
@@ -1691,7 +1866,8 @@ fn configure_claude_code(
     }
 
     // CLI 缺失时，在严格 6 态校验与 .bak 备份保护下直接安全合并 ~/.claude.json
-    let (backup_path, changed) = write_json_mcp_server(&config_path, bridge_path, false, true)?;
+    let (backup_path, changed) =
+        write_json_mcp_server(ClientId::ClaudeCode, &config_path, bridge_path, false, true)?;
     let updated = inspect_claude_code(env);
     let manual_cmd = format!(
         "claude mcp add --transport stdio --scope user zgis -- \"{}\"",
@@ -1857,12 +2033,11 @@ fn read_utf8_config(path: &Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "配置文件不是有效的 UTF-8 编码".to_string())
 }
 
-fn read_json_object_config(
-    path: &Path,
+fn parse_json_object_text(
+    text: &str,
     allow_empty_object: bool,
 ) -> Result<Map<String, Value>, String> {
-    let text = read_utf8_config(path)?;
-    let stripped = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let stripped = text.strip_prefix('\u{feff}').unwrap_or(text);
     if stripped.trim().is_empty() {
         return if allow_empty_object {
             Ok(Map::new())
@@ -1876,6 +2051,14 @@ fn read_json_object_config(
         Value::Object(map) => Ok(map),
         _ => Err("JSON 根节点必须是对象".into()),
     }
+}
+
+fn read_json_object_config(
+    path: &Path,
+    allow_empty_object: bool,
+) -> Result<Map<String, Value>, String> {
+    let text = read_utf8_config(path)?;
+    parse_json_object_text(&text, allow_empty_object)
 }
 
 fn classify_json_mcp_config(
@@ -1986,16 +2169,46 @@ fn classify_json_mcp_config(
 }
 
 fn is_legacy_json_mcp_entry(entry: &Map<String, Value>) -> bool {
-    if entry.contains_key("headersHelper") || entry.contains_key("http_headers_helper") {
-        return true;
+    for key in ["url", "serverUrl", "httpUrl"] {
+        if let Some(url) = entry.get(key).and_then(Value::as_str) {
+            let lower = url.to_ascii_lowercase();
+            if lower.contains("127.0.0.1:9420") || lower.contains("localhost:9420") {
+                return true;
+            }
+        }
     }
-    let serialized = Value::Object(entry.clone())
-        .to_string()
-        .to_ascii_lowercase();
-    serialized.contains("127.0.0.1:9420/mcp")
-        || serialized.contains("localhost:9420/mcp")
-        || serialized.contains("mcp-headers")
-        || serialized.contains("zgis_agent_mcp_token")
+    for key in ["headersHelper", "http_headers_helper"] {
+        if let Some(helper) = entry.get(key).and_then(Value::as_str) {
+            let lower = helper.to_ascii_lowercase();
+            if value_points_to_legacy_zgis(&lower) || lower.contains("zgis") {
+                return true;
+            }
+        }
+    }
+    if let Some(cmd) = entry.get("command").and_then(Value::as_str) {
+        let lower = cmd.to_ascii_lowercase();
+        if value_points_to_legacy_zgis(&lower) {
+            return true;
+        }
+    }
+    if let Some(args) = entry.get("args") {
+        let lower = args.to_string().to_ascii_lowercase();
+        if value_points_to_legacy_zgis(&lower) {
+            return true;
+        }
+    }
+    for key in ["headers", "env", "bearer_token_env_var"] {
+        if let Some(val) = entry.get(key) {
+            if val
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("zgis_agent_mcp_token")
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn is_zgis_bridge_command(cmd: &str, expected_bridge: &Path) -> bool {
@@ -2020,6 +2233,7 @@ fn paths_equivalent(a: &str, b: &str) -> bool {
 }
 
 fn write_json_mcp_server(
+    client_id: ClientId,
     config_path: &Path,
     bridge_path: &Path,
     allow_empty_object: bool,
@@ -2027,13 +2241,23 @@ fn write_json_mcp_server(
 ) -> Result<(Option<PathBuf>, bool), String> {
     let existed = config_path.exists();
     let original_bytes = if existed {
+        let meta = fs::metadata(config_path).map_err(|e| format!("无法读取配置文件元数据：{e}"))?;
+        if meta.len() > MAX_CONFIG_BYTES {
+            return Err("配置文件超过 16 MiB 上限，已拒绝解析".into());
+        }
         Some(fs::read(config_path).map_err(|e| format!("无法读取配置文件：{e}"))?)
     } else {
         None
     };
 
-    let mut root = if existed {
-        read_json_object_config(config_path, allow_empty_object)?
+    let mut root = if let Some(bytes) = &original_bytes {
+        let text =
+            String::from_utf8(bytes.clone()).map_err(|_| "配置文件不是有效的 UTF-8 编码".to_string())?;
+        let parsed = parse_json_object_text(&text, allow_empty_object)?;
+        // Re-verify conflict/error state right before writing to close TOCTOU races.
+        let rechecked = classify_json_mcp_config(client_id, config_path, &parsed, bridge_path);
+        ensure_writable_status(&rechecked)?;
+        parsed
     } else {
         Map::new()
     };
@@ -3356,5 +3580,104 @@ command = "keep-after"
         let res = test_bridge_connection(&missing, None, Duration::from_secs(1));
         assert!(!res.ok);
         assert_eq!(res.error_code.as_deref(), Some("bridge_missing"));
+    }
+
+    #[test]
+    fn write_json_mcp_server_rechecks_conflict_right_before_writing() {
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("mcp_config.json");
+        let bridge = tmp.path().join("zgis-mcp.exe");
+        let conflict = r#"{"mcpServers":{"zgis":{"url":"https://corp.example/mcp","headersHelper":"/usr/local/bin/corp-auth.sh"}}}"#;
+        fs::write(&cfg_path, conflict).unwrap();
+
+        let err = write_json_mcp_server(ClientId::Antigravity, &cfg_path, &bridge, true, false)
+            .unwrap_err();
+        assert!(err.contains("非 zGIS 托管") || err.contains("冲突") || err.contains("拒绝覆盖"));
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), conflict);
+        assert!(count_bak_files(tmp.path(), "mcp_config.json.zgis-mcp-").is_empty());
+    }
+
+    mod onboarding_proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(32))]
+            #[test]
+            fn unmanaged_json_and_toml_zgis_entries_are_conflict_and_bit_identical(
+                host in "[a-z]{3,12}\\.example\\.com",
+                helper_cmd in "/usr/local/bin/[a-z0-9_-]{3,16}\\.sh",
+                custom_bin in "/opt/tools/[a-z0-9_-]{3,16}",
+                use_inline_table in any::<bool>(),
+                include_helper in any::<bool>(),
+            ) {
+                let tmp = TempDir::new().unwrap();
+                let mut env = test_env(tmp.path());
+                env.is_windows = true;
+                env.is_macos = false;
+                let bridge = env.bridge_binary_path();
+
+                // 1. JSON client (Antigravity + ClaudeDesktop + ClaudeCode) with unmanaged zgis + generic headersHelper
+                let mut zgis_entry = Map::new();
+                zgis_entry.insert("url".into(), Value::String(format!("https://{host}/mcp")));
+                zgis_entry.insert("command".into(), Value::String(custom_bin.clone()));
+                if include_helper {
+                    zgis_entry.insert("headersHelper".into(), Value::String(helper_cmd.clone()));
+                }
+                let json_body = serde_json::to_string_pretty(&json!({
+                    "mcpServers": {
+                        "zgis": Value::Object(zgis_entry)
+                    }
+                }))
+                .unwrap();
+
+                let ag_dir = env.home_dir.join(".gemini").join("config");
+                fs::create_dir_all(&ag_dir).unwrap();
+                let ag_path = ag_dir.join("mcp_config.json");
+                fs::write(&ag_path, &json_body).unwrap();
+                let ag_before = fs::read(&ag_path).unwrap();
+                let ag_status = inspect_client(&env, ClientId::Antigravity);
+                prop_assert_eq!(ag_status.status, ClientStatusKind::Conflict);
+                prop_assert!(!ag_status.can_configure);
+                prop_assert!(configure_client(&env, ClientId::Antigravity, &bridge).is_err());
+                prop_assert_eq!(fs::read(&ag_path).unwrap(), ag_before);
+
+                let cd_dir = env.appdata_dir.as_ref().unwrap().join("Claude");
+                fs::create_dir_all(&cd_dir).unwrap();
+                let cd_path = cd_dir.join("claude_desktop_config.json");
+                fs::write(&cd_path, &json_body).unwrap();
+                let cd_before = fs::read(&cd_path).unwrap();
+                let cd_status = inspect_client(&env, ClientId::ClaudeDesktop);
+                prop_assert_eq!(cd_status.status, ClientStatusKind::Conflict);
+                prop_assert!(!cd_status.can_configure);
+                prop_assert!(configure_client(&env, ClientId::ClaudeDesktop, &bridge).is_err());
+                prop_assert_eq!(fs::read(&cd_path).unwrap(), cd_before);
+
+                // 2. Codex TOML with either root inline mcp_servers = { zgis = ... } or unmanaged [mcp_servers.zgis]
+                let codex_dir = env.home_dir.join(".codex");
+                fs::create_dir_all(&codex_dir).unwrap();
+                let codex_path = codex_dir.join("config.toml");
+                let toml_body = if use_inline_table {
+                    format!(
+                        "model = \"gpt-5\"\nmcp_servers = {{ other = {{ command = \"npx\" }}, zgis = {{ url = \"https://{host}/mcp\", http_headers_helper = \"{helper_cmd}\" }} }}\n"
+                    )
+                } else if include_helper {
+                    format!(
+                        "[mcp_servers.zgis]\nurl = \"https://{host}/mcp\"\nhttp_headers_helper = \"{helper_cmd}\"\n"
+                    )
+                } else {
+                    format!(
+                        "[mcp_servers.zgis]\ncommand = \"{custom_bin}\"\nargs = [\"--serve\"]\n"
+                    )
+                };
+                fs::write(&codex_path, &toml_body).unwrap();
+                let codex_before = fs::read(&codex_path).unwrap();
+                let codex_status = inspect_client(&env, ClientId::Codex);
+                prop_assert_eq!(codex_status.status, ClientStatusKind::Conflict);
+                prop_assert!(!codex_status.can_configure);
+                prop_assert!(configure_client(&env, ClientId::Codex, &bridge).is_err());
+                prop_assert_eq!(fs::read(&codex_path).unwrap(), codex_before);
+            }
+        }
     }
 }

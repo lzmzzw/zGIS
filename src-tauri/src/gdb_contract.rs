@@ -2,9 +2,11 @@
 use std::{fs, path::{Path, PathBuf}};
 
 pub(crate) fn source_path(path: &Path) -> Result<PathBuf, String> {
-    let canonical = fs::canonicalize(path).map_err(|_| "GDB_SOURCE_MISSING: cannot access source")?;
+    crate::reject_credentials_path(path)?;
     let info = fs::symlink_metadata(path).map_err(|_| "GDB_SOURCE_MISSING: cannot access source")?;
     if info.file_type().is_symlink() { return Err("GDB_SOURCE_INVALID: symbolic links are not accepted".into()); }
+    let canonical = fs::canonicalize(path).map_err(|_| "GDB_SOURCE_MISSING: cannot access source")?;
+    crate::reject_credentials_path(&canonical)?;
     let name = canonical.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
     if !(canonical.is_dir() && name.ends_with(".gdb") || canonical.is_file() && name.ends_with(".gdb.zip")) {
         return Err("GDB_SOURCE_INVALID: select a .gdb directory or .gdb.zip file".into());

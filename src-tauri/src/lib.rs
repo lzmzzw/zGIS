@@ -253,6 +253,142 @@ pub(crate) fn table_sql(schema: &str, table: &str) -> Result<String, String> {
 pub(crate) fn io_error(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
+
+fn is_credentials_segment(raw: &str) -> bool {
+    let trimmed = raw.trim_end_matches(['.', ' ']);
+    trimmed.eq_ignore_ascii_case("_credentials")
+        || trimmed.to_ascii_uppercase().starts_with("_CREDE~")
+}
+
+fn has_forbidden_raw_prefix(raw: &str, allow_verbatim_disk: bool) -> bool {
+    if raw.starts_with("//") || raw.starts_with("\\/") || raw.starts_with("/\\") {
+        return true;
+    }
+    if let Some(after_slashes) = raw.strip_prefix("\\\\") {
+        if !allow_verbatim_disk {
+            return true;
+        }
+        let bytes = after_slashes.as_bytes();
+        let is_verbatim_disk = bytes.len() >= 5
+            && bytes[0] == b'?'
+            && bytes[1] == b'\\'
+            && bytes[2].is_ascii_alphabetic()
+            && bytes[3] == b':'
+            && (bytes[4] == b'\\' || bytes[4] == b'/');
+        return !is_verbatim_disk;
+    }
+    false
+}
+
+fn check_path_components(path: &Path, allow_verbatim_disk: bool) -> Result<(), String> {
+    let raw = path.as_os_str().to_string_lossy();
+    if raw.contains('\0') {
+        return Err("路径包含非法字符".into());
+    }
+    if has_forbidden_raw_prefix(&raw, allow_verbatim_disk) {
+        return Err("禁止访问网络共享路径或设备路径".into());
+    }
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Prefix(prefix) => match prefix.kind() {
+                std::path::Prefix::Disk(_) => {}
+                std::path::Prefix::VerbatimDisk(_) if allow_verbatim_disk => {}
+                _ => return Err("禁止访问网络共享路径或设备路径".into()),
+            },
+            std::path::Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if s.contains(':') {
+                    return Err("路径包含非法冒号或备用数据流".into());
+                }
+                if is_credentials_segment(&s) {
+                    return Err("禁止访问凭据目录".into());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn reject_credentials_path(path: &Path) -> Result<(), String> {
+    check_path_components(path, true)?;
+
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut current: Option<&Path> = Some(path);
+    let mut canonical_ancestor: Option<PathBuf> = None;
+
+    while let Some(candidate) = current {
+        if candidate.as_os_str().is_empty() {
+            canonical_ancestor = fs::canonicalize(".").ok();
+            break;
+        }
+        if let Ok(resolved) = fs::canonicalize(candidate) {
+            canonical_ancestor = Some(resolved);
+            break;
+        }
+        if let Ok(meta) = fs::symlink_metadata(candidate) {
+            if meta.file_type().is_symlink() {
+                if let Ok(link_target) = fs::read_link(candidate) {
+                    check_path_components(&link_target, true)?;
+                }
+            }
+        }
+        if let Some(name) = candidate.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        current = candidate.parent();
+    }
+
+    if let Some(resolved) = canonical_ancestor {
+        check_path_components(&resolved, true)?;
+    }
+    for seg in &suffix {
+        let s = seg.to_string_lossy();
+        if s.contains(':') {
+            return Err("路径包含非法冒号或备用数据流".into());
+        }
+        if is_credentials_segment(&s) {
+            return Err("禁止访问凭据目录".into());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_safe_local_path(raw: &str, allow_dir: bool) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("导出路径不能为空".into());
+    }
+    if trimmed.contains('\0') {
+        return Err("导出路径包含非法字符".into());
+    }
+    if has_forbidden_raw_prefix(trimmed, false) {
+        return Err("禁止访问网络共享路径或设备路径".into());
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_absolute() {
+        return Err("导出路径必须为绝对路径".into());
+    }
+    for comp in path.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err("导出路径不能包含上级目录跳转".into());
+        }
+    }
+    reject_credentials_path(&path)?;
+    if allow_dir {
+        if path.exists() && !path.is_dir() {
+            return Err("指定的输出路径已存在且不是目录".into());
+        }
+    } else {
+        if path.file_name().is_none() {
+            return Err("导出路径缺少有效文件名".into());
+        }
+        if path.is_dir() {
+            return Err("导出目标路径不能是目录".into());
+        }
+    }
+    Ok(path)
+}
 pub(crate) fn bounded_json_size(value: &impl Serialize, limit: usize) -> Result<usize, String> {
     struct Counter { bytes: usize, limit: usize }
     impl std::io::Write for Counter {
@@ -368,11 +504,10 @@ fn read_selected_files(
     if paths.len() > 100 { return Err("每次最多导入 100 个文件".into()); }
     let mut unique = Vec::new();
     for path in paths {
+        reject_credentials_path(&path)?;
         let path = fs::canonicalize(path).map_err(io_error)?;
         if !path.is_file() { return Err("请拖入矢量文件，不支持目录".into()); }
-        if path.components().any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case("_credentials")) {
-            return Err("不能导入凭据目录中的文件".into());
-        }
+        reject_credentials_path(&path).map_err(|_| "不能导入凭据目录中的文件".to_string())?;
         let extension = path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
         if !["geojson", "json", "csv", "shp", "shx", "dbf", "prj", "cpg", "zip"].contains(&extension.as_str()) {
             return Err("仅支持 GeoJSON、CSV、SHP 文件组和 ZIP".into());
@@ -682,36 +817,72 @@ fn save_file_blocking(
     overwrite: bool,
     preserve_extension: Option<String>,
 ) -> Result<Option<SavedFile>, String> {
-    let path = if overwrite {
-        let (path, expected_hash) = {
-            let handles = files.lock().map_err(io_error)?;
-            if let Some(handle) = handles.get(source_id.as_deref().unwrap_or("")) {
-                (handle.path.clone(), hash_text(&handle.hash))
-            } else {
-                let path = source_path.ok_or("文件句柄失效，请重新打开图层")?;
-                let expected = source_hash.ok_or("来源指纹缺失，请重新打开图层")?;
-                (PathBuf::from(path), expected)
+    if overwrite {
+        let mut handles = files.lock().map_err(io_error)?;
+        let (path, expected_hash) = if let Some(handle) = handles.get(source_id.as_deref().unwrap_or("")) {
+            let handle_hash = hash_text(&handle.hash);
+            if let Some(caller_hash) = source_hash.as_deref() {
+                if caller_hash != handle_hash {
+                    return Err("源文件已被外部修改，请另存或重新打开".into());
+                }
             }
+            (handle.path.clone(), handle_hash)
+        } else {
+            let path = source_path.ok_or("文件句柄失效，请重新打开图层")?;
+            let expected = source_hash.ok_or("来源指纹缺失，请重新打开图层")?;
+            (PathBuf::from(path), expected)
         };
+        reject_credentials_path(&path)?;
+        let extension = path
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        if !["csv", "geojson", "json"].contains(&extension.as_str()) {
+            return Err("只允许保存 CSV、GeoJSON 或 JSON；SHP 文件组只读".into());
+        }
+        if preserve_extension.is_some() {
+            return Err("另存为必须保留原文件扩展名，请通过导出为转换格式".into());
+        }
         if hash_text(&fingerprint(&path)?) != expected_hash {
             return Err("源文件已被外部修改，请另存或重新打开".into());
         }
-        path
-    } else {
-        let selection = rfd::FileDialog::new()
-            .set_title(locale::text("另存图层", "Save layer as"))
-            .set_file_name(
-                Path::new(&suggested_name)
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy(),
-            )
-            .save_file();
-        match selection {
-            Some(path) => path,
-            None => return Ok(None),
-        }
+        content.publish(&path, false)?;
+        let id = source_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let hash = fingerprint(&path)?;
+        let current_hash = hash_text(&hash);
+        handles.insert(
+            id.clone(),
+            FileHandle {
+                path: path.clone(),
+                hash,
+            },
+        );
+        return Ok(Some(SavedFile {
+            source_id: id,
+            name: path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into(),
+            path: path.to_string_lossy().into(),
+            source_hash: current_hash,
+        }));
+    }
+
+    let selection = rfd::FileDialog::new()
+        .set_title(locale::text("另存图层", "Save layer as"))
+        .set_file_name(
+            Path::new(&suggested_name)
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy(),
+        )
+        .save_file();
+    let Some(path) = selection else {
+        return Ok(None);
     };
+    reject_credentials_path(&path)?;
     let extension = path
         .extension()
         .unwrap_or_default()
@@ -720,18 +891,19 @@ fn save_file_blocking(
     if !["csv", "geojson", "json"].contains(&extension.as_str()) {
         return Err("只允许保存 CSV、GeoJSON 或 JSON；SHP 文件组只读".into());
     }
-    if let Some(expected) = preserve_extension {
-        if overwrite || !["csv", "geojson", "json"].contains(&expected.as_str()) || extension != expected {
+    let new_only = if let Some(expected) = preserve_extension {
+        if !["csv", "geojson", "json"].contains(&expected.as_str()) || extension != expected {
             return Err("另存为必须保留原文件扩展名，请通过导出为转换格式".into());
         }
-        content.publish(&path, true)?;
+        true
     } else {
-        content.publish(&path, false)?;
-    }
+        false
+    };
+    let mut handles = files.lock().map_err(io_error)?;
+    content.publish(&path, new_only)?;
     let id = source_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let hash = fingerprint(&path)?;
     let current_hash = hash_text(&hash);
-    let mut handles = files.lock().map_err(io_error)?;
     handles.insert(
         id.clone(),
         FileHandle {
@@ -1383,5 +1555,111 @@ mod tests {
         assert!(publish_new(&temp, &target).is_err());
         assert_eq!(fs::read(&target).unwrap(), b"created-by-another-process");
         assert_eq!(fs::read(&temp).unwrap(), b"new");
+    }
+    #[test]
+    fn save_file_verifies_caller_source_hash_and_rejects_credentials_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.csv");
+        fs::write(&path, b"v1").unwrap();
+        let h1 = fingerprint(&path).unwrap();
+        let files = Mutex::new(HashMap::from([(
+            "src-1".to_string(),
+            FileHandle {
+                path: path.clone(),
+                hash: h1.clone(),
+            },
+        )]));
+
+        // Stale caller source_hash must be rejected even when source_id exists in handles
+        let stale_err = save_file_blocking(
+            &files,
+            Some("src-1".into()),
+            None,
+            Some("0000000000000000000000000000000000000000000000000000000000000000".into()),
+            "data.csv".into(),
+            "v2".to_string().into(),
+            true,
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(stale_err.contains("外部修改"));
+        assert_eq!(fs::read(&path).unwrap(), b"v1");
+
+        // Matching caller source_hash succeeds and updates handle hash atomically
+        let saved = save_file_blocking(
+            &files,
+            Some("src-1".into()),
+            None,
+            Some(hash_text(&h1)),
+            "data.csv".into(),
+            "v2".to_string().into(),
+            true,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"v2");
+        assert_eq!(saved.source_hash, hash_text(&fingerprint(&path).unwrap()));
+
+        // _credentials target must be rejected even via overwrite handle or fallback source_path
+        let cred_dir = dir.path().join("_credentials");
+        fs::create_dir_all(&cred_dir).unwrap();
+        let cred_file = cred_dir.join("leak.csv");
+        fs::write(&cred_file, b"secret").unwrap();
+        let cred_hash = hash_text(&fingerprint(&cred_file).unwrap());
+        assert!(save_file_blocking(
+            &files,
+            None,
+            Some(cred_file.to_string_lossy().into_owned()),
+            Some(cred_hash),
+            "leak.csv".into(),
+            "overwrite".to_string().into(),
+            true,
+            None,
+        )
+        .is_err());
+        assert_eq!(fs::read(&cred_file).unwrap(), b"secret");
+    }
+    #[test]
+    fn ensure_safe_local_path_blocks_unc_device_ads_traversal_and_credentials_variants() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid = dir.path().join("safe.geojson");
+        assert!(ensure_safe_local_path(&valid.to_string_lossy(), false).is_ok());
+
+        for bad in [
+            "",
+            "relative/out.geojson",
+            "C:\\tmp\\a\0b.geojson",
+            r"\\192.168.1.10\share\out.geojson",
+            "//192.168.1.10/share/out.geojson",
+            r"\\?\UNC\server\share\out.geojson",
+            r"\\.\PhysicalDrive0",
+            r"C:\tmp\file.geojson:hidden",
+            r"C:\tmp\_credentials::$INDEX_ALLOCATION\out.geojson",
+            r"C:\tmp\_CREDENTIALS\out.geojson",
+            r"C:\tmp\_CREDE~1\out.geojson",
+            r"C:\tmp\_credentials.\out.geojson",
+            r"C:\tmp\..\escape.geojson",
+        ] {
+            assert!(
+                ensure_safe_local_path(bad, false).is_err(),
+                "expected ensure_safe_local_path to reject: {bad}"
+            );
+        }
+
+        // Canonicalizing existing ancestor catches symlinks into _credentials even for nonexistent leaf
+        let cred_dir = dir.path().join("_credentials");
+        fs::create_dir(&cred_dir).unwrap();
+        let link_dir = dir.path().join("innocent_link");
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&cred_dir, &link_dir);
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&cred_dir, &link_dir);
+        if linked.is_ok() {
+            let escaped = link_dir.join("new_export.geojson");
+            assert!(ensure_safe_local_path(&escaped.to_string_lossy(), false).is_err());
+            assert!(reject_credentials_path(&escaped).is_err());
+        }
     }
 }

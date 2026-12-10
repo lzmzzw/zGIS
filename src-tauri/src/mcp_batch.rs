@@ -92,13 +92,29 @@ pub fn parse_batch_request(args: &Value) -> Result<ParsedBatch, String> {
             .to_owned();
         if matches!(
             tool.as_str(),
-            "zgis_batch" | "zgis_call" | "zgis_context" | "zgis_discover_tools"
+            "zgis_batch" | "zgis_call" | "zgis_context" | "zgis_discover_tools" | "zgis_jobs"
         ) {
             return Err("zgis_batch 禁止嵌套调用管道或发现类工具".into());
         }
         if matches!(tool.as_str(), "export_layer" | "export_split_by_attribute") {
             return Err(
                 "BATCH_L3_FORBIDDEN: 落盘导出工具不能在 zgis_batch 中执行，请单独调用并经桌面确认"
+                    .into(),
+            );
+        }
+        if atomic
+            && matches!(
+                tool.as_str(),
+                "set_layer_visibility"
+                    | "set_layer_style"
+                    | "rename_layer"
+                    | "update_feature_attributes"
+                    | "delete_features"
+                    | "split_layer_to_memory"
+            )
+        {
+            return Err(
+                "BATCH_ATOMIC_UI_FORBIDDEN: atomic=true 时禁止在 zgis_batch 中调用无法后端回滚的界面变更工具，请改传 atomic=false 或单独调用"
                     .into(),
             );
         }
@@ -339,6 +355,40 @@ mod tests {
                 err.starts_with("BATCH_L3_FORBIDDEN:"),
                 "expected BATCH_L3_FORBIDDEN for {tool}, got {err}"
             );
+        }
+    }
+
+    #[test]
+    fn blocks_zgis_jobs_and_ui_mutation_tools_in_atomic_batch() {
+        let jobs_err = parse_batch_request(&json!({
+            "steps": [{"id": "s1", "tool": "zgis_jobs", "args": {"action": "publish"}}]
+        }))
+        .unwrap_err();
+        assert!(jobs_err.contains("禁止嵌套调用"));
+
+        for tool in [
+            "set_layer_visibility",
+            "set_layer_style",
+            "rename_layer",
+            "update_feature_attributes",
+            "delete_features",
+            "split_layer_to_memory",
+        ] {
+            // Default atomic=true must reject
+            let err = parse_batch_request(&json!({
+                "steps": [{"id": "s1", "tool": tool, "args": {}}]
+            }))
+            .unwrap_err();
+            assert!(
+                err.starts_with("BATCH_ATOMIC_UI_FORBIDDEN:"),
+                "expected BATCH_ATOMIC_UI_FORBIDDEN for {tool}, got {err}"
+            );
+            // Non-atomic batch allows UI bridge mutation tools
+            assert!(parse_batch_request(&json!({
+                "atomic": false,
+                "steps": [{"id": "s1", "tool": tool, "args": {}}]
+            }))
+            .is_ok());
         }
     }
 }

@@ -214,9 +214,16 @@ struct FeatureGroup<'a> {
 }
 
 fn is_windows_reserved_name(stem: &str) -> bool {
-    let base = stem.split('.').next().unwrap_or(stem);
+    let base = stem
+        .split('.')
+        .next()
+        .unwrap_or(stem)
+        .trim_end_matches(|c: char| c.is_whitespace() || c == '.');
     let upper = base.to_ascii_uppercase();
-    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
         return true;
     }
     if upper.len() == 4 && (upper.starts_with("COM") || upper.starts_with("LPT")) {
@@ -319,15 +326,77 @@ fn validate_output_dir(output_dir: &Path) -> Result<(), String> {
     if output_dir.as_os_str().is_empty() {
         return Err("输出目录不能为空".into());
     }
-    if output_dir.components().any(|c| {
-        c.as_os_str()
-            .to_string_lossy()
-            .eq_ignore_ascii_case("_credentials")
-    }) {
-        return Err("禁止导出至凭据目录".into());
+    let raw = output_dir.to_string_lossy();
+    if raw.contains('\0') {
+        return Err("输出目录包含非法路径字符".into());
     }
-    if output_dir.exists() && !output_dir.is_dir() {
-        return Err("指定的输出路径已存在且不是目录".into());
+    if raw.starts_with("\\\\") || raw.starts_with("//") {
+        return Err("禁止导出至网络共享或设备路径".into());
+    }
+    for comp in output_dir.components() {
+        match comp {
+            Component::Prefix(prefix) => match prefix.kind() {
+                std::path::Prefix::Disk(_) => {}
+                _ => return Err("禁止导出至网络共享或设备路径".into()),
+            },
+            Component::Normal(seg) => {
+                let seg_str = seg.to_string_lossy();
+                if seg_str.contains(':') {
+                    return Err("输出目录包含非法路径字符".into());
+                }
+                if seg_str.eq_ignore_ascii_case("_credentials") {
+                    return Err("禁止导出至凭据目录".into());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 沿目录链向上寻找最长已存在祖先并规范化，阻止通过符号链接或目录联接绕过 _credentials 限制。
+    let mut ancestor = Some(output_dir);
+    while let Some(cur) = ancestor {
+        if cur.as_os_str().is_empty() {
+            if output_dir.is_relative() {
+                if let Ok(canonical) = fs::canonicalize(Path::new(".")) {
+                    if canonical.components().any(|c| {
+                        c.as_os_str()
+                            .to_string_lossy()
+                            .eq_ignore_ascii_case("_credentials")
+                    }) {
+                        return Err("禁止导出至凭据目录".into());
+                    }
+                }
+            }
+            break;
+        }
+        match cur.try_exists() {
+            Ok(true) => {
+                let canonical = fs::canonicalize(cur)
+                    .map_err(|e| format!("解析输出目录真实路径失败：{e}"))?;
+                if canonical.components().any(|c| {
+                    c.as_os_str()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case("_credentials")
+                }) {
+                    return Err("禁止导出至凭据目录".into());
+                }
+                break;
+            }
+            Ok(false) => {
+                ancestor = cur.parent();
+            }
+            Err(e) => {
+                return Err(format!("检查输出目录状态失败：{e}"));
+            }
+        }
+    }
+
+    match output_dir.try_exists() {
+        Ok(true) if !output_dir.is_dir() => {
+            return Err("指定的输出路径已存在且不是目录".into());
+        }
+        Ok(_) => {}
+        Err(e) => return Err(format!("检查输出目录状态失败：{e}")),
     }
     Ok(())
 }
@@ -338,6 +407,7 @@ pub fn safe_output_path(output_dir: &Path, file_name: &str) -> Result<PathBuf, S
         || file_name.contains('\0')
         || file_name.contains('/')
         || file_name.contains('\\')
+        || file_name.contains(':')
     {
         return Err(format!("非法输出文件名：{file_name}"));
     }
@@ -1032,6 +1102,11 @@ mod tests {
         assert_eq!(sanitize_filename_stem(".."), "_empty");
         assert_eq!(sanitize_filename_stem("  .foo.  "), "foo");
         assert_eq!(sanitize_filename_stem("CON"), "_CON");
+        assert_eq!(sanitize_filename_stem("CON .txt"), "_CON .txt");
+        assert_eq!(sanitize_filename_stem("CONIN$"), "_CONIN$");
+        assert_eq!(sanitize_filename_stem("CONOUT$.csv"), "_CONOUT$.csv");
+        assert_eq!(sanitize_filename_stem("NUL."), "_NUL");
+        assert_eq!(sanitize_filename_stem("___"), "_empty");
         assert_eq!(sanitize_filename_stem("nul"), "_nul");
         assert_eq!(sanitize_filename_stem("COM1"), "_COM1");
         assert_eq!(sanitize_filename_stem("lpt9.backup"), "_lpt9.backup");
@@ -1262,5 +1337,61 @@ mod tests {
                 "missing north.{ext}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_unc_device_ads_and_credentials_junction_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(validate_output_dir(Path::new(r"\\server\share\out"))
+            .unwrap_err()
+            .contains("网络共享或设备路径"));
+        assert!(validate_output_dir(Path::new("//server/share/out"))
+            .unwrap_err()
+            .contains("网络共享或设备路径"));
+        assert!(validate_output_dir(Path::new(r"\\.\PhysicalDrive0"))
+            .unwrap_err()
+            .contains("网络共享或设备路径"));
+        assert!(validate_output_dir(Path::new(r"\\?\C:\temp"))
+            .unwrap_err()
+            .contains("网络共享或设备路径"));
+        let ads_path = dir.path().join("export:hidden_stream");
+        assert!(validate_output_dir(&ads_path)
+            .unwrap_err()
+            .contains("非法路径字符"));
+
+        // 通过目录联接/符号链接指向 _credentials 时，即使指向尚未创建的子目录也必须拦截
+        let creds_dir = dir.path().join("_credentials");
+        fs::create_dir(&creds_dir).unwrap();
+        let link_dir = dir.path().join("innocent_alias");
+        #[cfg(windows)]
+        let linked = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link_dir)
+            .arg(&creds_dir)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&creds_dir, &link_dir).is_ok();
+        if linked {
+            assert!(validate_output_dir(&link_dir)
+                .unwrap_err()
+                .contains("凭据目录"));
+            assert!(validate_output_dir(&link_dir.join("nested").join("leaf"))
+                .unwrap_err()
+                .contains("凭据目录"));
+        }
+    }
+
+    #[test]
+    fn abort_atomic_publish_never_overwrites_concurrently_created_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("raced.geojson");
+        fs::write(&target, b"concurrent-winner").unwrap();
+
+        let err = write_atomic_split_file(dir.path(), &target, b"late-writer", false).unwrap_err();
+        assert!(err.contains("已存在"), "unexpected error: {err}");
+        assert_eq!(fs::read(&target).unwrap(), b"concurrent-winner");
+        // 未完成临时文件必须已清理，目录中仅保留并发创建的目标文件
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

@@ -8,13 +8,49 @@ use std::{
     io::{BufRead, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
-    sync::{mpsc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Mutex, OnceLock,
+    },
     time::Duration,
 };
 
 const MAX_RESPONSE_BYTES: usize = 100 * 1024 * 1024;
 const CRS_TIMEOUT: Duration = Duration::from_secs(60);
 const DATASET_TIMEOUT: Duration = Duration::from_secs(120);
+static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_req_id() -> u64 {
+    NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn attach_req_id(request: &Value, req_id: u64) -> Result<Value, String> {
+    let mut tagged = request.clone();
+    let Some(obj) = tagged.as_object_mut() else {
+        return Err("GDAL_REQUEST_INVALID: request must be a JSON object".into());
+    };
+    obj.insert("reqId".into(), json!(req_id));
+    Ok(tagged)
+}
+
+fn parse_service_envelope(line: &[u8], expected_req_id: u64) -> Result<Value, String> {
+    let mut envelope: Value = serde_json::from_slice(line)
+        .map_err(|_| "GDAL_WORKER_FAILED: invalid JSON envelope from worker")?;
+    if envelope.get("reqId").and_then(Value::as_u64) != Some(expected_req_id) {
+        return Err("GDAL_WORKER_FAILED: response reqId mismatch".into());
+    }
+    if envelope["ok"] != true {
+        return Err(envelope["error"]
+            .as_str()
+            .unwrap_or("GDAL_WORKER_FAILED: operation failed")
+            .to_string());
+    }
+    Ok(envelope["result"].take())
+}
+
+fn should_kill_and_respawn_worker(err: &str) -> bool {
+    err.starts_with("GDAL_WORKER_IO") || err.starts_with("GDAL_WORKER_FAILED")
+}
 
 /// Normalized CRS metadata returned by bundled PROJ 9.8.1 via GDAL OSR.
 #[allow(dead_code)]
@@ -184,7 +220,9 @@ impl PersistentWorker {
     }
 
     fn call(&mut self, request: &Value, timeout: Duration) -> Result<Value, String> {
-        let mut payload = serde_json::to_vec(request)
+        let expected_req_id = next_req_id();
+        let tagged = attach_req_id(request, expected_req_id)?;
+        let mut payload = serde_json::to_vec(&tagged)
             .map_err(|e| format!("GDAL_REQUEST_INVALID: cannot serialize request ({e})"))?;
         payload.push(b'\n');
         self.stdin
@@ -201,15 +239,7 @@ impl PersistentWorker {
                 return Err("GDAL_WORKER_IO: GDAL service worker exited unexpectedly".into());
             }
         };
-        let mut envelope: Value = serde_json::from_slice(&line)
-            .map_err(|_| "GDAL_WORKER_FAILED: invalid JSON envelope from worker")?;
-        if envelope["ok"] != true {
-            return Err(envelope["error"]
-                .as_str()
-                .unwrap_or("GDAL_WORKER_FAILED: operation failed")
-                .to_string());
-        }
-        Ok(envelope["result"].take())
+        parse_service_envelope(&line, expected_req_id)
     }
 
     fn kill(mut self) {
@@ -268,7 +298,7 @@ fn dispatch_via_worker(
                 }
                 return Err(err);
             }
-            Err(err) if err.starts_with("GDAL_WORKER_IO") => {
+            Err(err) if should_kill_and_respawn_worker(&err) => {
                 if let Some(dead) = guard.take() {
                     dead.kill();
                 }
@@ -713,5 +743,48 @@ mod tests {
         assert_eq!(loaded["features"][0]["properties"]["站点"], "三峡测试点");
 
         fs::remove_file(&gpkg_path).expect("projected GPKG unlocked after read");
+    }
+
+    #[test]
+    fn gdal_service_req_id_envelope_validation_and_fatal_respawn_policy() {
+        let id1 = next_req_id();
+        let id2 = next_req_id();
+        assert!(id2 > id1, "reqId must be strictly monotonic");
+
+        let tagged = attach_req_id(&json!({"op": "crs_identify", "crs": "EPSG:4326"}), id2).unwrap();
+        assert_eq!(tagged["reqId"].as_u64(), Some(id2));
+        assert!(attach_req_id(&json!("not-an-object"), id2).is_err());
+
+        // Matching reqId succeeds
+        let ok_line = serde_json::to_vec(&json!({
+            "ok": true,
+            "reqId": id2,
+            "result": {"authority": "EPSG:4326"}
+        }))
+        .unwrap();
+        let val = parse_service_envelope(&ok_line, id2).unwrap();
+        assert_eq!(val["authority"], "EPSG:4326");
+
+        // Mismatched reqId returns fatal GDAL_WORKER_FAILED and triggers kill+respawn
+        let stale_line = serde_json::to_vec(&json!({
+            "ok": true,
+            "reqId": id1,
+            "result": {"authority": "EPSG:3857"}
+        }))
+        .unwrap();
+        let err = parse_service_envelope(&stale_line, id2).unwrap_err();
+        assert!(err.starts_with("GDAL_WORKER_FAILED:"));
+        assert!(should_kill_and_respawn_worker(&err));
+
+        // Missing reqId also triggers fatal GDAL_WORKER_FAILED
+        let missing_id = serde_json::to_vec(&json!({"ok": true, "result": {}})).unwrap();
+        let missing_err = parse_service_envelope(&missing_id, id2).unwrap_err();
+        assert!(missing_err.starts_with("GDAL_WORKER_FAILED:"));
+        assert!(should_kill_and_respawn_worker(&missing_err));
+
+        // Normal domain errors do NOT kill the worker, whereas IO/FAILED errors DO
+        assert!(should_kill_and_respawn_worker("GDAL_WORKER_IO: broken pipe"));
+        assert!(should_kill_and_respawn_worker("GDAL_WORKER_FAILED: invalid JSON"));
+        assert!(!should_kill_and_respawn_worker("CRS_INVALID: unknown authority"));
     }
 }

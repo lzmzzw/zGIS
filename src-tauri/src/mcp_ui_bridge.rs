@@ -76,10 +76,16 @@ type L3RequestHook = std::sync::Arc<dyn Fn(PendingL3Action) + Send + Sync>;
 #[cfg(test)]
 type L3UpdateHook = std::sync::Arc<dyn Fn(Vec<PendingL3Action>) + Send + Sync>;
 
+#[derive(Default)]
+struct UiHubState {
+    pending: HashMap<String, oneshot::Sender<UiAck>>,
+    closed: bool,
+}
+
 pub struct UiControlHub {
     #[cfg(not(test))]
     app_handle: Mutex<Option<tauri::AppHandle>>,
-    pending: Mutex<HashMap<String, oneshot::Sender<UiAck>>>,
+    state: Mutex<UiHubState>,
     #[cfg(test)]
     test_hook: Mutex<Option<UiTestHook>>,
     #[cfg(test)]
@@ -91,7 +97,7 @@ impl Default for UiControlHub {
         Self {
             #[cfg(not(test))]
             app_handle: Mutex::new(None),
-            pending: Mutex::new(HashMap::new()),
+            state: Mutex::new(UiHubState::default()),
             #[cfg(test)]
             test_hook: Mutex::new(None),
             #[cfg(test)]
@@ -183,9 +189,35 @@ impl UiControlHub {
 
         let (tx, rx) = oneshot::channel();
         {
-            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            pending.insert(request_id.clone(), tx);
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.closed {
+                return Err("UI_CONTROL_UNAVAILABLE: 桌面窗口已关闭，界面控制已取消".into());
+            }
+            state.pending.insert(request_id.clone(), tx);
         }
+
+        struct PendingUiGuard<'a> {
+            hub: &'a UiControlHub,
+            request_id: String,
+            armed: bool,
+        }
+        impl Drop for PendingUiGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.hub
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pending
+                        .remove(&self.request_id);
+                }
+            }
+        }
+        let mut guard = PendingUiGuard {
+            hub: self,
+            request_id: request_id.clone(),
+            armed: true,
+        };
 
         #[cfg(test)]
         if let Some(callback) = hook {
@@ -195,10 +227,7 @@ impl UiControlHub {
         #[cfg(not(test))]
         if let Some(handle) = app {
             if handle.emit(UI_COMMAND_EVENT, &command).is_err() {
-                self.pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&request_id);
+                drop(guard);
                 return Err("UI_CONTROL_UNAVAILABLE: 桌面窗口未就绪，无法执行界面控制操作".into());
             }
         }
@@ -206,6 +235,7 @@ impl UiControlHub {
         let timeout = self.effective_timeout();
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(ack)) => {
+                guard.armed = false;
                 if ack.ok {
                     Ok(ack.result.unwrap_or_else(|| json!({ "ok": true })))
                 } else {
@@ -215,12 +245,12 @@ impl UiControlHub {
                         .unwrap_or_else(|| "桌面界面执行失败".into()))
                 }
             }
-            Ok(Err(_)) => Err("UI_CONTROL_UNAVAILABLE: 桌面窗口已关闭，界面控制已取消".into()),
+            Ok(Err(_)) => {
+                guard.armed = false;
+                Err("UI_CONTROL_UNAVAILABLE: 桌面窗口已关闭，界面控制已取消".into())
+            }
             Err(_) => {
-                self.pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&request_id);
+                drop(guard);
                 Err("UI_CONTROL_TIMEOUT: 桌面界面控制响应超时".into())
             }
         }
@@ -234,8 +264,8 @@ impl UiControlHub {
         error: Option<String>,
     ) -> bool {
         let sender = {
-            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            pending.remove(request_id)
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.pending.remove(request_id)
         };
         if let Some(tx) = sender {
             let _ = tx.send(UiAck { ok, result, error });
@@ -247,14 +277,19 @@ impl UiControlHub {
 
     pub fn cancel_pending(&self) {
         let drained: Vec<_> = {
-            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            pending.drain().collect()
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.pending.drain().collect()
         };
         drop(drained);
     }
 
     pub fn shutdown(&self) {
-        self.cancel_pending();
+        let drained: Vec<_> = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
+            state.pending.drain().collect()
+        };
+        drop(drained);
         #[cfg(not(test))]
         {
             let mut handle = self.app_handle.lock().unwrap_or_else(|e| e.into_inner());
@@ -272,6 +307,7 @@ struct PendingL3Entry {
 #[derive(Default)]
 struct L3GateState {
     entries: Vec<PendingL3Entry>,
+    closed: bool,
 }
 
 pub struct L3ConfirmGate {
@@ -484,6 +520,9 @@ impl L3ConfirmGate {
         let (tx, rx) = oneshot::channel();
         let snapshot_after_insert = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.closed {
+                return Err("UI_CONTROL_UNAVAILABLE: 桌面窗口已关闭，无法确认磁盘写入操作".into());
+            }
             let pruned = Self::prune_expired_locked(&mut state.entries, now);
             if state.entries.len() >= MAX_PENDING_L3_REQUESTS {
                 let list = Self::snapshot_locked(&state.entries);
@@ -503,6 +542,36 @@ impl L3ConfirmGate {
             Self::snapshot_locked(&state.entries)
         };
 
+        struct PendingL3Guard<'a> {
+            gate: &'a L3ConfirmGate,
+            request_id: String,
+            armed: bool,
+        }
+        impl Drop for PendingL3Guard<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                let (removed, list) = {
+                    let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let before = state.entries.len();
+                    state
+                        .entries
+                        .retain(|entry| entry.action.request_id != self.request_id);
+                    let removed = state.entries.len() != before;
+                    (removed, L3ConfirmGate::snapshot_locked(&state.entries))
+                };
+                if removed {
+                    self.gate.emit_update(list);
+                }
+            }
+        }
+        let mut guard = PendingL3Guard {
+            gate: self,
+            request_id: request_id.clone(),
+            armed: true,
+        };
+
         self.emit_update(snapshot_after_insert);
 
         #[cfg(test)]
@@ -518,22 +587,20 @@ impl L3ConfirmGate {
         }
 
         match tokio::time::timeout(ttl, rx).await {
-            Ok(Ok(true)) => Ok(()),
-            Ok(Ok(false)) => Err("USER_REJECTED: 用户已拒绝本次磁盘写入操作".into()),
-            Ok(Err(_)) => Err("USER_REJECTED: 磁盘写入确认已取消，未写入任何文件".into()),
+            Ok(Ok(true)) => {
+                guard.armed = false;
+                Ok(())
+            }
+            Ok(Ok(false)) => {
+                guard.armed = false;
+                Err("USER_REJECTED: 用户已拒绝本次磁盘写入操作".into())
+            }
+            Ok(Err(_)) => {
+                guard.armed = false;
+                Err("USER_REJECTED: 磁盘写入确认已取消，未写入任何文件".into())
+            }
             Err(_) => {
-                let (removed, list) = {
-                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let before = state.entries.len();
-                    state
-                        .entries
-                        .retain(|entry| entry.action.request_id != request_id);
-                    let removed = state.entries.len() != before;
-                    (removed, Self::snapshot_locked(&state.entries))
-                };
-                if removed {
-                    self.emit_update(list);
-                }
+                drop(guard);
                 Err("CONFIRM_TIMEOUT: 磁盘写入确认已超时，未写入任何文件".into())
             }
         }
@@ -553,7 +620,17 @@ impl L3ConfirmGate {
     }
 
     pub fn shutdown(&self) {
-        self.cancel_pending();
+        let (drained, had_any) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
+            let had_any = !state.entries.is_empty();
+            let drained = std::mem::take(&mut state.entries);
+            (drained, had_any)
+        };
+        drop(drained);
+        if had_any {
+            self.emit_update(Vec::new());
+        }
         #[cfg(not(test))]
         {
             let mut handle = self.app_handle.lock().unwrap_or_else(|e| e.into_inner());
@@ -695,7 +772,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.starts_with("UI_CONTROL_TIMEOUT:"));
-        assert!(hub.pending.lock().unwrap().is_empty());
+        assert!(hub.state.lock().unwrap().pending.is_empty());
 
         // 5. Shutdown cancels in-flight request
         hub.set_timeout_override(Some(Duration::from_secs(5)));
@@ -780,5 +857,93 @@ mod tests {
         }
         assert!(gate.list_pending().is_empty());
         assert!(!updates.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dropping_five_l3_futures_immediately_frees_all_slots_and_shutdown_blocks_new_entries() {
+        let gate = Arc::new(L3ConfirmGate::default());
+        let observed_lens = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let lens_clone = observed_lens.clone();
+        gate.set_on_update_hook(Some(Arc::new(move |list| {
+            lens_clone.lock().unwrap().push(list.len());
+        })));
+        gate.set_ttl_override(Some(Duration::from_secs(120)));
+
+        // Spawn 5 pending L3 approval futures (filling all 5 slots) and abort them
+        let mut tasks = Vec::new();
+        for idx in 0..MAX_PENDING_L3_REQUESTS {
+            let g = gate.clone();
+            tasks.push(tokio::spawn(async move {
+                let _ = g.request_approval(sample_l3_input(idx)).await;
+            }));
+        }
+        for _ in 0..50 {
+            if gate.list_pending().len() == MAX_PENDING_L3_REQUESTS {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(gate.list_pending().len(), MAX_PENDING_L3_REQUESTS);
+
+        // Drop all 5 futures immediately (simulating HTTP client disconnect)
+        for handle in tasks {
+            handle.abort();
+            let _ = handle.await;
+        }
+        assert!(
+            gate.list_pending().is_empty(),
+            "dropping L3 futures must immediately release all 5 slots"
+        );
+        assert_eq!(
+            observed_lens.lock().unwrap().last().copied(),
+            Some(0),
+            "zgis-l3-confirm-update must be emitted with empty list after drop"
+        );
+
+        // New requests succeed immediately (no 120s DoS)
+        let gate_ok = gate.clone();
+        gate.set_on_request_hook(Some(Arc::new(move |action| {
+            assert!(gate_ok.decide(&action.request_id, true));
+        })));
+        gate.request_approval(sample_l3_input(42)).await.unwrap();
+
+        // Dropping a UiControlHub send_command future also cleans up pending immediately
+        let hub = Arc::new(UiControlHub::default());
+        hub.set_test_hook(Some(Arc::new(|_cmd| {})));
+        hub.set_timeout_override(Some(Duration::from_secs(60)));
+        let hub_task = hub.clone();
+        let ui_handle = tokio::spawn(async move {
+            let _ = hub_task
+                .send_command("zoom_to_layer", "L1", "缩放".into(), json!({}))
+                .await;
+        });
+        for _ in 0..50 {
+            if !hub.state.lock().unwrap().pending.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(hub.state.lock().unwrap().pending.len(), 1);
+        ui_handle.abort();
+        let _ = ui_handle.await;
+        assert!(
+            hub.state.lock().unwrap().pending.is_empty(),
+            "dropping send_command future must immediately remove pending entry"
+        );
+
+        // Post-shutdown insertions are rejected atomically in both UiControlHub and L3ConfirmGate
+        hub.shutdown();
+        let hub_err = hub
+            .send_command("set_basemap", "L1", "底图".into(), json!({}))
+            .await
+            .unwrap_err();
+        assert!(hub_err.starts_with("UI_CONTROL_UNAVAILABLE:"));
+        assert!(hub.state.lock().unwrap().pending.is_empty());
+
+        gate.set_on_request_hook(None);
+        gate.shutdown();
+        let l3_err = gate.request_approval(sample_l3_input(99)).await.unwrap_err();
+        assert!(l3_err.starts_with("UI_CONTROL_UNAVAILABLE:"));
+        assert!(gate.list_pending().is_empty());
     }
 }
