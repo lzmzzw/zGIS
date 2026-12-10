@@ -232,18 +232,20 @@ fn decode_bin1_response(
             }
             let split = xs.len() * 8;
             let (xs_bytes, ys_bytes) = payload.split_at(split);
-            for (xc, yc) in xs_bytes.chunks_exact(8).zip(ys_bytes.chunks_exact(8)) {
-                let x = f64::from_le_bytes([xc[0], xc[1], xc[2], xc[3], xc[4], xc[5], xc[6], xc[7]]);
-                let y = f64::from_le_bytes([yc[0], yc[1], yc[2], yc[3], yc[4], yc[5], yc[6], yc[7]]);
+            let (xs_chunks, _) = xs_bytes.as_chunks::<8>();
+            let (ys_chunks, _) = ys_bytes.as_chunks::<8>();
+            for (xc, yc) in xs_chunks.iter().zip(ys_chunks.iter()) {
+                let x = f64::from_le_bytes(*xc);
+                let y = f64::from_le_bytes(*yc);
                 if !x.is_finite() || !y.is_finite() {
                     return Err("GDAL_WORKER_FAILED: BIN1 response contains non-finite coordinate".into());
                 }
             }
-            for (dst, chunk) in xs.iter_mut().zip(xs_bytes.chunks_exact(8)) {
-                *dst = f64::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7]]);
+            for (dst, chunk) in xs.iter_mut().zip(xs_chunks.iter()) {
+                *dst = f64::from_le_bytes(*chunk);
             }
-            for (dst, chunk) in ys.iter_mut().zip(ys_bytes.chunks_exact(8)) {
-                *dst = f64::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7]]);
+            for (dst, chunk) in ys.iter_mut().zip(ys_chunks.iter()) {
+                *dst = f64::from_le_bytes(*chunk);
             }
             Ok(())
         }

@@ -347,11 +347,9 @@ fn read_f64_vec_le<R: Read>(reader: &mut R, count: usize) -> std::io::Result<Vec
         let batch = remaining.min(1024);
         let byte_len = batch * 8;
         reader.read_exact(&mut buf[..byte_len])?;
-        for chunk in buf[..byte_len].chunks_exact(8) {
-            values.push(f64::from_le_bytes([
-                chunk[0], chunk[1], chunk[2], chunk[3],
-                chunk[4], chunk[5], chunk[6], chunk[7],
-            ]));
+        let (chunks, _) = buf[..byte_len].as_chunks::<8>();
+        for chunk in chunks {
+            values.push(f64::from_le_bytes(*chunk));
         }
         remaining -= batch;
     }

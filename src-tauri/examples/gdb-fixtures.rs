@@ -210,7 +210,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         drivers.sort();
         assert_eq!(
             drivers,
-            ["MEM", "OpenFileGDB"],
+            ["GPKG", "MEM", "OpenFileGDB", "SQLite"],
             "Bundled GDAL must contain only the required drivers"
         );
         let driver = (api.GDALGetDriverByName)(c("OpenFileGDB").as_ptr());
