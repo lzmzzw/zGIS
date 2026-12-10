@@ -18,8 +18,12 @@ mod processing;
 mod analysis_runtime;
 mod gis_mcp;
 mod mcp_v2;
+mod mcp_batch;
 mod mcp_onboarding;
 mod mcp_credentials;
+mod proj_crs;
+mod excel_import;
+mod split_export;
 mod vector_files;
 mod preferences;
 mod codex_agent;
@@ -920,6 +924,10 @@ pub fn run() {
             mcp_onboarding::gis_mcp_configure_client,
             mcp_onboarding::gis_mcp_test_bridge,
             mcp_onboarding::gis_mcp_sync_bridge,
+            excel_import::gis_excel_preview,
+            excel_import::gis_excel_import,
+            split_export::gis_plan_split_export,
+            split_export::gis_execute_split_export,
             codex_agent::agent_open,
             codex_agent::agent_current,
             codex_agent::agent_read,
@@ -978,6 +986,7 @@ pub fn run() {
             }
             if matches!(event, tauri::RunEvent::Exit) {
                 app.state::<gdb::GdbState>().shutdown();
+                proj_crs::shutdown_worker();
                 let _ = app.state::<codex_agent::CodexAgent>().shutdown();
                 app.state::<gis_mcp::GisMcp>().shutdown();
             }

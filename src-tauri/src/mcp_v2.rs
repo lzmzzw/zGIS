@@ -431,6 +431,36 @@ pub fn adaptive_definitions() -> &'static [Value] {
                 false,
             ),
             adaptive_tool(
+                "zgis_batch",
+                "声明式多步空间处理管道：用 $ref 串联多步分析与发布，默认自动清理中间缓存、支持 dryRun 预检与 atomic 失败回滚",
+                json!({
+                    "steps": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 25,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": {"type": "string", "minLength": 1, "maxLength": 64},
+                                "tool": {"type": "string", "minLength": 1, "maxLength": 64},
+                                "args": {"type": "object"},
+                                "arguments": {"type": "object"}
+                            },
+                            "required": ["tool"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "capture": {"type": "string", "enum": ["final", "summary", "all"]},
+                    "dryRun": {"type": "boolean"},
+                    "atomic": {"type": "boolean"},
+                    "ifRevision": {"type": "integer", "minimum": 0},
+                    "idempotencyKey": {"type": "string", "minLength": 1, "maxLength": 128}
+                }),
+                &["steps"],
+                false,
+                false,
+            ),
+            adaptive_tool(
                 "list_layers",
                 "列举当前 zGIS 工作区图层快照与活动图层 ID",
                 json!({}),
@@ -440,10 +470,17 @@ pub fn adaptive_definitions() -> &'static [Value] {
             ),
             adaptive_tool(
                 "load_vector_file",
-                "读取外部矢量文件（GeoJSON/CSV/SHP/ZIP）到临时缓存；默认仅返回摘要不吐全量坐标",
+                "读取外部矢量或表格文件（GeoJSON/CSV/SHP/ZIP/XLSX/GPKG/GDB）到临时缓存；支持通用 EPSG 与纯属性表；默认仅返回摘要",
                 json!({
                     "path": {"type": "string", "minLength": 1},
-                    "crs": {"type": "string", "enum": ["EPSG:4326", "EPSG:4490", "EPSG:3857"]},
+                    "crs": {"type": "string", "minLength": 1, "maxLength": 128},
+                    "sheet": {"type": "string", "minLength": 1},
+                    "geometryMode": {"type": "string", "enum": ["auto", "wkt", "xy", "none"]},
+                    "layer": {"type": "string", "minLength": 1},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100000},
+                    "fields": {"type": "array", "maxItems": 128, "items": {"type": "string", "minLength": 1}},
+                    "bounds": {"type": "array", "minItems": 4, "maxItems": 4, "items": {"type": "number"}},
+                    "allowApproximateDatum": {"type": "boolean"},
                     "wktField": {"type": "string"},
                     "xField": {"type": "string"},
                     "yField": {"type": "string"},

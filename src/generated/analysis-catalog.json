@@ -258,6 +258,8 @@
     "requiresTarget": true,
     "resultKind": "features",
     "sourceKinds": [
+      "point",
+      "line",
       "polygon"
     ],
     "targetKinds": [
@@ -325,6 +327,8 @@
     "requiresTarget": true,
     "resultKind": "features",
     "sourceKinds": [
+      "point",
+      "line",
       "polygon"
     ],
     "targetKinds": [
@@ -346,6 +350,8 @@
     "requiresTarget": true,
     "resultKind": "features",
     "sourceKinds": [
+      "point",
+      "line",
       "polygon"
     ],
     "targetKinds": [
@@ -783,6 +789,236 @@
     "parameters": [
       "groupBy",
       "metrics"
+    ],
+    "report": true,
+    "requiresTarget": false,
+    "resultKind": "table",
+    "sourceKinds": [
+      "point",
+      "line",
+      "polygon"
+    ]
+  },
+  {
+    "description": "使用有界安全表达式计算派生属性字段；支持四则逻辑、几何内置变量与白名单函数，不修改原几何",
+    "gui": false,
+    "id": "calculate_field",
+    "metric": false,
+    "parameterSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "expression": {
+          "maxLength": 2048,
+          "minLength": 1,
+          "type": "string"
+        },
+        "onError": {
+          "default": "fail",
+          "enum": [
+            "fail",
+            "null"
+          ],
+          "type": "string"
+        },
+        "outputField": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "overwriteExisting": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "outputField",
+        "expression"
+      ],
+      "type": "object"
+    },
+    "parameters": [
+      "outputField",
+      "expression",
+      "overwriteExisting",
+      "onError"
+    ],
+    "requiresTarget": false,
+    "resultKind": "features",
+    "sourceKinds": [
+      "point",
+      "line",
+      "polygon"
+    ]
+  },
+  {
+    "description": "确定性修复重复顶点、未闭合环、环方向与自交面；无法修复的退化几何按策略丢弃、保留或报错",
+    "gui": true,
+    "id": "fix_geometries",
+    "metric": false,
+    "parameterSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "invalidPolicy": {
+          "default": "drop",
+          "enum": [
+            "drop",
+            "keep",
+            "fail"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "parameters": [
+      "invalidPolicy"
+    ],
+    "requiresTarget": false,
+    "resultKind": "features",
+    "sourceKinds": [
+      "point",
+      "line",
+      "polygon"
+    ]
+  },
+  {
+    "description": "面与面全联合叠置，输出无重叠拼图，分别保留相交双侧及各自差集属性",
+    "gui": true,
+    "id": "union",
+    "metric": false,
+    "parameterSchema": {
+      "additionalProperties": false,
+      "properties": {},
+      "required": [],
+      "type": "object"
+    },
+    "parameters": [],
+    "requiresTarget": true,
+    "resultKind": "features",
+    "sourceKinds": [
+      "polygon"
+    ],
+    "targetKinds": [
+      "polygon"
+    ]
+  },
+  {
+    "description": "按属性字段等值连接目标图层或无几何属性表；支持左连接、内连接、首匹配与全匹配",
+    "gui": false,
+    "id": "table_join",
+    "metric": false,
+    "parameterSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "caseSensitive": {
+          "default": true,
+          "type": "boolean"
+        },
+        "coerceStringNumber": {
+          "default": false,
+          "type": "boolean"
+        },
+        "joinType": {
+          "default": "left",
+          "enum": [
+            "left",
+            "inner"
+          ],
+          "type": "string"
+        },
+        "matchStrategy": {
+          "default": "first",
+          "enum": [
+            "first",
+            "all"
+          ],
+          "type": "string"
+        },
+        "prefix": {
+          "default": "join_",
+          "maxLength": 64,
+          "type": "string"
+        },
+        "sourceField": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "targetField": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "targetFields": {
+          "items": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 256,
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "sourceField",
+        "targetField"
+      ],
+      "type": "object"
+    },
+    "parameters": [
+      "sourceField",
+      "targetField",
+      "joinType",
+      "matchStrategy",
+      "targetFields",
+      "prefix",
+      "caseSensitive",
+      "coerceStringNumber"
+    ],
+    "requiresTarget": true,
+    "resultKind": "features",
+    "sourceKinds": [
+      "point",
+      "line",
+      "polygon"
+    ],
+    "targetKinds": [
+      "point",
+      "line",
+      "polygon",
+      "none"
+    ]
+  },
+  {
+    "description": "按单属性字段严格类型分组并生成跨平台安全文件名预览报告，不写文件",
+    "gui": false,
+    "id": "split_by_attribute",
+    "metric": false,
+    "parameterSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "field": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "maxGroups": {
+          "default": 200,
+          "maximum": 1000,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "field"
+      ],
+      "type": "object"
+    },
+    "parameters": [
+      "field",
+      "maxGroups"
     ],
     "report": true,
     "requiresTarget": false,

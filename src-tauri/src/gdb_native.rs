@@ -1,9 +1,21 @@
-//! Minimal GDAL C ABI adapter, used exclusively in the isolated read-only worker.
+//! Minimal GDAL C ABI adapter, used in the isolated worker (and statically linked in gdb-wasm).
 //! All loaded function pointers remain owned by `Gdal` for their complete lifetime.
 #[cfg(not(target_os = "emscripten"))]
 use libloading::Library;
 use serde_json::{json, Map, Value};
-use std::{collections::{HashMap, HashSet}, ffi::{c_char, c_double, c_int, c_uint, c_void, CStr, CString}, fs, io, path::Path, ptr, sync::Mutex};
+use std::{
+    collections::{HashMap, HashSet},
+    ffi::{c_char, c_double, c_int, c_uint, c_void, CStr, CString},
+    fs, io,
+    path::{Path, PathBuf},
+    ptr,
+    sync::Mutex,
+};
+#[cfg(not(target_os = "emscripten"))]
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 type Handle = *mut c_void;
 type Strings = *const *const c_char;
@@ -35,11 +47,75 @@ fn text(value: *const c_char) -> String {
 }
 fn cstring(value: &str) -> Result<CString, String> { CString::new(value).map_err(|_| "GDB_VALUE_INVALID: embedded NUL".into()) }
 
+#[cfg(not(target_os = "emscripten"))]
+#[allow(non_snake_case)]
+struct GpkgApi {
+    RegisterOGRGeoPackage: unsafe extern "C" fn(),
+    GDALGetDriverByName: unsafe extern "C" fn(*const c_char) -> Handle,
+    GDALCreate: unsafe extern "C" fn(Handle, *const c_char, c_int, c_int, c_int, c_int, Strings) -> Handle,
+    GDALDatasetCreateLayer: unsafe extern "C" fn(Handle, *const c_char, Handle, c_int, Strings) -> Handle,
+    GDALDatasetStartTransaction: unsafe extern "C" fn(Handle, c_int) -> c_int,
+    GDALDatasetCommitTransaction: unsafe extern "C" fn(Handle) -> c_int,
+    OGR_Fld_Create: unsafe extern "C" fn(*const c_char, c_int) -> Handle,
+    OGR_Fld_SetSubType: unsafe extern "C" fn(Handle, c_int),
+    OGR_Fld_Destroy: unsafe extern "C" fn(Handle),
+    OGR_L_CreateField: unsafe extern "C" fn(Handle, Handle, c_int) -> c_int,
+    OGR_F_Create: unsafe extern "C" fn(Handle) -> Handle,
+    OGR_F_SetFieldString: unsafe extern "C" fn(Handle, c_int, *const c_char),
+    OGR_F_SetFieldInteger64: unsafe extern "C" fn(Handle, c_int, i64),
+    OGR_F_SetFieldDouble: unsafe extern "C" fn(Handle, c_int, c_double),
+    OGR_F_SetFieldNull: unsafe extern "C" fn(Handle, c_int),
+    OGR_F_SetGeometryDirectly: unsafe extern "C" fn(Handle, Handle) -> c_int,
+    OGR_G_CreateFromWkt: unsafe extern "C" fn(*mut *mut c_char, Handle, *mut Handle) -> c_int,
+    OGR_G_DestroyGeometry: unsafe extern "C" fn(Handle),
+    OGR_L_CreateFeature: unsafe extern "C" fn(Handle, Handle) -> c_int,
+}
+
+#[cfg(not(target_os = "emscripten"))]
+#[allow(non_snake_case)]
+impl GpkgApi {
+    unsafe fn try_from_library(library: &Library) -> Result<Option<Self>, String> {
+        let Ok(reg) = library.get::<unsafe extern "C" fn()>(b"RegisterOGRGeoPackage\0") else {
+            return Ok(None);
+        };
+        macro_rules! sym {
+            ($name:ident: $ty:ty) => {
+                *library
+                    .get::<$ty>(concat!(stringify!($name), "\0").as_bytes())
+                    .map_err(|_| concat!("GPKG_RUNTIME_INVALID: missing ", stringify!($name)))?
+            };
+        }
+        Ok(Some(Self {
+            RegisterOGRGeoPackage: *reg,
+            GDALGetDriverByName: sym!(GDALGetDriverByName: unsafe extern "C" fn(*const c_char) -> Handle),
+            GDALCreate: sym!(GDALCreate: unsafe extern "C" fn(Handle, *const c_char, c_int, c_int, c_int, c_int, Strings) -> Handle),
+            GDALDatasetCreateLayer: sym!(GDALDatasetCreateLayer: unsafe extern "C" fn(Handle, *const c_char, Handle, c_int, Strings) -> Handle),
+            GDALDatasetStartTransaction: sym!(GDALDatasetStartTransaction: unsafe extern "C" fn(Handle, c_int) -> c_int),
+            GDALDatasetCommitTransaction: sym!(GDALDatasetCommitTransaction: unsafe extern "C" fn(Handle) -> c_int),
+            OGR_Fld_Create: sym!(OGR_Fld_Create: unsafe extern "C" fn(*const c_char, c_int) -> Handle),
+            OGR_Fld_SetSubType: sym!(OGR_Fld_SetSubType: unsafe extern "C" fn(Handle, c_int)),
+            OGR_Fld_Destroy: sym!(OGR_Fld_Destroy: unsafe extern "C" fn(Handle)),
+            OGR_L_CreateField: sym!(OGR_L_CreateField: unsafe extern "C" fn(Handle, Handle, c_int) -> c_int),
+            OGR_F_Create: sym!(OGR_F_Create: unsafe extern "C" fn(Handle) -> Handle),
+            OGR_F_SetFieldString: sym!(OGR_F_SetFieldString: unsafe extern "C" fn(Handle, c_int, *const c_char)),
+            OGR_F_SetFieldInteger64: sym!(OGR_F_SetFieldInteger64: unsafe extern "C" fn(Handle, c_int, i64)),
+            OGR_F_SetFieldDouble: sym!(OGR_F_SetFieldDouble: unsafe extern "C" fn(Handle, c_int, c_double)),
+            OGR_F_SetFieldNull: sym!(OGR_F_SetFieldNull: unsafe extern "C" fn(Handle, c_int)),
+            OGR_F_SetGeometryDirectly: sym!(OGR_F_SetGeometryDirectly: unsafe extern "C" fn(Handle, Handle) -> c_int),
+            OGR_G_CreateFromWkt: sym!(OGR_G_CreateFromWkt: unsafe extern "C" fn(*mut *mut c_char, Handle, *mut Handle) -> c_int),
+            OGR_G_DestroyGeometry: sym!(OGR_G_DestroyGeometry: unsafe extern "C" fn(Handle)),
+            OGR_L_CreateFeature: sym!(OGR_L_CreateFeature: unsafe extern "C" fn(Handle, Handle) -> c_int),
+        }))
+    }
+}
+
 macro_rules! gdal_api {
     ($($name:ident: unsafe extern "C" fn($($arg:ty),*) $(-> $ret:ty)?;)+) => {
         #[allow(non_snake_case)]
         struct Gdal {
             $($name: unsafe extern "C" fn($($arg),*) $(-> $ret)?,)+
+            #[cfg(not(target_os = "emscripten"))]
+            gpkg: Option<GpkgApi>,
             #[cfg(not(target_os = "emscripten"))]
             _library: Library,
         }
@@ -54,7 +130,8 @@ macro_rules! gdal_api {
             #[cfg(not(target_os = "emscripten"))]
             unsafe fn from_library(library: Library) -> Result<Self, String> {
                 $(let $name = *library.get::<unsafe extern "C" fn($($arg),*) $(-> $ret)?>(concat!(stringify!($name), "\0").as_bytes()).map_err(|_| concat!("GDB_RUNTIME_INVALID: missing ", stringify!($name)))?;)+
-                Ok(Self { $($name,)+ _library: library })
+                let gpkg = GpkgApi::try_from_library(&library)?;
+                Ok(Self { $($name,)+ gpkg, _library: library })
             }
             #[cfg(target_os = "emscripten")]
             fn from_static() -> Self { Self { $($name: gdal_link::$name,)+ } }
@@ -121,6 +198,8 @@ gdal_api! {
     OSRNewSpatialReference: unsafe extern "C" fn(*const c_char) -> Handle;
     OSRDestroySpatialReference: unsafe extern "C" fn(Handle);
     OSRImportFromEPSG: unsafe extern "C" fn(Handle, c_int) -> c_int;
+    OSRSetFromUserInput: unsafe extern "C" fn(Handle, *const c_char) -> c_int;
+    OSRAutoIdentifyEPSG: unsafe extern "C" fn(Handle) -> c_int;
     OSRExportToWkt: unsafe extern "C" fn(Handle, *mut *mut c_char) -> c_int;
     OSRGetAuthorityName: unsafe extern "C" fn(Handle, *const c_char) -> *const c_char;
     OSRGetAuthorityCode: unsafe extern "C" fn(Handle, *const c_char) -> *const c_char;
@@ -182,6 +261,10 @@ impl Gdal {
             (api.OSRSetPROJSearchPaths)(proj_paths.as_ptr());
             (api.OSRSetPROJEnableNetwork)(0);
             (api.RegisterOGROpenFileGDB)();
+            #[cfg(not(target_os = "emscripten"))]
+            if let Some(ref gpkg) = api.gpkg {
+                (gpkg.RegisterOGRGeoPackage)();
+            }
         }
         check_errors()?;
         Ok(api)
@@ -225,9 +308,44 @@ impl Gdal {
 }
 
 struct Dataset<'a> { api: &'a Gdal, handle: Handle }
-impl Drop for Dataset<'_> { fn drop(&mut self) { unsafe { (self.api.GDALClose)(self.handle); } } }
+impl Dataset<'_> {
+    #[cfg(not(target_os = "emscripten"))]
+    fn close(mut self) -> Result<(), String> {
+        if !self.handle.is_null() {
+            let handle = std::mem::replace(&mut self.handle, ptr::null_mut());
+            let code = unsafe { (self.api.GDALClose)(handle) };
+            if code != 0 {
+                return check_errors().and(Err("GPKG_CLOSE_FAILED: failed to flush and close dataset".into()));
+            }
+        }
+        check_errors()
+    }
+}
+impl Drop for Dataset<'_> {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { (self.api.GDALClose)(self.handle); }
+        }
+    }
+}
 struct Feature<'a> { api: &'a Gdal, handle: Handle }
 impl Drop for Feature<'_> { fn drop(&mut self) { unsafe { (self.api.OGR_F_Destroy)(self.handle); } } }
+struct SpatialRef<'a> { api: &'a Gdal, handle: Handle }
+impl Drop for SpatialRef<'_> {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { (self.api.OSRDestroySpatialReference)(self.handle); }
+        }
+    }
+}
+struct CoordTransform<'a> { api: &'a Gdal, handle: Handle }
+impl Drop for CoordTransform<'_> {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { (self.api.OCTDestroyCoordinateTransformation)(self.handle); }
+        }
+    }
+}
 struct Transformation<'a> { api: &'a Gdal, source: Handle, target: Handle, forward: Handle, inverse: Handle, approximate: bool }
 impl Drop for Transformation<'_> {
     fn drop(&mut self) { unsafe {
@@ -436,9 +554,14 @@ fn json_size(value: &Value, limit: usize) -> Result<usize, String> {
 }
 fn integer_value(value: i64) -> Value { if (-9_007_199_254_740_991..=9_007_199_254_740_991).contains(&value) { json!(value) } else { json!(value.to_string()) } }
 
-fn read_layer(api: &Gdal, dataset: Handle, layer: Handle, request: &Value) -> Result<Value, String> {
+fn read_layer(api: &Gdal, dataset: Handle, layer: Handle, request: &Value, is_gpkg: bool) -> Result<Value, String> {
     let (declared_geometry, declared_measured) = geometry_kind(unsafe { (api.OGR_L_GetGeomType)(layer) });
-    if declared_measured || !(1..=6).contains(&declared_geometry) {
+    let valid_declared = if is_gpkg {
+        !declared_measured && (declared_geometry == 0 || (1..=6).contains(&declared_geometry))
+    } else {
+        !declared_measured && (1..=6).contains(&declared_geometry)
+    };
+    if !valid_declared {
         return Err("GDB_GEOMETRY_UNSUPPORTED: non-spatial, M/ZM, curves, collections and special geometry layers cannot be imported".into());
     }
     let limit = request["limit"].as_u64().unwrap_or(10_000);
@@ -494,7 +617,8 @@ fn read_layer(api: &Gdal, dataset: Handle, layer: Handle, request: &Value) -> Re
             };
             properties.insert(field.name.clone(), value);
         }
-        let result = json!({"id":format!("gdb-{fid}"),"sourceFeatureId":fid.to_string(),"geometry":shape,"properties":properties});
+        let id_prefix = if is_gpkg { "gpkg" } else { "gdb" };
+        let result = json!({"id":format!("{id_prefix}-{fid}"),"sourceFeatureId":fid.to_string(),"geometry":shape,"properties":properties});
         bytes = bytes.saturating_add(json_size(&result, MAX_RESULT.saturating_sub(bytes))? + 1);
         if bytes > MAX_RESULT - 1024 * 1024 { return Err("GDB_OUTPUT_LIMIT: selected data leaves insufficient room for result metadata".into()); }
         output.push(result);
@@ -532,57 +656,1060 @@ fn dataset_path(source: &Path) -> Result<String, String> {
     Ok(format!("/vsizip/{{{path}}}/{}", roots.into_iter().next().unwrap()))
 }
 
-pub(crate) fn execute(runtime_root: &Path, request: &Value) -> Result<Value, String> {
+static GDAL_SESSION: Mutex<Option<(PathBuf, Gdal)>> = Mutex::new(None);
+
+fn with_gdal<T>(runtime_root: &Path, f: impl FnOnce(&Gdal) -> Result<T, String>) -> Result<T, String> {
+    let mut guard = GDAL_SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let needs_load = guard.as_ref().is_none_or(|(cached_root, _)| cached_root != runtime_root);
+    if needs_load {
+        let loaded = Gdal::load(runtime_root)?;
+        *guard = Some((runtime_root.to_path_buf(), loaded));
+    }
+    let (_, api) = guard.as_ref().expect("GDAL session initialized");
     clear_errors();
-    let path = request["path"].as_str().ok_or("GDB_REQUEST_INVALID: missing source path")?;
-    let path = crate::gdb_contract::source_path(Path::new(path))?;
-    let path = dataset_path(&path)?;
-    let api = Gdal::load(runtime_root)?;
-    let path = cstring(&path)?;
-    let driver = cstring("OpenFileGDB")?; let drivers = [driver.as_ptr(), ptr::null()];
-    let handle = unsafe { (api.GDALOpenEx)(path.as_ptr(), 4 | 64, drivers.as_ptr(), ptr::null(), ptr::null()) };
-    if handle.is_null() { return check_errors().and(Err("GDB_OPEN_FAILED: source is not a supported File Geodatabase".into())); }
-    let dataset = Dataset { api: &api, handle };
+    f(api)
+}
+
+fn validate_crs_input(input: &str) -> Result<&str, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.len() > 65_536 {
+        return Err("CRS_INVALID: CRS definition is empty or exceeds 64 KiB".into());
+    }
+    if trimmed.contains('\0') {
+        return Err("CRS_INVALID: CRS definition contains embedded NUL".into());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let looks_like_drive_path = trimmed.len() >= 3
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+        && matches!(trimmed.as_bytes()[2], b'\\' | b'/');
+    if lower.contains("://")
+        || lower.starts_with("/vsi")
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || looks_like_drive_path
+    {
+        return Err("CRS_INVALID: external URLs and filesystem paths are not allowed as CRS definitions".into());
+    }
+    if !trimmed.contains('[') && !trimmed.starts_with('+') && !trimmed.contains(':') && Path::new(trimmed).exists() {
+        return Err("CRS_INVALID: local file paths are not allowed as CRS definitions".into());
+    }
+    Ok(trimmed)
+}
+
+fn parse_srs<'a>(api: &'a Gdal, input: &str) -> Result<SpatialRef<'a>, String> {
+    let trimmed = validate_crs_input(input)?;
+    let raw = cstring(trimmed)?;
+    let handle = unsafe { (api.OSRNewSpatialReference)(ptr::null()) };
+    if handle.is_null() {
+        return Err("CRS_INVALID: cannot allocate spatial reference".into());
+    }
+    let srs = SpatialRef { api, handle };
+    clear_errors();
+    let code = unsafe { (api.OSRSetFromUserInput)(srs.handle, raw.as_ptr()) };
+    if code != 0 {
+        clear_errors();
+        return Err(format!("CRS_INVALID: unrecognized CRS definition '{trimmed}'"));
+    }
+    unsafe { (api.OSRSetAxisMappingStrategy)(srs.handle, 0); }
+    clear_errors();
+    Ok(srs)
+}
+
+fn crs_identify(api: &Gdal, request: &Value) -> Result<Value, String> {
+    let input = request
+        .get("crs")
+        .and_then(Value::as_str)
+        .ok_or("CRS_REQUEST_INVALID: missing 'crs' string")?;
+    let srs = parse_srs(api, input)?;
+    unsafe {
+        let _ = (api.OSRAutoIdentifyEPSG)(srs.handle);
+        clear_errors();
+        let auth_name = text((api.OSRGetAuthorityName)(srs.handle, ptr::null()));
+        let auth_code = text((api.OSRGetAuthorityCode)(srs.handle, ptr::null()));
+        let authority = if !auth_name.is_empty() && !auth_code.is_empty() {
+            Some(format!("{auth_name}:{auth_code}"))
+        } else {
+            None
+        };
+        let mut wkt_ptr = ptr::null_mut();
+        if (api.OSRExportToWkt)(srs.handle, &mut wkt_ptr) != 0 {
+            clear_errors();
+            return Err("CRS_INVALID: cannot export spatial reference to WKT".into());
+        }
+        let wkt = text(wkt_ptr);
+        (api.VSIFree)(wkt_ptr.cast());
+        let is_geographic = (api.OSRIsGeographic)(srs.handle) != 0;
+        let is_projected = (api.OSRIsProjected)(srs.handle) != 0;
+        let is_compound = (api.OSRIsCompound)(srs.handle) != 0;
+        Ok(json!({
+            "authority": authority,
+            "wkt": wkt,
+            "isGeographic": is_geographic,
+            "isProjected": is_projected,
+            "isCompound": is_compound,
+        }))
+    }
+}
+
+fn collect_geojson_xy(
+    coords: &Value,
+    xs: &mut Vec<f64>,
+    ys: &mut Vec<f64>,
+    budget: &mut Budget,
+) -> Result<(), String> {
+    let Some(items) = coords.as_array() else {
+        return Err("CRS_GEOMETRY_INVALID: coordinates must be an array".into());
+    };
+    if items.is_empty() {
+        return Ok(());
+    }
+    if items[0].is_number() {
+        if items.len() < 2 {
+            return Err("CRS_COORDINATE_INVALID: position requires at least [x, y]".into());
+        }
+        if items.len() > 3 {
+            return Err("CRS_GEOMETRY_UNSUPPORTED: M/ZM 4D coordinates are not supported".into());
+        }
+        let x = items[0].as_f64().ok_or("CRS_COORDINATE_INVALID: invalid x coordinate")?;
+        let y = items[1].as_f64().ok_or("CRS_COORDINATE_INVALID: invalid y coordinate")?;
+        if !x.is_finite() || !y.is_finite() {
+            return Err("CRS_COORDINATE_INVALID: non-finite XY coordinate".into());
+        }
+        if let Some(z_val) = items.get(2) {
+            let z = z_val.as_f64().ok_or("CRS_COORDINATE_INVALID: invalid Z elevation")?;
+            if !z.is_finite() {
+                return Err("CRS_COORDINATE_INVALID: non-finite Z elevation".into());
+            }
+        }
+        budget.add(1)?;
+        xs.push(x);
+        ys.push(y);
+    } else {
+        for child in items {
+            collect_geojson_xy(child, xs, ys, budget)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_back_geojson_xy(
+    coords: &mut Value,
+    xs: &[f64],
+    ys: &[f64],
+    cursor: &mut usize,
+) -> Result<(), String> {
+    let Some(items) = coords.as_array_mut() else {
+        return Err("CRS_GEOMETRY_INVALID: coordinates must be an array".into());
+    };
+    if items.is_empty() {
+        return Ok(());
+    }
+    if items[0].is_number() {
+        let idx = *cursor;
+        *cursor += 1;
+        let x = *xs.get(idx).ok_or("CRS_TRANSFORM_FAILED: coordinate index mismatch")?;
+        let y = *ys.get(idx).ok_or("CRS_TRANSFORM_FAILED: coordinate index mismatch")?;
+        items[0] = json!(x);
+        items[1] = json!(y);
+        // items[2] (Z elevation), if present, is preserved untouched!
+    } else {
+        for child in items {
+            write_back_geojson_xy(child, xs, ys, cursor)?;
+        }
+    }
+    Ok(())
+}
+
+fn collect_geometry_xy(
+    geom: &Value,
+    xs: &mut Vec<f64>,
+    ys: &mut Vec<f64>,
+    budget: &mut Budget,
+) -> Result<(), String> {
+    if geom.is_null() {
+        return Ok(());
+    }
+    let Some(gtype) = geom.get("type").and_then(Value::as_str) else {
+        return Err("CRS_GEOMETRY_INVALID: missing geometry type".into());
+    };
+    match gtype {
+        "Point" | "LineString" | "Polygon" | "MultiPoint" | "MultiLineString" | "MultiPolygon" => {
+            let coords = geom.get("coordinates").ok_or("CRS_GEOMETRY_INVALID: missing coordinates")?;
+            collect_geojson_xy(coords, xs, ys, budget)
+        }
+        "GeometryCollection" => {
+            let geoms = geom
+                .get("geometries")
+                .and_then(Value::as_array)
+                .ok_or("CRS_GEOMETRY_INVALID: missing geometries array")?;
+            for child in geoms {
+                collect_geometry_xy(child, xs, ys, budget)?;
+            }
+            Ok(())
+        }
+        _ => Err(format!("CRS_GEOMETRY_UNSUPPORTED: unsupported geometry type '{gtype}'")),
+    }
+}
+
+fn write_back_geometry_xy(
+    geom: &mut Value,
+    xs: &[f64],
+    ys: &[f64],
+    cursor: &mut usize,
+) -> Result<(), String> {
+    if geom.is_null() {
+        return Ok(());
+    }
+    let gtype = geom.get("type").and_then(Value::as_str).unwrap_or("").to_owned();
+    match gtype.as_str() {
+        "Point" | "LineString" | "Polygon" | "MultiPoint" | "MultiLineString" | "MultiPolygon" => {
+            let coords = geom.get_mut("coordinates").ok_or("CRS_GEOMETRY_INVALID: missing coordinates")?;
+            write_back_geojson_xy(coords, xs, ys, cursor)
+        }
+        "GeometryCollection" => {
+            let geoms = geom
+                .get_mut("geometries")
+                .and_then(Value::as_array_mut)
+                .ok_or("CRS_GEOMETRY_INVALID: missing geometries array")?;
+            for child in geoms {
+                write_back_geometry_xy(child, xs, ys, cursor)?;
+            }
+            Ok(())
+        }
+        _ => Err(format!("CRS_GEOMETRY_UNSUPPORTED: unsupported geometry type '{gtype}'")),
+    }
+}
+
+fn srs_geog_authority(api: &Gdal, srs: Handle) -> Option<String> {
+    unsafe {
+        let geog = (api.OSRCloneGeogCS)(srs);
+        if geog.is_null() {
+            return None;
+        }
+        let auth = authority(api, geog);
+        (api.OSRDestroySpatialReference)(geog);
+        if auth == "Unknown" || auth == "Custom CRS" {
+            None
+        } else {
+            Some(auth)
+        }
+    }
+}
+
+fn new_exact_transform<'a>(api: &'a Gdal, source: Handle, target: Handle) -> Result<Option<CoordTransform<'a>>, String> {
+    unsafe {
+        let options = (api.OCTNewCoordinateTransformationOptions)();
+        if options.is_null() {
+            return Err("CRS_INVALID: cannot allocate coordinate transformation options".into());
+        }
+        let configured = (api.OCTCoordinateTransformationOptionsSetBallparkAllowed)(options, 0) != 0
+            && (api.OCTCoordinateTransformationOptionsSetOnlyBest)(options, true) != 0;
+        let handle = if configured {
+            (api.OCTNewCoordinateTransformationEx)(source, target, options)
+        } else {
+            ptr::null_mut()
+        };
+        (api.OCTDestroyCoordinateTransformationOptions)(options);
+        if handle.is_null() {
+            clear_errors();
+            return Ok(None);
+        }
+        check_errors()?;
+        Ok(Some(CoordTransform { api, handle }))
+    }
+}
+
+fn epsg_srs<'a>(api: &'a Gdal, code: c_int) -> Result<SpatialRef<'a>, String> {
+    let handle = unsafe { (api.OSRNewSpatialReference)(ptr::null()) };
+    if handle.is_null() {
+        return Err("CRS_INVALID: cannot allocate spatial reference".into());
+    }
+    let srs = SpatialRef { api, handle };
+    if unsafe { (api.OSRImportFromEPSG)(srs.handle, code) } != 0 {
+        clear_errors();
+        return Err(format!("CRS_INVALID: bundled PROJ cannot initialize EPSG:{code}"));
+    }
+    unsafe { (api.OSRSetAxisMappingStrategy)(srs.handle, 0); }
+    Ok(srs)
+}
+
+fn crs_transform(api: &Gdal, request: &Value) -> Result<Value, String> {
+    let from_crs = request
+        .get("fromCrs")
+        .and_then(Value::as_str)
+        .ok_or("CRS_REQUEST_INVALID: missing 'fromCrs'")?;
+    let to_crs = request
+        .get("toCrs")
+        .and_then(Value::as_str)
+        .ok_or("CRS_REQUEST_INVALID: missing 'toCrs'")?;
+    let features = request
+        .get("features")
+        .and_then(Value::as_array)
+        .ok_or("CRS_REQUEST_INVALID: missing 'features' array")?;
+    if features.len() > 100_000 {
+        return Err("CRS_LIMIT_EXCEEDED: at most 100000 features per transform request".into());
+    }
+    let source = parse_srs(api, from_crs)?;
+    let target = parse_srs(api, to_crs)?;
+    let target_is_geog = unsafe {
+        if (api.OSRIsCompound)(source.handle) != 0
+            || ((api.OSRIsGeographic)(source.handle) == 0 && (api.OSRIsProjected)(source.handle) == 0)
+        {
+            return Err("CRS_UNSUPPORTED: source CRS must be geographic or projected horizontal CRS".into());
+        }
+        if (api.OSRIsCompound)(target.handle) != 0
+            || ((api.OSRIsGeographic)(target.handle) == 0 && (api.OSRIsProjected)(target.handle) == 0)
+        {
+            return Err("CRS_UNSUPPORTED: target CRS must be geographic or projected horizontal CRS".into());
+        }
+        (api.OSRIsGeographic)(target.handle) != 0
+    };
+
+    // Build one or two exact (BallparkAllowed=0, OnlyBest=true) transformation stages.
+    // For CGCS2000 (EPSG:4490) <-> WGS84 (EPSG:4326), PROJ's EPSG database has no public grid/Helmert shift;
+    // bridge through exact projection to/from their respective geographic CRS using the documented
+    // geocentric CGCS2000 ≈ WGS84 equivalence (all projection math remains strictly non-ballpark).
+    let mut stages: Vec<CoordTransform<'_>> = Vec::with_capacity(2);
+    let mut approximate_datum = false;
+    if let Some(direct) = new_exact_transform(api, source.handle, target.handle)? {
+        stages.push(direct);
+    } else {
+        let src_geog = srs_geog_authority(api, source.handle);
+        let dst_geog = srs_geog_authority(api, target.handle);
+        let bridge = match (src_geog.as_deref(), dst_geog.as_deref()) {
+            (Some("EPSG:4490"), Some("EPSG:4326")) => Some((4490, 4326)),
+            (Some("EPSG:4326"), Some("EPSG:4490")) => Some((4326, 4490)),
+            _ => None,
+        };
+        let Some((src_bridge_epsg, dst_bridge_epsg)) = bridge else {
+            return Err("CRS_TRANSFORM_UNAVAILABLE: best non-ballpark coordinate transformation is unavailable between the specified CRS pair".into());
+        };
+        let src_mid = epsg_srs(api, src_bridge_epsg)?;
+        let dst_mid = epsg_srs(api, dst_bridge_epsg)?;
+        let stage1 = new_exact_transform(api, source.handle, src_mid.handle)?.ok_or(
+            "CRS_TRANSFORM_UNAVAILABLE: best non-ballpark coordinate transformation is unavailable for source CRS",
+        )?;
+        let stage2 = new_exact_transform(api, dst_mid.handle, target.handle)?.ok_or(
+            "CRS_TRANSFORM_UNAVAILABLE: best non-ballpark coordinate transformation is unavailable for target CRS",
+        )?;
+        stages.push(stage1);
+        stages.push(stage2);
+        approximate_datum = true;
+    }
+
+    let mut xs = Vec::new();
+    let mut ys = Vec::new();
+    let mut budget = Budget { coordinates: 0, feature_coordinates: 0 };
+    let mut output_features = Vec::with_capacity(features.len());
+    for feature in features {
+        if !feature.is_object() {
+            return Err("CRS_REQUEST_INVALID: each feature must be a JSON object".into());
+        }
+        budget.feature_coordinates = 0;
+        if let Some(geom) = feature.get("geometry") {
+            collect_geometry_xy(geom, &mut xs, &mut ys, &mut budget)?;
+        }
+        output_features.push(feature.clone());
+    }
+
+    if !xs.is_empty() {
+        let count = c_int::try_from(xs.len()).map_err(|_| "CRS_COORDINATE_LIMIT: coordinate count overflow")?;
+        for ct in &stages {
+            let ok = unsafe { (api.OCTTransform)(ct.handle, count, xs.as_mut_ptr(), ys.as_mut_ptr(), ptr::null_mut()) };
+            if ok == 0 {
+                clear_errors();
+                return Err("CRS_TRANSFORM_FAILED: coordinate transformation failed".into());
+            }
+            for (&x, &y) in xs.iter().zip(ys.iter()) {
+                if !x.is_finite() || !y.is_finite() {
+                    return Err("CRS_TRANSFORM_FAILED: transformed coordinate is non-finite (NaN/Inf)".into());
+                }
+            }
+        }
+        if target_is_geog {
+            for (&x, &y) in xs.iter().zip(ys.iter()) {
+                if !(-180.0..=180.0).contains(&x) || !(-90.0..=90.0).contains(&y) {
+                    return Err("CRS_TRANSFORM_FAILED: transformed geographic coordinate is out of bounds".into());
+                }
+            }
+        }
+        let mut cursor = 0usize;
+        for feature in &mut output_features {
+            if let Some(geom) = feature.get_mut("geometry") {
+                write_back_geometry_xy(geom, &xs, &ys, &mut cursor)?;
+            }
+        }
+        if cursor != xs.len() {
+            return Err("CRS_TRANSFORM_FAILED: coordinate write-back count mismatch".into());
+        }
+    }
+    check_errors()?;
+    let result = json!({
+        "fromCrs": from_crs,
+        "toCrs": to_crs,
+        "approximateDatum": approximate_datum,
+        "features": output_features,
+    });
+    json_size(&result, MAX_RESULT - 1024)?;
+    Ok(result)
+}
+
+#[cfg(not(target_os = "emscripten"))]
+fn gpkg_source_path(path: &Path) -> Result<String, String> {
+    let canonical = fs::canonicalize(path).map_err(|_| "GPKG_SOURCE_MISSING: cannot access GeoPackage file")?;
+    let info = fs::symlink_metadata(path).map_err(|_| "GPKG_SOURCE_MISSING: cannot access GeoPackage file")?;
+    if info.file_type().is_symlink() {
+        return Err("GPKG_SOURCE_INVALID: symbolic links are not accepted".into());
+    }
+    let name = canonical.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+    if !(canonical.is_file() && name.ends_with(".gpkg")) {
+        return Err("GPKG_SOURCE_INVALID: select a .gpkg file".into());
+    }
+    let normalized = canonical.to_string_lossy().replace('\\', "/");
+    Ok(normalized.strip_prefix("//?/").unwrap_or(&normalized).to_owned())
+}
+
+#[cfg(not(target_os = "emscripten"))]
+fn is_gpkg_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".gpkg"))
+}
+
+#[cfg(not(target_os = "emscripten"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InferredFieldType {
+    Unknown,
+    Bool,
+    Int64,
+    Float64,
+    Text,
+}
+
+#[cfg(not(target_os = "emscripten"))]
+impl InferredFieldType {
+    fn merge(self, value: &Value) -> Self {
+        match value {
+            Value::Null => self,
+            Value::Bool(_) => match self {
+                Self::Unknown | Self::Bool => Self::Bool,
+                _ => Self::Text,
+            },
+            Value::Number(n) => {
+                if n.is_i64() {
+                    match self {
+                        Self::Unknown | Self::Int64 => Self::Int64,
+                        Self::Float64 => Self::Float64,
+                        _ => Self::Text,
+                    }
+                } else if n.as_f64().is_some_and(f64::is_finite) {
+                    match self {
+                        Self::Unknown | Self::Int64 | Self::Float64 => Self::Float64,
+                        _ => Self::Text,
+                    }
+                } else {
+                    Self::Text
+                }
+            }
+            _ => Self::Text,
+        }
+    }
+}
+
+#[cfg(not(target_os = "emscripten"))]
+fn format_wkt_position(pos: &Value, expect_z: bool, budget: &mut Budget) -> Result<String, String> {
+    let items = pos.as_array().ok_or("GPKG_GEOMETRY_INVALID: position must be an array")?;
+    if items.len() < 2 {
+        return Err("GPKG_COORDINATE_INVALID: position requires at least [x, y]".into());
+    }
+    if items.len() > 3 {
+        return Err("GPKG_GEOMETRY_UNSUPPORTED: M/ZM 4D coordinates are not supported".into());
+    }
+    let x = items[0].as_f64().ok_or("GPKG_COORDINATE_INVALID: invalid x coordinate")?;
+    let y = items[1].as_f64().ok_or("GPKG_COORDINATE_INVALID: invalid y coordinate")?;
+    if !x.is_finite() || !y.is_finite() {
+        return Err("GPKG_COORDINATE_INVALID: non-finite XY coordinate".into());
+    }
+    budget.add(1)?;
+    if expect_z {
+        let z = items.get(2).and_then(Value::as_f64).unwrap_or(0.0);
+        if !z.is_finite() {
+            return Err("GPKG_COORDINATE_INVALID: non-finite Z elevation".into());
+        }
+        Ok(format!("{x} {y} {z}"))
+    } else {
+        Ok(format!("{x} {y}"))
+    }
+}
+
+#[cfg(not(target_os = "emscripten"))]
+fn detect_geometry_has_z(coords: &Value) -> Result<bool, String> {
+    let Some(items) = coords.as_array() else {
+        return Err("GPKG_GEOMETRY_INVALID: coordinates must be an array".into());
+    };
+    if items.is_empty() {
+        return Ok(false);
+    }
+    if items[0].is_number() {
+        if items.len() > 3 {
+            return Err("GPKG_GEOMETRY_UNSUPPORTED: M/ZM 4D coordinates are not supported".into());
+        }
+        return Ok(items.len() == 3);
+    }
+    for child in items {
+        if detect_geometry_has_z(child)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(not(target_os = "emscripten"))]
+fn geojson_to_wkt(geom: &Value, budget: &mut Budget) -> Result<(String, c_int), String> {
+    let gtype = geom.get("type").and_then(Value::as_str).ok_or("GPKG_GEOMETRY_INVALID: missing geometry type")?;
+    let coords = geom.get("coordinates").ok_or("GPKG_GEOMETRY_INVALID: missing coordinates")?;
+    let has_z = detect_geometry_has_z(coords)?;
+    let z_tag = if has_z { " Z" } else { "" };
+    let z_off = if has_z { 1000 } else { 0 };
+    let format_seq = |seq: &Value, budget: &mut Budget| -> Result<String, String> {
+        let items = seq.as_array().ok_or("GPKG_GEOMETRY_INVALID: expected coordinate sequence")?;
+        if items.is_empty() {
+            return Err("GPKG_GEOMETRY_UNSUPPORTED: empty geometry coordinates".into());
+        }
+        let mut parts = Vec::with_capacity(items.len());
+        for p in items {
+            parts.push(format_wkt_position(p, has_z, budget)?);
+        }
+        Ok(parts.join(", "))
+    };
+    let format_rings = |rings: &Value, budget: &mut Budget| -> Result<String, String> {
+        let items = rings.as_array().ok_or("GPKG_GEOMETRY_INVALID: expected polygon rings")?;
+        if items.is_empty() {
+            return Err("GPKG_GEOMETRY_UNSUPPORTED: empty polygon".into());
+        }
+        let mut out = Vec::with_capacity(items.len());
+        for ring in items {
+            let pts = ring.as_array().ok_or("GPKG_GEOMETRY_INVALID: ring must be array")?;
+            if pts.len() < 4 {
+                return Err("GPKG_GEOMETRY_INVALID: polygon ring has fewer than four positions".into());
+            }
+            out.push(format!("({})", format_seq(ring, budget)?));
+        }
+        Ok(out.join(", "))
+    };
+    match gtype {
+        "Point" => Ok((format!("POINT{z_tag} ({})", format_wkt_position(coords, has_z, budget)?), 1 + z_off)),
+        "LineString" => Ok((format!("LINESTRING{z_tag} ({})", format_seq(coords, budget)?), 2 + z_off)),
+        "Polygon" => Ok((format!("POLYGON{z_tag} ({})", format_rings(coords, budget)?), 3 + z_off)),
+        "MultiPoint" => {
+            let items = coords.as_array().ok_or("GPKG_GEOMETRY_INVALID: MultiPoint coordinates must be array")?;
+            if items.is_empty() {
+                return Err("GPKG_GEOMETRY_UNSUPPORTED: empty MultiPoint".into());
+            }
+            let mut parts = Vec::with_capacity(items.len());
+            for p in items {
+                parts.push(format!("({})", format_wkt_position(p, has_z, budget)?));
+            }
+            Ok((format!("MULTIPOINT{z_tag} ({})", parts.join(", ")), 4 + z_off))
+        }
+        "MultiLineString" => {
+            let items = coords.as_array().ok_or("GPKG_GEOMETRY_INVALID: MultiLineString coordinates must be array")?;
+            if items.is_empty() {
+                return Err("GPKG_GEOMETRY_UNSUPPORTED: empty MultiLineString".into());
+            }
+            let mut parts = Vec::with_capacity(items.len());
+            for line in items {
+                parts.push(format!("({})", format_seq(line, budget)?));
+            }
+            Ok((format!("MULTILINESTRING{z_tag} ({})", parts.join(", ")), 5 + z_off))
+        }
+        "MultiPolygon" => {
+            let items = coords.as_array().ok_or("GPKG_GEOMETRY_INVALID: MultiPolygon coordinates must be array")?;
+            if items.is_empty() {
+                return Err("GPKG_GEOMETRY_UNSUPPORTED: empty MultiPolygon".into());
+            }
+            let mut parts = Vec::with_capacity(items.len());
+            for poly in items {
+                parts.push(format!("({})", format_rings(poly, budget)?));
+            }
+            Ok((format!("MULTIPOLYGON{z_tag} ({})", parts.join(", ")), 6 + z_off))
+        }
+        _ => Err(format!("GPKG_GEOMETRY_UNSUPPORTED: unsupported geometry type '{gtype}'")),
+    }
+}
+
+#[cfg(not(target_os = "emscripten"))]
+struct TempGpkgGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+#[cfg(not(target_os = "emscripten"))]
+impl Drop for TempGpkgGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_file(&self.path);
+            let base = self.path.as_os_str().to_string_lossy();
+            let _ = fs::remove_file(format!("{base}-wal"));
+            let _ = fs::remove_file(format!("{base}-shm"));
+            let _ = fs::remove_file(format!("{base}-journal"));
+        }
+    }
+}
+
+#[cfg(not(target_os = "emscripten"))]
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(not(target_os = "emscripten"))]
+fn make_temp_gpkg_path(parent: &Path) -> Result<PathBuf, String> {
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    for _ in 0..32 {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        // Must end with `.gpkg` so GDAL's GeoPackage driver does not emit an extension warning.
+        let candidate = parent.join(format!(".zgis-{pid:08x}-{nanos:016x}-{seq:04x}.tmp.gpkg"));
+        if fs::symlink_metadata(&candidate).is_err() {
+            return Ok(candidate);
+        }
+    }
+    Err("GPKG_TEMP_FAILED: cannot allocate unique temporary GeoPackage filename".into())
+}
+
+#[cfg(not(target_os = "emscripten"))]
+fn publish_temp_without_overwrite(temp: &Path, target: &Path) -> Result<(), String> {
+    if fs::symlink_metadata(target).is_ok() {
+        return Err("GPKG_TARGET_EXISTS: target GeoPackage already exists; refusing to overwrite".into());
+    }
+    match fs::hard_link(temp, target) {
+        Ok(()) => {
+            let _ = fs::remove_file(temp);
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            Err("GPKG_TARGET_EXISTS: target GeoPackage already exists; refusing to overwrite".into())
+        }
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+            if fs::symlink_metadata(target).is_ok() {
+                return Err("GPKG_TARGET_EXISTS: target GeoPackage already exists; refusing to overwrite".into());
+            }
+            fs::rename(temp, target).map_err(|e| format!("GPKG_PUBLISH_FAILED: cannot move temporary GeoPackage into place ({e})"))
+        }
+        Err(err) => Err(format!("GPKG_PUBLISH_FAILED: cannot publish GeoPackage ({err})")),
+    }
+}
+
+#[cfg(not(target_os = "emscripten"))]
+fn gpkg_write(api: &Gdal, request: &Value) -> Result<Value, String> {
+    let gpkg = api
+        .gpkg
+        .as_ref()
+        .ok_or("GPKG_RUNTIME_UNSUPPORTED: bundled GDAL does not include the GPKG driver")?;
+    let target_str = request
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or("GPKG_REQUEST_INVALID: missing 'path'")?;
+    let layer_name = request
+        .get("layerName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("GPKG_REQUEST_INVALID: missing or empty 'layerName'")?;
+    if layer_name.len() > 128
+        || layer_name.contains('\0')
+        || layer_name.contains('/')
+        || layer_name.contains('\\')
+        || layer_name.contains("..")
+        || layer_name.chars().any(char::is_control)
+    {
+        return Err("GPKG_REQUEST_INVALID: invalid layerName".into());
+    }
+    let crs_str = request
+        .get("crs")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("EPSG:4326");
+    let features = request
+        .get("features")
+        .and_then(Value::as_array)
+        .ok_or("GPKG_REQUEST_INVALID: missing 'features' array")?;
+    if features.len() > 100_000 {
+        return Err("GPKG_LIMIT_EXCEEDED: at most 100000 features per GeoPackage write".into());
+    }
+
+    let target = Path::new(target_str);
+    if !is_gpkg_path(target) {
+        return Err("GPKG_PATH_INVALID: target path must end with .gpkg".into());
+    }
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent.is_dir() {
+        return Err("GPKG_PATH_INVALID: parent directory does not exist".into());
+    }
+    if fs::symlink_metadata(target).is_ok() {
+        return Err("GPKG_TARGET_EXISTS: target GeoPackage already exists; refusing to overwrite".into());
+    }
+
+    let srs = parse_srs(api, crs_str)?;
+    unsafe {
+        if (api.OSRIsCompound)(srs.handle) != 0
+            || ((api.OSRIsGeographic)(srs.handle) == 0 && (api.OSRIsProjected)(srs.handle) == 0)
+        {
+            return Err("GPKG_CRS_UNSUPPORTED: only geographic or projected horizontal CRS is supported".into());
+        }
+    }
+
+    // Pre-validate geometries (converting to WKT & checking coordinate budgets) and infer layer schema
+    let mut prepared_geoms: Vec<Option<String>> = Vec::with_capacity(features.len());
+    let mut declared_geom_type: Option<c_int> = None;
+    let mut mixed_geom = false;
+    let mut field_order: Vec<String> = Vec::new();
+    let mut field_types: HashMap<String, InferredFieldType> = HashMap::new();
+    let mut budget = Budget { coordinates: 0, feature_coordinates: 0 };
+
+    for feature in features {
+        if !feature.is_object() {
+            return Err("GPKG_REQUEST_INVALID: each feature must be a JSON object".into());
+        }
+        budget.feature_coordinates = 0;
+        let geom = feature.get("geometry").unwrap_or(&Value::Null);
+        if geom.is_null() {
+            prepared_geoms.push(None);
+        } else {
+            let (wkt, wkb_code) = geojson_to_wkt(geom, &mut budget)?;
+            match declared_geom_type {
+                None => declared_geom_type = Some(wkb_code),
+                Some(prev) if prev != wkb_code => mixed_geom = true,
+                _ => {}
+            }
+            prepared_geoms.push(Some(wkt));
+        }
+        if let Some(props) = feature.get("properties").and_then(Value::as_object) {
+            for (k, v) in props {
+                if k.is_empty() || k.len() > 4096 || k.contains('\0') {
+                    return Err("GPKG_FIELD_INVALID: invalid property field name".into());
+                }
+                if !field_types.contains_key(k) {
+                    if field_order.len() >= 1023 {
+                        return Err("GPKG_FIELD_LIMIT: layer exceeds 1023 attribute fields".into());
+                    }
+                    field_order.push(k.clone());
+                    field_types.insert(k.clone(), InferredFieldType::Unknown);
+                }
+                if let Some(entry) = field_types.get_mut(k) {
+                    *entry = entry.merge(v);
+                }
+            }
+        }
+    }
+
+    let layer_wkb_type = if mixed_geom { 0 } else { declared_geom_type.unwrap_or(0) };
+    let temp_path = make_temp_gpkg_path(parent)?;
+    // Declared BEFORE `dataset` so `dataset` drops (GDALClose) BEFORE temp cleanup on error.
+    let mut temp_guard = TempGpkgGuard { path: temp_path.clone(), active: true };
+    let temp_path_str = temp_path.to_string_lossy().replace('\\', "/");
+    let temp_c = cstring(&temp_path_str)?;
+    let driver_c = cstring("GPKG")?;
+    let layer_c = cstring(layer_name)?;
+
+    {
+        let driver = unsafe { (gpkg.GDALGetDriverByName)(driver_c.as_ptr()) };
+        if driver.is_null() {
+            return Err("GPKG_DRIVER_MISSING: GPKG driver is not registered".into());
+        }
+        let ds_handle = unsafe { (gpkg.GDALCreate)(driver, temp_c.as_ptr(), 0, 0, 0, 0, ptr::null()) };
+        if ds_handle.is_null() {
+            return check_errors().and(Err("GPKG_CREATE_FAILED: cannot create temporary GeoPackage".into()));
+        }
+        let dataset = Dataset { api, handle: ds_handle };
+
+        let has_fid_collision = field_order.iter().any(|k| k.eq_ignore_ascii_case("fid"));
+        let fid_opt = if has_fid_collision { Some(cstring("FID=_zgis_fid")?) } else { None };
+        let lco_ptrs: Vec<*const c_char> = fid_opt.iter().map(|s| s.as_ptr()).chain(Some(ptr::null())).collect();
+        let lco = if has_fid_collision { lco_ptrs.as_ptr() } else { ptr::null() };
+
+        let layer = unsafe { (gpkg.GDALDatasetCreateLayer)(dataset.handle, layer_c.as_ptr(), srs.handle, layer_wkb_type, lco) };
+        if layer.is_null() {
+            return check_errors().and(Err("GPKG_LAYER_CREATE_FAILED: cannot create GeoPackage layer".into()));
+        }
+
+        // Create attribute fields
+        let mut field_specs: Vec<(String, InferredFieldType)> = Vec::with_capacity(field_order.len());
+        for name in &field_order {
+            let kind = field_types[name];
+            let (ogr_type, subtype) = match kind {
+                InferredFieldType::Bool => (0, 1),
+                InferredFieldType::Int64 => (12, 0),
+                InferredFieldType::Float64 => (2, 0),
+                InferredFieldType::Text | InferredFieldType::Unknown => (4, 0),
+            };
+            let name_c = cstring(name)?;
+            let fld = unsafe { (gpkg.OGR_Fld_Create)(name_c.as_ptr(), ogr_type) };
+            if fld.is_null() {
+                return Err("GPKG_FIELD_CREATE_FAILED: cannot allocate field definition".into());
+            }
+            if subtype != 0 {
+                unsafe { (gpkg.OGR_Fld_SetSubType)(fld, subtype); }
+            }
+            let err = unsafe { (gpkg.OGR_L_CreateField)(layer, fld, 1) };
+            unsafe { (gpkg.OGR_Fld_Destroy)(fld); }
+            if err != 0 {
+                return check_errors().and(Err(format!("GPKG_FIELD_CREATE_FAILED: cannot create field '{name}'")));
+            }
+            field_specs.push((name.clone(), kind));
+        }
+
+        let defn = unsafe { (api.OGR_L_GetLayerDefn)(layer) };
+        if defn.is_null() {
+            return Err("GPKG_LAYER_INVALID: missing layer definition".into());
+        }
+
+        let tx_started = unsafe { (gpkg.GDALDatasetStartTransaction)(dataset.handle, 0) } == 0;
+        for (idx, feature) in features.iter().enumerate() {
+            let feat_handle = unsafe { (gpkg.OGR_F_Create)(defn) };
+            if feat_handle.is_null() {
+                return Err("GPKG_FEATURE_CREATE_FAILED: cannot allocate OGR feature".into());
+            }
+            let feat = Feature { api, handle: feat_handle };
+            if let Some(ref wkt) = prepared_geoms[idx] {
+                let wkt_c = cstring(wkt)?;
+                let mut wkt_ptr = wkt_c.as_ptr() as *mut c_char;
+                let mut geom_handle: Handle = ptr::null_mut();
+                let err = unsafe { (gpkg.OGR_G_CreateFromWkt)(&mut wkt_ptr, ptr::null_mut(), &mut geom_handle) };
+                if err != 0 || geom_handle.is_null() {
+                    if !geom_handle.is_null() {
+                        unsafe { (gpkg.OGR_G_DestroyGeometry)(geom_handle); }
+                    }
+                    return check_errors().and(Err("GPKG_GEOMETRY_INVALID: GDAL could not parse geometry WKT".into()));
+                }
+                let set_err = unsafe { (gpkg.OGR_F_SetGeometryDirectly)(feat.handle, geom_handle) };
+                if set_err != 0 {
+                    unsafe { (gpkg.OGR_G_DestroyGeometry)(geom_handle); }
+                    return check_errors().and(Err("GPKG_GEOMETRY_INVALID: cannot attach geometry to feature".into()));
+                }
+            }
+            let props = feature.get("properties").and_then(Value::as_object);
+            for (field_idx, (field_name, field_type)) in field_specs.iter().enumerate() {
+                let fidx = field_idx as c_int;
+                let val = props.and_then(|p| p.get(field_name)).unwrap_or(&Value::Null);
+                if val.is_null() {
+                    unsafe { (gpkg.OGR_F_SetFieldNull)(feat.handle, fidx); }
+                    continue;
+                }
+                match field_type {
+                    InferredFieldType::Bool => {
+                        let b = val.as_bool().unwrap_or(false);
+                        unsafe { (gpkg.OGR_F_SetFieldInteger64)(feat.handle, fidx, if b { 1 } else { 0 }); }
+                    }
+                    InferredFieldType::Int64 => {
+                        let n = val.as_i64().ok_or("GPKG_FIELD_INVALID: expected 64-bit integer attribute")?;
+                        unsafe { (gpkg.OGR_F_SetFieldInteger64)(feat.handle, fidx, n); }
+                    }
+                    InferredFieldType::Float64 => {
+                        let n = val.as_f64().ok_or("GPKG_FIELD_INVALID: expected numeric attribute")?;
+                        if !n.is_finite() {
+                            return Err("GPKG_FIELD_INVALID: non-finite numeric attribute".into());
+                        }
+                        unsafe { (gpkg.OGR_F_SetFieldDouble)(feat.handle, fidx, n); }
+                    }
+                    InferredFieldType::Text | InferredFieldType::Unknown => {
+                        let owned;
+                        let s = match val {
+                            Value::String(s) => s.as_str(),
+                            other => {
+                                owned = other.to_string();
+                                owned.as_str()
+                            }
+                        };
+                        if s.len() > MAX_FIELD_BYTES {
+                            return Err("GPKG_FIELD_LIMIT: attribute text exceeds 1 MiB".into());
+                        }
+                        let val_c = cstring(s)?;
+                        unsafe { (gpkg.OGR_F_SetFieldString)(feat.handle, fidx, val_c.as_ptr()); }
+                    }
+                }
+            }
+            let create_err = unsafe { (gpkg.OGR_L_CreateFeature)(layer, feat.handle) };
+            drop(feat);
+            if create_err != 0 {
+                return check_errors().and(Err("GPKG_WRITE_FAILED: cannot write feature into GeoPackage".into()));
+            }
+        }
+        if tx_started {
+            let commit_err = unsafe { (gpkg.GDALDatasetCommitTransaction)(dataset.handle) };
+            if commit_err != 0 {
+                return check_errors().and(Err("GPKG_COMMIT_FAILED: cannot commit GeoPackage transaction".into()));
+            }
+        }
+        // Explicitly close GDALDataset before renaming to guarantee SQLite releases Windows file locks!
+        dataset.close()?;
+    }
+
+    publish_temp_without_overwrite(&temp_path, target)?;
+    temp_guard.active = false;
+    let bytes = fs::metadata(target).map(|m| m.len()).unwrap_or(0);
+    Ok(json!({
+        "path": target.to_string_lossy(),
+        "layerName": layer_name,
+        "crs": crs_str,
+        "featureCount": features.len(),
+        "bytes": bytes,
+    }))
+}
+
+fn open_and_handle_dataset(api: &Gdal, request: &Value, operation: &str, force_gpkg: bool) -> Result<Value, String> {
+    let raw_path = request["path"].as_str().ok_or("GDB_REQUEST_INVALID: missing source path")?;
+    let source = Path::new(raw_path);
+    #[cfg(not(target_os = "emscripten"))]
+    let (driver_name, opened_path, is_gpkg) = if force_gpkg || is_gpkg_path(source) {
+        if api.gpkg.is_none() {
+            return Err("GPKG_RUNTIME_UNSUPPORTED: bundled GDAL does not include the GPKG driver".into());
+        }
+        ("GPKG", gpkg_source_path(source)?, true)
+    } else {
+        let canonical = crate::gdb_contract::source_path(source)?;
+        ("OpenFileGDB", dataset_path(&canonical)?, false)
+    };
+    #[cfg(target_os = "emscripten")]
+    let (driver_name, opened_path, is_gpkg) = {
+        if force_gpkg {
+            return Err("GPKG_RUNTIME_UNSUPPORTED: GeoPackage is only available on desktop".into());
+        }
+        let canonical = crate::gdb_contract::source_path(source)?;
+        ("OpenFileGDB", dataset_path(&canonical)?, false)
+    };
+
+    let path_c = cstring(&opened_path)?;
+    let driver_c = cstring(driver_name)?;
+    let drivers = [driver_c.as_ptr(), ptr::null()];
+    // GDAL_OF_VECTOR (4) | GDAL_OF_VERBOSE_ERROR (64) | GDAL_OF_READONLY (0)
+    let handle = unsafe { (api.GDALOpenEx)(path_c.as_ptr(), 4 | 64, drivers.as_ptr(), ptr::null(), ptr::null()) };
+    if handle.is_null() {
+        return check_errors().and(Err(if is_gpkg {
+            "GPKG_OPEN_FAILED: source is not a supported GeoPackage".into()
+        } else {
+            "GDB_OPEN_FAILED: source is not a supported File Geodatabase".into()
+        }));
+    }
+    let dataset = Dataset { api, handle };
     check_errors()?;
     let count = unsafe { (api.GDALDatasetGetLayerCount)(handle) };
-    if !(0..=2048).contains(&count) { return Err("GDB_CATALOG_LIMIT: geodatabase exceeds 2048 layers".into()); }
-    let operation = request["operation"].as_str().ok_or("GDB_REQUEST_INVALID: missing operation")?;
-    if operation == "read" {
+    if !(0..=2048).contains(&count) {
+        return Err("GDB_CATALOG_LIMIT: dataset exceeds 2048 layers".into());
+    }
+    if operation == "read" || operation == "gpkg_read" {
         let name = request["layerName"].as_str().ok_or("GDB_REQUEST_INVALID: missing layer name")?;
         for index in 0..count {
             let layer = unsafe { (api.GDALDatasetGetLayer)(handle, index) };
-            if !layer.is_null() && unsafe { text((api.OGR_L_GetName)(layer)) } == name { return read_layer(&api, handle, layer, request); }
+            if !layer.is_null() && unsafe { text((api.OGR_L_GetName)(layer)) } == name {
+                return read_layer(api, handle, layer, request, is_gpkg);
+            }
         }
         return Err("GDB_LAYER_MISSING: selected layer does not exist".into());
     }
-    if operation != "catalog" { return Err("GDB_REQUEST_INVALID: unsupported operation".into()); }
     let groups = api.groups(dataset.handle)?;
-    let mut layers = Vec::new(); let mut seen = HashSet::new();
+    let mut layers = Vec::new();
+    let mut seen = HashSet::new();
     for index in 0..count {
         let layer = unsafe { (api.GDALDatasetGetLayer)(handle, index) };
-        if layer.is_null() { return Err("GDB_CATALOG_INVALID: cannot access a layer".into()); }
+        if layer.is_null() {
+            return Err("GDB_CATALOG_INVALID: cannot access a layer".into());
+        }
         let name = unsafe { text((api.OGR_L_GetName)(layer)) };
-        if name.is_empty() || !seen.insert(name.clone()) { return Err("GDB_CATALOG_INVALID: empty or duplicate layer name".into()); }
+        if name.is_empty() || !seen.insert(name.clone()) {
+            return Err("GDB_CATALOG_INVALID: empty or duplicate layer name".into());
+        }
         let kind = unsafe { (api.OGR_L_GetGeomType)(layer) };
         let (base, measured) = geometry_kind(kind);
-        let (source_crs, source_wkt, cgcs) = source_srs(&api, layer)?;
-        let reason = if measured || !(1..=6).contains(&base) { Some("Only ordinary Point/LineString/Polygon and Multi XY/XYZ vector layers can be loaded; non-spatial tables, M/ZM, curves and collections are unsupported") } else if source_wkt.is_empty() { Some("Source CRS is missing; pre-convert using a verified CRS") } else { None };
-        let schema = fields(&api, handle, layer)?;
+        let (source_crs, source_wkt, cgcs) = source_srs(api, layer)?;
+        let geom_ok = if is_gpkg {
+            !measured && (base == 0 || (1..=6).contains(&base))
+        } else {
+            !measured && (1..=6).contains(&base)
+        };
+        let reason = if !geom_ok {
+            Some("Only ordinary Point/LineString/Polygon and Multi XY/XYZ vector layers can be loaded; non-spatial tables, M/ZM, curves and collections are unsupported")
+        } else if source_wkt.is_empty() {
+            Some("Source CRS is missing; pre-convert using a verified CRS")
+        } else {
+            None
+        };
+        let schema = fields(api, handle, layer)?;
         let mut warnings = Vec::new();
-        if schema.iter().any(|f| !supported_field(f.kind)) { warnings.push("Unsupported binary/list fields must be deselected before reading"); }
-        if cgcs { warnings.push("CGCS2000: explicitly enable approximate datum conversion for non-survey use if an exact WGS84 operation is unavailable"); }
+        if schema.iter().any(|f| !supported_field(f.kind)) {
+            warnings.push("Unsupported binary/list fields must be deselected before reading");
+        }
+        if cgcs {
+            warnings.push("CGCS2000: explicitly enable approximate datum conversion for non-survey use if an exact WGS84 operation is unavailable");
+        }
         let feature_count = unsafe { (api.OGR_L_GetFeatureCount)(layer, 0) };
-        let mut value = json!({"name":name,"geometryType":geometry_name(kind),"featureCount":if (0..=9_007_199_254_740_991).contains(&feature_count) { Some(feature_count) } else { None },"sourceCrs":source_crs,"sourceCrsWkt":source_wkt,"fields":schema.iter().map(|f| &f.metadata).collect::<Vec<_>>(),"supported":reason.is_none(),"warnings":warnings});
-        if let Some(reason) = reason { value["reason"] = json!(reason); }
-        if let Some(group) = groups.get(&name) { value["group"] = json!(group); }
+        let mut value = json!({
+            "name": name,
+            "geometryType": geometry_name(kind),
+            "featureCount": if (0..=9_007_199_254_740_991).contains(&feature_count) { Some(feature_count) } else { None },
+            "sourceCrs": source_crs,
+            "sourceCrsWkt": source_wkt,
+            "fields": schema.iter().map(|f| &f.metadata).collect::<Vec<_>>(),
+            "supported": reason.is_none(),
+            "warnings": warnings,
+        });
+        if let Some(reason) = reason {
+            value["reason"] = json!(reason);
+        }
+        if let Some(group) = groups.get(&name) {
+            value["group"] = json!(group);
+        }
         let alias = unsafe { text((api.GDALGetMetadataItem)(layer, cstring("ALIAS_NAME")?.as_ptr(), ptr::null())) };
-        if !alias.is_empty() { value["alias"] = json!(alias); }
+        if !alias.is_empty() {
+            value["alias"] = json!(alias);
+        }
         layers.push(value);
     }
     check_errors()?;
-    let result = json!({"layers":layers,"warnings":["GDB is opened read-only. Relationships, topology, attachments and rasters are not imported."]});
+    let warning = if is_gpkg {
+        "GeoPackage is opened read-only."
+    } else {
+        "GDB is opened read-only. Relationships, topology, attachments and rasters are not imported."
+    };
+    let result = json!({"layers": layers, "warnings": [warning]});
     json_size(&result, 8 * 1024 * 1024)?;
     Ok(result)
+}
+
+pub(crate) fn handle_request(root: &Path, request: &Value) -> Result<Value, String> {
+    let operation = request
+        .get("operation")
+        .or_else(|| request.get("op"))
+        .and_then(Value::as_str)
+        .ok_or("GDB_REQUEST_INVALID: missing operation")?;
+    with_gdal(root, |api| match operation {
+        "catalog" | "open" => open_and_handle_dataset(api, request, "catalog", false),
+        "read" => open_and_handle_dataset(api, request, "read", false),
+        "gpkg_open" => open_and_handle_dataset(api, request, "gpkg_open", true),
+        "gpkg_read" => open_and_handle_dataset(api, request, "gpkg_read", true),
+        "crs_identify" => crs_identify(api, request),
+        "crs_transform" => crs_transform(api, request),
+        "gpkg_write" => {
+            #[cfg(not(target_os = "emscripten"))]
+            {
+                gpkg_write(api, request)
+            }
+            #[cfg(target_os = "emscripten")]
+            {
+                Err("GPKG_RUNTIME_UNSUPPORTED: gpkg_write is not available on emscripten".into())
+            }
+        }
+        _ => Err("GDB_REQUEST_INVALID: unsupported operation".into()),
+    })
+}
+
+pub(crate) fn execute(runtime_root: &Path, request: &Value) -> Result<Value, String> {
+    handle_request(runtime_root, request)
 }
 
 #[cfg(test)]

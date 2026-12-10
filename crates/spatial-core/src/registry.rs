@@ -28,6 +28,11 @@ pub enum Operation {
     GeometryAttributes,
     CountPoints,
     Merge,
+    CalculateField,
+    FixGeometries,
+    Union,
+    TableJoin,
+    SplitByAttribute,
 }
 impl Operation {
     pub fn id(self) -> &'static str {
@@ -57,6 +62,11 @@ impl Operation {
             Self::GeometryAttributes => "geometry_attributes",
             Self::CountPoints => "count_points",
             Self::Merge => "merge",
+            Self::CalculateField => "calculate_field",
+            Self::FixGeometries => "fix_geometries",
+            Self::Union => "union",
+            Self::TableJoin => "table_join",
+            Self::SplitByAttribute => "split_by_attribute",
         }
     }
 }
@@ -77,6 +87,21 @@ pub enum Parameter {
     DistanceMeters,
     ToleranceMeters,
     GroupBy,
+    OutputField,
+    Expression,
+    OverwriteExisting,
+    OnError,
+    InvalidPolicy,
+    SourceField,
+    TargetField,
+    JoinType,
+    MatchStrategy,
+    TargetFields,
+    Prefix,
+    CaseSensitive,
+    CoerceStringNumber,
+    SplitField,
+    MaxGroups,
 }
 impl Parameter {
     pub fn key(self) -> &'static str {
@@ -90,12 +115,35 @@ impl Parameter {
             Self::DistanceMeters => "distanceMeters",
             Self::ToleranceMeters => "toleranceMeters",
             Self::GroupBy => "groupBy",
+            Self::OutputField => "outputField",
+            Self::Expression => "expression",
+            Self::OverwriteExisting => "overwriteExisting",
+            Self::OnError => "onError",
+            Self::InvalidPolicy => "invalidPolicy",
+            Self::SourceField => "sourceField",
+            Self::TargetField => "targetField",
+            Self::JoinType => "joinType",
+            Self::MatchStrategy => "matchStrategy",
+            Self::TargetFields => "targetFields",
+            Self::Prefix => "prefix",
+            Self::CaseSensitive => "caseSensitive",
+            Self::CoerceStringNumber => "coerceStringNumber",
+            Self::SplitField => "field",
+            Self::MaxGroups => "maxGroups",
         }
     }
     pub fn required(self) -> bool {
         matches!(
             self,
-            Self::DistanceMeters | Self::ToleranceMeters | Self::Condition | Self::Metrics
+            Self::DistanceMeters
+                | Self::ToleranceMeters
+                | Self::Condition
+                | Self::Metrics
+                | Self::OutputField
+                | Self::Expression
+                | Self::SourceField
+                | Self::TargetField
+                | Self::SplitField
         )
     }
     pub fn schema(self) -> Value {
@@ -113,6 +161,30 @@ impl Parameter {
                 json!({"type":"number","exclusiveMinimum":0,"maximum":100000})
             }
             Self::GroupBy => json!({"type":"string","minLength":1}),
+            Self::OutputField | Self::SourceField | Self::TargetField | Self::SplitField => {
+                json!({"type":"string","minLength":1,"maxLength":256})
+            }
+            Self::Expression => {
+                json!({"type":"string","minLength":1,"maxLength":crate::expression::MAX_EXPRESSION_CHARS})
+            }
+            Self::OverwriteExisting => json!({"type":"boolean","default":false}),
+            Self::OnError => json!({"type":"string","enum":["fail","null"],"default":"fail"}),
+            Self::InvalidPolicy => {
+                json!({"type":"string","enum":["drop","keep","fail"],"default":"drop"})
+            }
+            Self::JoinType => json!({"type":"string","enum":["left","inner"],"default":"left"}),
+            Self::MatchStrategy => {
+                json!({"type":"string","enum":["first","all"],"default":"first"})
+            }
+            Self::TargetFields => {
+                json!({"type":"array","items":{"type":"string","minLength":1,"maxLength":256},"minItems":1,"maxItems":256})
+            }
+            Self::Prefix => json!({"type":"string","maxLength":64,"default":"join_"}),
+            Self::CaseSensitive => json!({"type":"boolean","default":true}),
+            Self::CoerceStringNumber => json!({"type":"boolean","default":false}),
+            Self::MaxGroups => {
+                json!({"type":"integer","minimum":1,"maximum":crate::split::MAX_SPLIT_GROUPS,"default":200})
+            }
         }
     }
     fn validate(self, value: &Value) -> Result<(), String> {
@@ -166,6 +238,59 @@ impl Parameter {
                     s.chars().count() < schema["minLength"].as_u64().unwrap() as usize
                 }) {
                     return Err("groupBy 必须是非空字符串".into());
+                }
+            }
+            Self::OutputField | Self::SourceField | Self::TargetField | Self::SplitField => {
+                if value
+                    .as_str()
+                    .is_none_or(|s| s.is_empty() || s.chars().count() > 256)
+                {
+                    return Err("字段名称长度必须为 1 至 256".into());
+                }
+            }
+            Self::Expression => {
+                let expr = value
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("expression 必须是非空字符串")?;
+                crate::expression::validate_expression(expr)?;
+            }
+            Self::OverwriteExisting | Self::CaseSensitive | Self::CoerceStringNumber => {
+                if !value.is_boolean() {
+                    return Err("布尔参数必须为 true 或 false".into());
+                }
+            }
+            Self::OnError | Self::InvalidPolicy | Self::JoinType | Self::MatchStrategy => {
+                value.as_str().ok_or("枚举参数必须为字符串")?;
+                if !schema["enum"].as_array().unwrap().contains(value) {
+                    return Err("不支持的参数枚举值".into());
+                }
+            }
+            Self::TargetFields => {
+                let Some(arr) = value.as_array() else {
+                    return Err("targetFields 必须为非空字符串数组".into());
+                };
+                if arr.is_empty()
+                    || arr.len() > 256
+                    || arr.iter().any(|item| {
+                        item.as_str()
+                            .is_none_or(|s| s.is_empty() || s.chars().count() > 256)
+                    })
+                {
+                    return Err("targetFields 必须为 1 至 256 个有效字段名".into());
+                }
+            }
+            Self::Prefix => {
+                if value.as_str().is_none_or(|s| s.chars().count() > 64) {
+                    return Err("prefix 必须为长度不超过 64 的字符串".into());
+                }
+            }
+            Self::MaxGroups => {
+                let valid = value
+                    .as_u64()
+                    .is_some_and(|n| (1..=crate::split::MAX_SPLIT_GROUPS as u64).contains(&n));
+                if !valid {
+                    return Err("maxGroups 必须为 1 至 1000 的整数".into());
                 }
             }
         }
@@ -318,7 +443,7 @@ pub static ANALYSES: &[AnalysisSpec] = &[
         target: TargetRequirement::Required,
         parameters: &[],
         gui: true,
-        source_kinds: &["polygon"],
+        source_kinds: &["point", "line", "polygon"],
         target_kinds: &["polygon"],
         metric: false,
         result_kind: ResultKind::Features,
@@ -351,7 +476,7 @@ pub static ANALYSES: &[AnalysisSpec] = &[
         target: TargetRequirement::Required,
         parameters: &[],
         gui: true,
-        source_kinds: &["polygon"],
+        source_kinds: &["point", "line", "polygon"],
         target_kinds: &["polygon"],
         metric: false,
         result_kind: ResultKind::Features,
@@ -362,7 +487,7 @@ pub static ANALYSES: &[AnalysisSpec] = &[
         target: TargetRequirement::Required,
         parameters: &[],
         gui: true,
-        source_kinds: &["polygon"],
+        source_kinds: &["point", "line", "polygon"],
         target_kinds: &["polygon"],
         metric: false,
         result_kind: ResultKind::Features,
@@ -518,6 +643,78 @@ pub static ANALYSES: &[AnalysisSpec] = &[
         target: TargetRequirement::None,
         parameters: &[Parameter::StatisticsGroupBy, Parameter::Metrics],
         gui: true,
+        source_kinds: &["point", "line", "polygon"],
+        target_kinds: &[],
+        metric: false,
+        result_kind: ResultKind::Table,
+    },
+    AnalysisSpec {
+        operation: Operation::CalculateField,
+        description:
+            "使用有界安全表达式计算派生属性字段；支持四则逻辑、几何内置变量与白名单函数，不修改原几何",
+        target: TargetRequirement::None,
+        parameters: &[
+            Parameter::OutputField,
+            Parameter::Expression,
+            Parameter::OverwriteExisting,
+            Parameter::OnError,
+        ],
+        gui: false,
+        source_kinds: &["point", "line", "polygon"],
+        target_kinds: &[],
+        metric: false,
+        result_kind: ResultKind::Features,
+    },
+    AnalysisSpec {
+        operation: Operation::FixGeometries,
+        description:
+            "确定性修复重复顶点、未闭合环、环方向与自交面；无法修复的退化几何按策略丢弃、保留或报错",
+        target: TargetRequirement::None,
+        parameters: &[Parameter::InvalidPolicy],
+        gui: true,
+        source_kinds: &["point", "line", "polygon"],
+        target_kinds: &[],
+        metric: false,
+        result_kind: ResultKind::Features,
+    },
+    AnalysisSpec {
+        operation: Operation::Union,
+        description: "面与面全联合叠置，输出无重叠拼图，分别保留相交双侧及各自差集属性",
+        target: TargetRequirement::Required,
+        parameters: &[],
+        gui: true,
+        source_kinds: &["polygon"],
+        target_kinds: &["polygon"],
+        metric: false,
+        result_kind: ResultKind::Features,
+    },
+    AnalysisSpec {
+        operation: Operation::TableJoin,
+        description:
+            "按属性字段等值连接目标图层或无几何属性表；支持左连接、内连接、首匹配与全匹配",
+        target: TargetRequirement::Required,
+        parameters: &[
+            Parameter::SourceField,
+            Parameter::TargetField,
+            Parameter::JoinType,
+            Parameter::MatchStrategy,
+            Parameter::TargetFields,
+            Parameter::Prefix,
+            Parameter::CaseSensitive,
+            Parameter::CoerceStringNumber,
+        ],
+        gui: false,
+        source_kinds: &["point", "line", "polygon"],
+        target_kinds: &["point", "line", "polygon", "none"],
+        metric: false,
+        result_kind: ResultKind::Features,
+    },
+    AnalysisSpec {
+        operation: Operation::SplitByAttribute,
+        description: "按单属性字段严格类型分组并生成跨平台安全文件名预览报告，不写文件",
+        target: TargetRequirement::None,
+        parameters: &[Parameter::SplitField, Parameter::MaxGroups],
+        gui: false,
         source_kinds: &["point", "line", "polygon"],
         target_kinds: &[],
         metric: false,

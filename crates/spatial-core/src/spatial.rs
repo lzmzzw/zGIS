@@ -476,6 +476,45 @@ impl Elevations {
         }
         result
     }
+    fn for_line_overlay(
+        source: &Value,
+        line: &geo::MultiLineString<f64>,
+        mask: &MultiPolygon<f64>,
+    ) -> Self {
+        let mut result = Self::from_geometry(&source["geometry"]);
+        if result.xyz {
+            let points: Vec<_> = line
+                .coords_iter()
+                .chain(mask.coords_iter())
+                .map(|c| [c.x, c.y])
+                .collect();
+            if !points.is_empty() {
+                let adapter = i_float::adapter::FloatPointAdapter::<[f64; 2], f64>::with_iter(
+                    points.iter(),
+                );
+                let originals: Vec<_> = result.values.iter().map(|(&k, v)| (k, v.clone())).collect();
+                for ((x, y), z) in originals {
+                    let raw = [f64::from_bits(x), f64::from_bits(y)];
+                    let xy = adapter.int_to_float(&adapter.float_to_int(&raw));
+                    let qkey = xy_key(xy[0], xy[1]);
+                    if qkey != (x, y) {
+                        result
+                            .values
+                            .entry(qkey)
+                            .and_modify(|v| {
+                                if v.as_ref().and_then(Value::as_f64)
+                                    != z.as_ref().and_then(Value::as_f64)
+                                {
+                                    *v = None;
+                                }
+                            })
+                            .or_insert(z);
+                    }
+                }
+            }
+        }
+        result
+    }
     fn quantize(&mut self, a: &MultiPolygon<f64>, b: &MultiPolygon<f64>) {
         // Use the same pinned i_float adapter as geo's BooleanOps. Original
         // vertices may move to its integer grid; no arbitrary nearest-point Z lookup.
@@ -1022,6 +1061,8 @@ fn preserves_validated_input_geometry(operation: Operation) -> bool {
             | Operation::Nearest
             | Operation::CountPoints
             | Operation::GeometryAttributes
+            | Operation::CalculateField
+            | Operation::TableJoin
     )
 }
 
@@ -1045,7 +1086,10 @@ fn execute_operation_inner(
         )?;
         crate::checkpoint()?;
         json_size(&result, MAX_OUTPUT_BYTES)?;
-        if !preserves_validated_input_geometry(operation) {
+        let skip_post_validation = preserves_validated_input_geometry(operation)
+            || (operation == Operation::FixGeometries
+                && args.get("invalidPolicy").and_then(Value::as_str) == Some("keep"));
+        if !skip_post_validation {
             if let Some(features) = result.get("features").and_then(Value::as_array) {
                 // Validation is also inside the panic boundary: never publish unchecked output.
                 decode(features, false).map_err(|e| {
@@ -1097,6 +1141,9 @@ fn analyze_registered(
     if operation == Operation::CleanGeometries {
         return clean_geometries(source, output_limit);
     }
+    if operation == Operation::FixGeometries {
+        return fix_geometries(args, source, output_limit);
+    }
     if operation == Operation::SpatialQuery && args.get("bbox").is_some() && target.is_some() {
         return Err("spatial_query 的 bbox 与 target 必须二选一".into());
     }
@@ -1106,6 +1153,28 @@ fn analyze_registered(
         }
         decode(source, false)?;
         return crate::statistics::field_statistics(args, source);
+    }
+    if operation == Operation::SplitByAttribute {
+        if !validated_inputs {
+            crate::input::validate_features(args, source, None)?;
+        }
+        decode(source, false)?;
+        return split_by_attribute_preview(args, source);
+    }
+    if operation == Operation::CalculateField {
+        if !validated_inputs {
+            crate::input::validate_features(args, source, None)?;
+        }
+        let geometries = decode(source, false)?;
+        return calculate_field(args, source, &geometries, output_limit);
+    }
+    if operation == Operation::TableJoin {
+        if !validated_inputs {
+            crate::input::validate_features(args, source, target)?;
+        }
+        let target_features = target.ok_or("需要 target")?;
+        decode(source, false)?;
+        return table_join(args, source, target_features, output_limit);
     }
     if operation == Operation::ExtractByAttribute {
         if !validated_inputs {
@@ -1446,50 +1515,191 @@ fn analyze_registered(
     let mut overlay_budget = OverlayBudget(0);
     if matches!(
         operation,
-        Operation::Intersection | Operation::Difference | Operation::SymmetricDifference
+        Operation::Intersection
+            | Operation::Difference
+            | Operation::SymmetricDifference
+            | Operation::Union
     ) {
-        let sp = s.iter().map(polygon).collect::<Result<Vec<_>, _>>()?;
         let tp = t.iter().map(polygon).collect::<Result<Vec<_>, _>>()?;
         if operation == Operation::Intersection {
-            for (i, a) in sp.iter().enumerate() {
+            for (i, g) in s.iter().enumerate() {
+                crate::checkpoint()?;
                 for j in target_index.candidates(source_bounds[i], &mut pair_budget)? {
                     let b = &tp[j];
-                    overlay_budget.charge(a, b)?;
-                    let result = a.intersection(b);
-                    if result.0.is_empty() {
-                        continue;
-                    }
-                    let elevations = Elevations::for_overlay(&source[i], a, b);
-                    let mut f = derived_with_elevations(
-                        &source[i],
-                        Some(&Geometry::MultiPolygon(result)),
-                        source[i]["properties"].clone(),
-                        Some(&elevations),
-                    );
-                    if let Some(p) = target.unwrap()[j]["properties"]
-                        .as_object()
-                        .filter(|p| !p.is_empty())
-                    {
-                        if !f["properties"].is_object() {
-                            f["properties"] = json!({});
-                        }
-                        let dest = f["properties"].as_object_mut().unwrap();
-                        for (key, value) in p {
-                            let mut name = format!("target_{key}");
-                            while dest.contains_key(&name) {
-                                name.push('_');
+                    match g {
+                        Geometry::Polygon(_) | Geometry::MultiPolygon(_) => {
+                            let a = polygon(g)?;
+                            overlay_budget.charge(&a, b)?;
+                            let result = a.intersection(b);
+                            if result.0.is_empty() {
+                                continue;
                             }
-                            dest.insert(name, value.clone());
+                            let elevations = Elevations::for_overlay(&source[i], &a, b);
+                            let mut f = derived_with_elevations(
+                                &source[i],
+                                Some(&Geometry::MultiPolygon(result)),
+                                source[i]["properties"].clone(),
+                                Some(&elevations),
+                            );
+                            merge_target_properties(&mut f, &target.unwrap()[j]);
+                            push_bounded(&mut out, &mut output_budget, without_id(f))?;
                         }
+                        Geometry::Point(_) | Geometry::MultiPoint(_) => {
+                            let target_vertices = b.coords_count();
+                            let kept = filter_point_geometry(&source[i], g, |pt| {
+                                overlay_budget.vertices(target_vertices.saturating_add(1))?;
+                                Ok(b.intersects(pt))
+                            })?;
+                            if let Some(mut f) = kept {
+                                merge_target_properties(&mut f, &target.unwrap()[j]);
+                                push_bounded(&mut out, &mut output_budget, without_id(f))?;
+                            }
+                        }
+                        Geometry::LineString(_) | Geometry::MultiLineString(_) => {
+                            let mls = multi_line_string(g);
+                            overlay_budget
+                                .vertices(mls.coords_count().saturating_add(b.coords_count()))?;
+                            let clipped = clean_clipped_lines(b.clip(&mls, false));
+                            if clipped.0.is_empty() {
+                                continue;
+                            }
+                            let out_geom = line_output_geometry(g, clipped);
+                            let elevations = Elevations::for_line_overlay(&source[i], &mls, b);
+                            let mut f = derived_with_elevations(
+                                &source[i],
+                                Some(&out_geom),
+                                source[i]["properties"].clone(),
+                                Some(&elevations),
+                            );
+                            merge_target_properties(&mut f, &target.unwrap()[j]);
+                            push_bounded(&mut out, &mut output_budget, without_id(f))?;
+                        }
+                        _ => return Err("此工具仅支持点、线或面几何".into()),
                     }
-                    push_bounded(&mut out, &mut output_budget, without_id(f))?;
                 }
             }
-        } else {
-            for (i, a) in sp.iter().enumerate() {
+        } else if operation == Operation::Difference {
+            for (i, g) in s.iter().enumerate() {
+                crate::checkpoint()?;
                 let candidates = target_index.candidates(source_bounds[i], &mut pair_budget)?;
                 if candidates.is_empty() {
                     push_bounded(&mut out, &mut output_budget, source[i].clone())?;
+                    continue;
+                }
+                match g {
+                    Geometry::Polygon(_) | Geometry::MultiPolygon(_) => {
+                        let a = polygon(g)?;
+                        let target_union = local_mask(&tp, &candidates, &mut overlay_budget)?;
+                        overlay_budget.charge(&a, &target_union)?;
+                        let result = a.difference(&target_union);
+                        let elevations = Elevations::for_overlay(&source[i], &a, &target_union);
+                        if !result.0.is_empty() {
+                            push_bounded(
+                                &mut out,
+                                &mut output_budget,
+                                derived_with_elevations(
+                                    &source[i],
+                                    Some(&Geometry::MultiPolygon(result)),
+                                    source[i]["properties"].clone(),
+                                    Some(&elevations),
+                                ),
+                            )?;
+                        }
+                    }
+                    Geometry::Point(_) | Geometry::MultiPoint(_) => {
+                        let kept = filter_point_geometry(&source[i], g, |pt| {
+                            let mut hit = false;
+                            for &j in &candidates {
+                                overlay_budget
+                                    .vertices(tp[j].coords_count().saturating_add(1))?;
+                                if tp[j].intersects(pt) {
+                                    hit = true;
+                                    break;
+                                }
+                            }
+                            Ok(!hit)
+                        })?;
+                        if let Some(f) = kept {
+                            push_bounded(&mut out, &mut output_budget, f)?;
+                        }
+                    }
+                    Geometry::LineString(_) | Geometry::MultiLineString(_) => {
+                        let mls = multi_line_string(g);
+                        let mask = local_mask(&tp, &candidates, &mut overlay_budget)?;
+                        overlay_budget
+                            .vertices(mls.coords_count().saturating_add(mask.coords_count()))?;
+                        let clipped = clean_clipped_lines(mask.clip(&mls, true));
+                        if !clipped.0.is_empty() {
+                            let out_geom = line_output_geometry(g, clipped);
+                            let elevations =
+                                Elevations::for_line_overlay(&source[i], &mls, &mask);
+                            push_bounded(
+                                &mut out,
+                                &mut output_budget,
+                                derived_with_elevations(
+                                    &source[i],
+                                    Some(&out_geom),
+                                    source[i]["properties"].clone(),
+                                    Some(&elevations),
+                                ),
+                            )?;
+                        }
+                    }
+                    _ => return Err("此工具仅支持点、线或面几何".into()),
+                }
+            }
+        } else {
+            // SymmetricDifference or Union (Polygon x Polygon)
+            let sp = s.iter().map(polygon).collect::<Result<Vec<_>, _>>()?;
+            let any_xyz = operation == Operation::Union
+                && source
+                    .iter()
+                    .chain(target.unwrap().iter())
+                    .any(|f| Elevations::has_z(&f["geometry"]["coordinates"]));
+            if operation == Operation::Union {
+                // 1) A ∩ B
+                for (i, a) in sp.iter().enumerate() {
+                    crate::checkpoint()?;
+                    for j in target_index.candidates(source_bounds[i], &mut pair_budget)? {
+                        let b = &tp[j];
+                        overlay_budget.charge(a, b)?;
+                        let inter = a.intersection(b);
+                        if inter.0.is_empty() {
+                            continue;
+                        }
+                        let elevations = Elevations::for_overlay(&source[i], a, b);
+                        let mut f = derived_with_elevations(
+                            &source[i],
+                            Some(&Geometry::MultiPolygon(inter)),
+                            source[i]["properties"].clone(),
+                            Some(&elevations),
+                        );
+                        if any_xyz {
+                            promote_xyz(&mut f["geometry"]["coordinates"]);
+                        }
+                        merge_target_properties(&mut f, &target.unwrap()[j]);
+                        push_bounded(&mut out, &mut output_budget, without_id(f))?;
+                    }
+                }
+            }
+            // 2) A \ B
+            for (i, a) in sp.iter().enumerate() {
+                crate::checkpoint()?;
+                let candidates = target_index.candidates(source_bounds[i], &mut pair_budget)?;
+                if candidates.is_empty() {
+                    let mut f = source[i].clone();
+                    if any_xyz {
+                        promote_xyz(&mut f["geometry"]["coordinates"]);
+                    }
+                    push_bounded(
+                        &mut out,
+                        &mut output_budget,
+                        if operation == Operation::Union {
+                            without_id(f)
+                        } else {
+                            f
+                        },
+                    )?;
                     continue;
                 }
                 let target_union = local_mask(&tp, &candidates, &mut overlay_budget)?;
@@ -1497,47 +1707,57 @@ fn analyze_registered(
                 let result = a.difference(&target_union);
                 let elevations = Elevations::for_overlay(&source[i], a, &target_union);
                 if !result.0.is_empty() {
+                    let mut f = derived_with_elevations(
+                        &source[i],
+                        Some(&Geometry::MultiPolygon(result)),
+                        source[i]["properties"].clone(),
+                        Some(&elevations),
+                    );
+                    if any_xyz {
+                        promote_xyz(&mut f["geometry"]["coordinates"]);
+                    }
                     push_bounded(
                         &mut out,
                         &mut output_budget,
-                        derived_with_elevations(
-                            &source[i],
-                            Some(&Geometry::MultiPolygon(result)),
-                            source[i]["properties"].clone(),
-                            Some(&elevations),
-                        ),
+                        if operation == Operation::Union {
+                            without_id(f)
+                        } else {
+                            f
+                        },
                     )?;
                 }
             }
-            if operation == Operation::SymmetricDifference {
-                let source_index = SpatialIndex::new(&source_bounds);
-                for (i, b) in tp.iter().enumerate() {
-                    let candidates = source_index.candidates(target_bounds[i], &mut pair_budget)?;
-                    if candidates.is_empty() {
-                        push_bounded(
-                            &mut out,
-                            &mut output_budget,
-                            without_id(target.unwrap()[i].clone()),
-                        )?;
-                        continue;
+            // 3) B \ A
+            let source_index = SpatialIndex::new(&source_bounds);
+            for (i, b) in tp.iter().enumerate() {
+                crate::checkpoint()?;
+                let candidates = source_index.candidates(target_bounds[i], &mut pair_budget)?;
+                if candidates.is_empty() {
+                    let mut f = without_id(target.unwrap()[i].clone());
+                    if any_xyz {
+                        promote_xyz(&mut f["geometry"]["coordinates"]);
                     }
-                    let source_union = local_mask(&sp, &candidates, &mut overlay_budget)?;
-                    overlay_budget.charge(b, &source_union)?;
-                    let result = b.difference(&source_union);
-                    let elevations = Elevations::for_overlay(&target.unwrap()[i], b, &source_union);
-                    if !result.0.is_empty() {
-                        push_bounded(
-                            &mut out,
-                            &mut output_budget,
-                            without_id(derived_with_elevations(
-                                &target.unwrap()[i],
-                                Some(&Geometry::MultiPolygon(result)),
-                                target.unwrap()[i]["properties"].clone(),
-                                Some(&elevations),
-                            )),
-                        )?;
-                    }
+                    push_bounded(&mut out, &mut output_budget, f)?;
+                    continue;
                 }
+                let source_union = local_mask(&sp, &candidates, &mut overlay_budget)?;
+                overlay_budget.charge(b, &source_union)?;
+                let result = b.difference(&source_union);
+                let elevations = Elevations::for_overlay(&target.unwrap()[i], b, &source_union);
+                if !result.0.is_empty() {
+                    let mut f = without_id(derived_with_elevations(
+                        &target.unwrap()[i],
+                        Some(&Geometry::MultiPolygon(result)),
+                        target.unwrap()[i]["properties"].clone(),
+                        Some(&elevations),
+                    ));
+                    if any_xyz {
+                        promote_xyz(&mut f["geometry"]["coordinates"]);
+                    }
+                    push_bounded(&mut out, &mut output_budget, f)?;
+                }
+            }
+            if operation == Operation::SymmetricDifference {
                 out = out.into_iter().map(without_id).collect();
             }
         }
@@ -1547,26 +1767,66 @@ fn analyze_registered(
         let tp = t.iter().map(polygon).collect::<Result<Vec<_>, _>>()?;
         for (i, g) in s.iter().enumerate() {
             crate::checkpoint()?;
-            let input = polygon(g)?;
             let candidates = target_index.candidates(source_bounds[i], &mut pair_budget)?;
             if candidates.is_empty() {
                 continue;
             }
-            let mask = local_mask(&tp, &candidates, &mut overlay_budget)?;
-            overlay_budget.charge(&input, &mask)?;
-            let clipped = input.intersection(&mask);
-            let elevations = Elevations::for_overlay(&source[i], &input, &mask);
-            if !clipped.0.is_empty() {
-                push_bounded(
-                    &mut out,
-                    &mut output_budget,
-                    derived_with_elevations(
-                        &source[i],
-                        Some(&Geometry::MultiPolygon(clipped)),
-                        source[i]["properties"].clone(),
-                        Some(&elevations),
-                    ),
-                )?;
+            match g {
+                Geometry::Polygon(_) | Geometry::MultiPolygon(_) => {
+                    let input = polygon(g)?;
+                    let mask = local_mask(&tp, &candidates, &mut overlay_budget)?;
+                    overlay_budget.charge(&input, &mask)?;
+                    let clipped = input.intersection(&mask);
+                    let elevations = Elevations::for_overlay(&source[i], &input, &mask);
+                    if !clipped.0.is_empty() {
+                        push_bounded(
+                            &mut out,
+                            &mut output_budget,
+                            derived_with_elevations(
+                                &source[i],
+                                Some(&Geometry::MultiPolygon(clipped)),
+                                source[i]["properties"].clone(),
+                                Some(&elevations),
+                            ),
+                        )?;
+                    }
+                }
+                Geometry::Point(_) | Geometry::MultiPoint(_) => {
+                    let kept = filter_point_geometry(&source[i], g, |pt| {
+                        for &j in &candidates {
+                            overlay_budget.vertices(tp[j].coords_count().saturating_add(1))?;
+                            if tp[j].intersects(pt) {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    })?;
+                    if let Some(f) = kept {
+                        push_bounded(&mut out, &mut output_budget, f)?;
+                    }
+                }
+                Geometry::LineString(_) | Geometry::MultiLineString(_) => {
+                    let mls = multi_line_string(g);
+                    let mask = local_mask(&tp, &candidates, &mut overlay_budget)?;
+                    overlay_budget
+                        .vertices(mls.coords_count().saturating_add(mask.coords_count()))?;
+                    let clipped = clean_clipped_lines(mask.clip(&mls, false));
+                    if !clipped.0.is_empty() {
+                        let out_geom = line_output_geometry(g, clipped);
+                        let elevations = Elevations::for_line_overlay(&source[i], &mls, &mask);
+                        push_bounded(
+                            &mut out,
+                            &mut output_budget,
+                            derived_with_elevations(
+                                &source[i],
+                                Some(&out_geom),
+                                source[i]["properties"].clone(),
+                                Some(&elevations),
+                            ),
+                        )?;
+                    }
+                }
+                _ => return Err("此工具仅支持点、线或面几何".into()),
             }
         }
         return Ok(collection(out, false));
@@ -1931,6 +2191,853 @@ fn topology_preflight(source: &[Value], vertex_limit: usize) -> Result<(), Strin
     Ok(())
 }
 
+fn merge_target_properties(dest_feature: &mut Value, target_feature: &Value) {
+    if let Some(p) = target_feature["properties"]
+        .as_object()
+        .filter(|p| !p.is_empty())
+    {
+        if !dest_feature["properties"].is_object() {
+            dest_feature["properties"] = json!({});
+        }
+        let dest = dest_feature["properties"].as_object_mut().unwrap();
+        for (key, value) in p {
+            let mut name = format!("target_{key}");
+            while dest.contains_key(&name) {
+                name.push('_');
+            }
+            dest.insert(name, value.clone());
+        }
+    }
+}
+
+fn filter_point_geometry(
+    source_feat: &Value,
+    geom: &Geometry<f64>,
+    mut keep_point: impl FnMut(&geo::Point<f64>) -> Result<bool, String>,
+) -> Result<Option<Value>, String> {
+    match geom {
+        Geometry::Point(p) => {
+            if keep_point(p)? {
+                Ok(Some(source_feat.clone()))
+            } else {
+                Ok(None)
+            }
+        }
+        Geometry::MultiPoint(mp) => {
+            let raw_coords = source_feat["geometry"]["coordinates"]
+                .as_array()
+                .ok_or("坐标必须为 XY 或 XYZ 数组")?;
+            let mut kept = Vec::new();
+            for (k, p) in mp.0.iter().enumerate() {
+                crate::checkpoint()?;
+                if keep_point(p)? {
+                    if let Some(coord) = raw_coords.get(k) {
+                        kept.push(coord.clone());
+                    }
+                }
+            }
+            if kept.is_empty() {
+                return Ok(None);
+            }
+            let mut out = source_feat.clone();
+            out["geometry"]["coordinates"] = Value::Array(kept);
+            if let Some(obj) = out.as_object_mut() {
+                obj.remove("bbox");
+            }
+            Ok(Some(out))
+        }
+        _ => Err("此工具仅支持点、线或面几何".into()),
+    }
+}
+
+fn multi_line_string(geom: &Geometry<f64>) -> geo::MultiLineString<f64> {
+    match geom {
+        Geometry::LineString(l) => geo::MultiLineString(vec![l.clone()]),
+        Geometry::MultiLineString(ls) => ls.clone(),
+        _ => geo::MultiLineString(vec![]),
+    }
+}
+
+fn clean_clipped_lines(clipped: geo::MultiLineString<f64>) -> geo::MultiLineString<f64> {
+    let lines = clipped
+        .0
+        .into_iter()
+        .filter(|ls| {
+            ls.0.len() >= 2 && (ls.0.len() > 2 || ls.0[0] != ls.0[1])
+        })
+        .collect();
+    geo::MultiLineString(lines)
+}
+
+fn line_output_geometry(
+    original: &Geometry<f64>,
+    mut clipped: geo::MultiLineString<f64>,
+) -> Geometry<f64> {
+    if matches!(original, Geometry::LineString(_)) && clipped.0.len() == 1 {
+        Geometry::LineString(clipped.0.remove(0))
+    } else {
+        Geometry::MultiLineString(clipped)
+    }
+}
+
+fn calculate_field(
+    args: &Value,
+    source: &[Value],
+    geometries: &[Geometry<f64>],
+    output_limit: usize,
+) -> Result<Value, String> {
+    let output_field = args["outputField"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.chars().count() <= 256)
+        .ok_or("字段名称长度必须为 1 至 256")?;
+    let expr_str = args["expression"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("expression 必须是非空字符串")?;
+    let overwrite_existing = args
+        .get("overwriteExisting")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let on_error = args
+        .get("onError")
+        .and_then(Value::as_str)
+        .unwrap_or("fail");
+
+    let compiled = crate::expression::CompiledExpression::parse(expr_str)?;
+    if !overwrite_existing {
+        for f in source {
+            crate::checkpoint()?;
+            if f["properties"]
+                .as_object()
+                .is_some_and(|p| p.contains_key(output_field))
+            {
+                return Err(format!("输出字段已存在，请启用覆盖开关或更换字段名: {output_field}"));
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(source.len());
+    let mut output_budget = OutputBudget::new(output_limit);
+    let mut error_count = 0usize;
+    for (i, f) in source.iter().enumerate() {
+        crate::checkpoint()?;
+        let ctx = crate::expression::EvalContext {
+            feature: f,
+            geometry: geometries.get(i),
+            feature_index: i,
+        };
+        let value = match compiled.eval(&ctx) {
+            Ok(v) => v,
+            Err(e) => {
+                crate::checkpoint()?;
+                if on_error == "null" {
+                    error_count += 1;
+                    Value::Null
+                } else {
+                    return Err(format!("要素 {i}: {e}"));
+                }
+            }
+        };
+        let mut props = f
+            .get("properties")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        props.insert(output_field.to_owned(), value);
+        let derived = derived_feature(f, None, Value::Object(props));
+        push_bounded(&mut out, &mut output_budget, derived)?;
+    }
+
+    let mut result = collection(out, false);
+    result["analysis"] = json!({
+        "outputField": output_field,
+        "evaluatedCount": source.len(),
+        "errorCount": error_count,
+        "onError": on_error
+    });
+    Ok(result)
+}
+
+type RawPoint = (f64, f64, Option<Value>);
+
+fn parse_raw_point(
+    v: &Value,
+    dim: &mut Option<usize>,
+    min_x: &mut f64,
+    max_x: &mut f64,
+) -> Result<RawPoint, String> {
+    crate::checkpoint()?;
+    let a = v.as_array().ok_or("坐标必须为 XY 或 XYZ 数组")?;
+    if !matches!(a.len(), 2 | 3) {
+        return Err("仅支持 XY/XYZ 坐标，不支持 M/ZM".into());
+    }
+    let z = if a.len() == 3 {
+        let z_num = a[2]
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .ok_or("高程 Z 必须为有限数值")?;
+        let _ = z_num;
+        Some(a[2].clone())
+    } else {
+        None
+    };
+    if dim.is_some_and(|d| d != a.len()) {
+        return Err("同一几何不能混合 XY 与 XYZ 坐标".into());
+    }
+    *dim = Some(a.len());
+    let x = a[0].as_f64().ok_or("非法坐标")?;
+    let y = a[1].as_f64().ok_or("非法坐标")?;
+    if !x.is_finite() || !y.is_finite() || x.abs() > 180.0 || y.abs() > 90.0 {
+        return Err("坐标必须是有效 WGS84 经纬度".into());
+    }
+    if x < *min_x {
+        *min_x = x;
+    }
+    if x > *max_x {
+        *max_x = x;
+    }
+    Ok((x, y, z))
+}
+
+fn raw_point_to_json(p: &RawPoint) -> Value {
+    if let Some(z) = &p.2 {
+        json!([p.0, p.1, z])
+    } else {
+        json!([p.0, p.1])
+    }
+}
+
+fn dedup_consecutive_points(pts: Vec<RawPoint>) -> Vec<RawPoint> {
+    let mut out: Vec<RawPoint> = Vec::with_capacity(pts.len());
+    for pt in pts {
+        if let Some(last) = out.last() {
+            if last.0 == pt.0 && last.1 == pt.1 {
+                continue;
+            }
+        }
+        out.push(pt);
+    }
+    out
+}
+
+fn ring_signed_area(pts: &[RawPoint]) -> f64 {
+    if pts.len() < 4 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for pair in pts.windows(2) {
+        sum += pair[0].0 * pair[1].1 - pair[1].0 * pair[0].1;
+    }
+    0.5 * sum
+}
+
+fn clean_ring(
+    raw_ring: &Value,
+    dim: &mut Option<usize>,
+    min_x: &mut f64,
+    max_x: &mut f64,
+    expect_ccw: bool,
+) -> Result<Option<Vec<RawPoint>>, String> {
+    let points = raw_ring.as_array().ok_or("面环坐标必须为数组")?;
+    let mut parsed = Vec::with_capacity(points.len());
+    for p in points {
+        parsed.push(parse_raw_point(p, dim, min_x, max_x)?);
+    }
+    let mut deduped = dedup_consecutive_points(parsed);
+    if deduped.len() >= 2 {
+        let first_xy = (deduped[0].0, deduped[0].1);
+        let last_xy = (deduped.last().unwrap().0, deduped.last().unwrap().1);
+        if first_xy == last_xy {
+            deduped.last_mut().unwrap().2 = deduped[0].2.clone();
+        } else if deduped.len() >= 3 {
+            let first = deduped[0].clone();
+            deduped.push(first);
+        }
+    }
+    if deduped.len() < 4 {
+        return Ok(None);
+    }
+    let area = ring_signed_area(&deduped);
+    if (expect_ccw && area < 0.0) || (!expect_ccw && area > 0.0) {
+        deduped.reverse();
+    }
+    Ok(Some(deduped))
+}
+
+fn raw_ring_to_geo(pts: &[RawPoint]) -> geo::LineString<f64> {
+    geo::LineString(
+        pts.iter()
+            .map(|(x, y, _)| geo::Coord { x: *x, y: *y })
+            .collect(),
+    )
+}
+
+fn repair_single_polygon_rings(
+    rings_val: &Value,
+    dim: &mut Option<usize>,
+    min_x: &mut f64,
+    max_x: &mut f64,
+) -> Result<Option<Vec<Vec<RawPoint>>>, String> {
+    let rings = rings_val.as_array().ok_or("面坐标必须为数组")?;
+    if rings.is_empty() {
+        return Ok(None);
+    }
+    let Some(ext) = clean_ring(&rings[0], dim, min_x, max_x, true)? else {
+        return Ok(None);
+    };
+    let mut out_rings = vec![ext];
+    for hole in &rings[1..] {
+        if let Some(clean_hole) = clean_ring(hole, dim, min_x, max_x, false)? {
+            out_rings.push(clean_hole);
+        }
+    }
+    Ok(Some(out_rings))
+}
+
+fn repair_polygon_with_union(
+    raw_poly: &[Vec<RawPoint>],
+    source_feat: &Value,
+    overlay_budget: &mut OverlayBudget,
+) -> Result<MultiPolygon<f64>, String> {
+    let ext = raw_ring_to_geo(&raw_poly[0]);
+    let ints: Vec<_> = raw_poly[1..].iter().map(|r| raw_ring_to_geo(r)).collect();
+    let poly = geo::Polygon::new(ext, ints);
+    if poly.is_valid() {
+        return Ok(MultiPolygon(vec![poly]));
+    }
+    let _ = source_feat;
+    overlay_budget.vertices(poly.coords_count())?;
+    let empty = MultiPolygon::new(vec![]);
+    Ok(poly.union(&empty))
+}
+
+fn build_fixed_geometry(
+    f: &Value,
+    overlay_budget: &mut OverlayBudget,
+) -> Result<Value, String> {
+    let geom = f.get("geometry").ok_or("要素缺少 geometry")?;
+    if geom.is_null() {
+        return Err("要素几何为空".into());
+    }
+    let kind = geom
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or("缺少有效的 geometry.type")?;
+    if kind == "GeometryCollection" {
+        return Err("不支持 GeometryCollection".into());
+    }
+    let coords_val = geom.get("coordinates").unwrap_or(&Value::Null);
+    let mut dim = None;
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+
+    let repaired = match kind {
+        "Point" => {
+            let pt = parse_raw_point(coords_val, &mut dim, &mut min_x, &mut max_x)?;
+            json!({"type": "Point", "coordinates": raw_point_to_json(&pt)})
+        }
+        "MultiPoint" => {
+            let arr = coords_val.as_array().ok_or("坐标必须为 XY 或 XYZ 数组")?;
+            let mut pts = Vec::with_capacity(arr.len());
+            for item in arr {
+                pts.push(parse_raw_point(item, &mut dim, &mut min_x, &mut max_x)?);
+            }
+            if pts.is_empty() {
+                return Err("要素为空几何".into());
+            }
+            json!({
+                "type": "MultiPoint",
+                "coordinates": pts.iter().map(raw_point_to_json).collect::<Vec<_>>()
+            })
+        }
+        "LineString" => {
+            let arr = coords_val.as_array().ok_or("坐标必须为 XY 或 XYZ 数组")?;
+            let mut pts = Vec::with_capacity(arr.len());
+            for item in arr {
+                pts.push(parse_raw_point(item, &mut dim, &mut min_x, &mut max_x)?);
+            }
+            let deduped = dedup_consecutive_points(pts);
+            if deduped.len() < 2 {
+                return Err("退化线几何无法修复".into());
+            }
+            json!({
+                "type": "LineString",
+                "coordinates": deduped.iter().map(raw_point_to_json).collect::<Vec<_>>()
+            })
+        }
+        "MultiLineString" => {
+            let lines = coords_val.as_array().ok_or("坐标必须为 XY 或 XYZ 数组")?;
+            let mut kept_lines = Vec::new();
+            for line in lines {
+                let arr = line.as_array().ok_or("坐标必须为 XY 或 XYZ 数组")?;
+                let mut pts = Vec::with_capacity(arr.len());
+                for item in arr {
+                    pts.push(parse_raw_point(item, &mut dim, &mut min_x, &mut max_x)?);
+                }
+                let deduped = dedup_consecutive_points(pts);
+                if deduped.len() >= 2 {
+                    kept_lines.push(
+                        deduped
+                            .iter()
+                            .map(raw_point_to_json)
+                            .collect::<Vec<_>>(),
+                    );
+                }
+            }
+            if kept_lines.is_empty() {
+                return Err("退化多线几何无法修复".into());
+            }
+            json!({"type": "MultiLineString", "coordinates": kept_lines})
+        }
+        "Polygon" => {
+            let Some(cleaned) =
+                repair_single_polygon_rings(coords_val, &mut dim, &mut min_x, &mut max_x)?
+            else {
+                return Err("退化面几何无法修复".into());
+            };
+            if max_x - min_x > 180.0 {
+                return Err("不支持跨日期变更线或跨度超过 180 度的几何".into());
+            }
+            let ext = raw_ring_to_geo(&cleaned[0]);
+            let ints: Vec<_> = cleaned[1..].iter().map(|r| raw_ring_to_geo(r)).collect();
+            let candidate = geo::Polygon::new(ext, ints);
+            if candidate.is_valid() {
+                let rings_json: Vec<Value> = cleaned
+                    .iter()
+                    .map(|ring| Value::Array(ring.iter().map(raw_point_to_json).collect()))
+                    .collect();
+                json!({"type": "Polygon", "coordinates": rings_json})
+            } else {
+                let mp_in = MultiPolygon(vec![candidate]);
+                let empty = MultiPolygon::new(vec![]);
+                overlay_budget.vertices(mp_in.coords_count())?;
+                let fixed = mp_in.union(&empty);
+                if fixed.0.is_empty() {
+                    return Err("自交面重构为空，无法修复".into());
+                }
+                let out_geom = if fixed.0.len() == 1 {
+                    Geometry::Polygon(fixed.0.into_iter().next().unwrap())
+                } else {
+                    Geometry::MultiPolygon(fixed)
+                };
+                let mut out_val =
+                    json!(geojson::Geometry::new(geojson::Value::from(&out_geom)));
+                if dim == Some(3) {
+                    let elevations = Elevations::for_overlay(f, &mp_in, &empty);
+                    elevations.apply(&mut out_val);
+                }
+                out_val
+            }
+        }
+        "MultiPolygon" => {
+            let polys = coords_val.as_array().ok_or("多面坐标必须为数组")?;
+            let mut cleaned_polys = Vec::new();
+            for poly in polys {
+                if let Some(cleaned) =
+                    repair_single_polygon_rings(poly, &mut dim, &mut min_x, &mut max_x)?
+                {
+                    cleaned_polys.push(cleaned);
+                }
+            }
+            if cleaned_polys.is_empty() {
+                return Err("退化多面几何无法修复".into());
+            }
+            if max_x - min_x > 180.0 {
+                return Err("不支持跨日期变更线或跨度超过 180 度的几何".into());
+            }
+            let geo_polys: Vec<geo::Polygon<f64>> = cleaned_polys
+                .iter()
+                .map(|rings| {
+                    let ext = raw_ring_to_geo(&rings[0]);
+                    let ints: Vec<_> = rings[1..].iter().map(|r| raw_ring_to_geo(r)).collect();
+                    geo::Polygon::new(ext, ints)
+                })
+                .collect();
+            let mp_direct = MultiPolygon(geo_polys);
+            if mp_direct.is_valid() {
+                let polys_json: Vec<Value> = cleaned_polys
+                    .iter()
+                    .map(|rings| {
+                        Value::Array(
+                            rings
+                                .iter()
+                                .map(|ring| {
+                                    Value::Array(ring.iter().map(raw_point_to_json).collect())
+                                })
+                                .collect(),
+                        )
+                    })
+                    .collect();
+                json!({"type": "MultiPolygon", "coordinates": polys_json})
+            } else {
+                let mut parts: Vec<(MultiPolygon<f64>, Elevations)> = Vec::new();
+                for raw_poly in &cleaned_polys {
+                    let fixed_part = repair_polygon_with_union(raw_poly, f, overlay_budget)?;
+                    if !fixed_part.0.is_empty() {
+                        let elev = if dim == Some(3) {
+                            Elevations::from_geometry(&f["geometry"])
+                        } else {
+                            Elevations::default()
+                        };
+                        parts.push((fixed_part, elev));
+                    }
+                }
+                if parts.is_empty() {
+                    return Err("自交多面重构为空，无法修复".into());
+                }
+                let (merged, mut elev) = balanced_union(parts, overlay_budget)?;
+                if merged.0.is_empty() {
+                    return Err("自交多面重构为空，无法修复".into());
+                }
+                if dim == Some(3) && !elev.xyz {
+                    elev = Elevations::for_overlay(f, &mp_direct, &MultiPolygon::new(vec![]));
+                }
+                let mut out_val = json!(geojson::Geometry::new(geojson::Value::from(
+                    &Geometry::MultiPolygon(merged)
+                )));
+                if dim == Some(3) {
+                    elev.apply(&mut out_val);
+                }
+                out_val
+            }
+        }
+        other => return Err(format!("不支持几何类型 {other}")),
+    };
+
+    if min_x.is_finite() && max_x.is_finite() && max_x - min_x > 180.0 {
+        return Err("不支持跨日期变更线或跨度超过 180 度的几何".into());
+    }
+    Ok(repaired)
+}
+
+fn fix_geometries(args: &Value, source: &[Value], output_limit: usize) -> Result<Value, String> {
+    if source.len() > MAX_FEATURES {
+        return Err("图层超过 100000 个要素，请先缩小范围".into());
+    }
+    topology_preflight(source, MAX_VERTICES)?;
+    let policy = args
+        .get("invalidPolicy")
+        .and_then(Value::as_str)
+        .unwrap_or("drop");
+
+    let mut out = Vec::new();
+    let mut output_budget = OutputBudget::new(output_limit);
+    let mut overlay_budget = OverlayBudget(0);
+    let mut repaired_count = 0usize;
+    let mut unchanged_count = 0usize;
+    let mut unfixable_count = 0usize;
+    let mut dropped_count = 0usize;
+
+    for (i, f) in source.iter().enumerate() {
+        crate::checkpoint()?;
+        let original_valid = decode(std::slice::from_ref(f), false).is_ok();
+        let attempt = build_fixed_geometry(f, &mut overlay_budget).and_then(|new_geom| {
+            let mut candidate = f.clone();
+            let changed = new_geom != f["geometry"];
+            if changed {
+                candidate["geometry"] = new_geom;
+                if let Some(obj) = candidate.as_object_mut() {
+                    obj.remove("bbox");
+                }
+            }
+            decode(std::slice::from_ref(&candidate), false)?;
+            Ok((candidate, changed))
+        });
+
+        match attempt {
+            Ok((candidate, changed)) => {
+                if original_valid && !changed {
+                    unchanged_count += 1;
+                    push_bounded(&mut out, &mut output_budget, f.clone())?;
+                } else {
+                    repaired_count += 1;
+                    push_bounded(&mut out, &mut output_budget, candidate)?;
+                }
+            }
+            Err(reason) => {
+                crate::checkpoint()?;
+                if reason.contains("跨日期变更线") {
+                    return Err(format!("要素 {i}: {reason}；属于能力限制，未清理任何要素"));
+                }
+                unfixable_count += 1;
+                match policy {
+                    "drop" => {
+                        dropped_count += 1;
+                    }
+                    "keep" => {
+                        push_bounded(&mut out, &mut output_budget, f.clone())?;
+                    }
+                    "fail" => {
+                        return Err(format!("要素 {i} 无法修复几何: {reason}"));
+                    }
+                    _ => return Err("不支持的参数枚举值".into()),
+                }
+            }
+        }
+    }
+
+    let mut result = collection(out, false);
+    result["analysis"] = json!({
+        "repairedCount": repaired_count,
+        "unchangedCount": unchanged_count,
+        "unfixableCount": unfixable_count,
+        "droppedCount": dropped_count,
+        "invalidPolicy": policy
+    });
+    Ok(result)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum TableJoinKey {
+    Bool(bool),
+    Number(String),
+    Text(String),
+}
+
+fn normalize_numeric_str(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 {
+        return None;
+    }
+    let parsed_f64 = trimmed.parse::<f64>().ok().filter(|n| n.is_finite())?;
+    let _ = parsed_f64;
+    let (negative, rest) = if let Some(s) = trimmed.strip_prefix('-') {
+        (true, s)
+    } else if let Some(s) = trimmed.strip_prefix('+') {
+        (false, s)
+    } else {
+        (false, trimmed)
+    };
+    let (mantissa, exponent) = if let Some(idx) = rest.find(['e', 'E']) {
+        let exp: i64 = rest[idx + 1..].parse().ok()?;
+        (&rest[..idx], exp)
+    } else {
+        (rest, 0i64)
+    };
+    if mantissa.is_empty() {
+        return None;
+    }
+    let dot_count = mantissa.bytes().filter(|&b| b == b'.').count();
+    if dot_count > 1 {
+        return None;
+    }
+    if !mantissa
+        .bytes()
+        .all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return None;
+    }
+    let decimal_places = mantissa.find('.').map_or(0, |i| mantissa.len() - i - 1);
+    let digits_raw = mantissa.replace('.', "");
+    if digits_raw.is_empty() {
+        return None;
+    }
+    let digits = digits_raw.trim_start_matches('0');
+    if digits.is_empty() {
+        return Some(format!("false:{}:0", i64::MIN));
+    }
+    let magnitude = exponent
+        .checked_sub(decimal_places as i64)?
+        .checked_add(digits.len() as i64)?;
+    let normalized = digits.trim_end_matches('0');
+    Some(format!("{negative}:{magnitude}:{normalized}"))
+}
+
+fn extract_join_key(
+    feature: &Value,
+    field: &str,
+    case_sensitive: bool,
+    coerce_string_number: bool,
+) -> Result<Option<TableJoinKey>, String> {
+    let Some(val) = feature
+        .get("properties")
+        .and_then(Value::as_object)
+        .and_then(|p| p.get(field))
+    else {
+        return Ok(None);
+    };
+    match val {
+        Value::Null | Value::Array(_) | Value::Object(_) => Ok(None),
+        Value::Bool(b) => Ok(Some(TableJoinKey::Bool(*b))),
+        Value::Number(_) => Ok(Some(TableJoinKey::Number(
+            crate::attributes::number_key(val)?,
+        ))),
+        Value::String(s) => {
+            if coerce_string_number {
+                if let Some(num_key) = normalize_numeric_str(s) {
+                    return Ok(Some(TableJoinKey::Number(num_key)));
+                }
+            }
+            let text = if case_sensitive {
+                s.clone()
+            } else {
+                s.to_lowercase()
+            };
+            Ok(Some(TableJoinKey::Text(text)))
+        }
+    }
+}
+
+fn table_join(
+    args: &Value,
+    source: &[Value],
+    target: &[Value],
+    output_limit: usize,
+) -> Result<Value, String> {
+    if source.len() > MAX_FEATURES || target.len() > MAX_FEATURES {
+        return Err("图层超过 100000 个要素，请先缩小范围".into());
+    }
+    let source_field = args["sourceField"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.chars().count() <= 256)
+        .ok_or("字段名称长度必须为 1 至 256")?;
+    let target_field = args["targetField"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.chars().count() <= 256)
+        .ok_or("字段名称长度必须为 1 至 256")?;
+    let join_type = args
+        .get("joinType")
+        .and_then(Value::as_str)
+        .unwrap_or("left");
+    let match_strategy = args
+        .get("matchStrategy")
+        .and_then(Value::as_str)
+        .unwrap_or("first");
+    let prefix = args
+        .get("prefix")
+        .and_then(Value::as_str)
+        .unwrap_or("join_");
+    let case_sensitive = args
+        .get("caseSensitive")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let coerce_string_number = args
+        .get("coerceStringNumber")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let target_fields: Option<Vec<&str>> = args
+        .get("targetFields")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+        });
+
+    // O(M) build target hash index; target features MAY have geometry: null.
+    let mut index: std::collections::HashMap<TableJoinKey, Vec<usize>> =
+        std::collections::HashMap::with_capacity(target.len());
+    for (j, tf) in target.iter().enumerate() {
+        crate::checkpoint()?;
+        if let Some(key) =
+            extract_join_key(tf, target_field, case_sensitive, coerce_string_number)?
+        {
+            index.entry(key).or_default().push(j);
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut output_budget = OutputBudget::new(output_limit);
+    let mut matched_source_count = 0usize;
+    let mut unmatched_source_count = 0usize;
+
+    for sf in source {
+        crate::checkpoint()?;
+        let key = extract_join_key(sf, source_field, case_sensitive, coerce_string_number)?;
+        let matches = key.as_ref().and_then(|k| index.get(k));
+        match matches {
+            None => {
+                unmatched_source_count += 1;
+                if join_type == "left" {
+                    push_bounded(&mut out, &mut output_budget, sf.clone())?;
+                }
+            }
+            Some(indices) => {
+                matched_source_count += 1;
+                let selected: &[usize] = if match_strategy == "all" {
+                    indices.as_slice()
+                } else {
+                    &indices[..1]
+                };
+                output_budget.repeated_properties(sf, selected.len())?;
+                for &j in selected {
+                    crate::checkpoint()?;
+                    let mut props = sf
+                        .get("properties")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    let t_props = target[j].get("properties").and_then(Value::as_object);
+                    if let Some(fields) = &target_fields {
+                        for &field_name in fields {
+                            let val = t_props
+                                .and_then(|p| p.get(field_name))
+                                .cloned()
+                                .unwrap_or(Value::Null);
+                            let dest_key = format!("{prefix}{field_name}");
+                            insert_unique_property(&mut props, &dest_key, val);
+                        }
+                    } else if let Some(tp) = t_props {
+                        for (k, v) in tp {
+                            let dest_key = format!("{prefix}{k}");
+                            insert_unique_property(&mut props, &dest_key, v.clone());
+                        }
+                    }
+                    let mut joined = derived_feature(sf, None, Value::Object(props));
+                    if match_strategy == "all" && selected.len() > 1 {
+                        joined = without_id(joined);
+                    }
+                    push_bounded(&mut out, &mut output_budget, joined)?;
+                }
+            }
+        }
+    }
+
+    let mut result = collection(out, false);
+    result["analysis"] = json!({
+        "sourceField": source_field,
+        "targetField": target_field,
+        "joinType": join_type,
+        "matchStrategy": match_strategy,
+        "matchedSourceCount": matched_source_count,
+        "unmatchedSourceCount": unmatched_source_count,
+        "outputCount": result["features"].as_array().map_or(0, Vec::len)
+    });
+    Ok(result)
+}
+
+fn split_by_attribute_preview(args: &Value, source: &[Value]) -> Result<Value, String> {
+    let field = args["field"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.chars().count() <= 256)
+        .ok_or("拆分字段长度必须为 1 至 256")?;
+    let max_groups = args
+        .get("maxGroups")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(200);
+    let groups = crate::split::group_features_by_attribute(source, field, max_groups)?;
+    let rows: Vec<Value> = groups
+        .iter()
+        .map(|g| {
+            json!({
+                "key": g.key_display,
+                "filename": g.sanitized_name,
+                "featureCount": g.feature_indices.len()
+            })
+        })
+        .collect();
+    Ok(json!({
+        "type": "table",
+        "operation": "split_by_attribute",
+        "field": field,
+        "inputCount": source.len(),
+        "groupCount": rows.len(),
+        "groups": rows,
+        "rows": rows
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1975,6 +3082,11 @@ mod tests {
                 "extract_by_attribute" => json!({"condition":{"field":"contract","op":"eq","value":true}}),
                 "buffer" => json!({"distanceMeters":10}),
                 "simplify" => json!({"toleranceMeters":1}),
+                "calculate_field" => json!({"outputField":"calc_val","expression":"$area + 1"}),
+                "fix_geometries" => json!({}),
+                "union" => json!({}),
+                "table_join" => json!({"sourceField":"contract","targetField":"contract"}),
+                "split_by_attribute" => json!({"field":"contract"}),
                 _ => json!({}),
             };
             let target = if name == "count_points" {

@@ -1,0 +1,717 @@
+//! Unified bundled PROJ 9.8.1 CRS service, GeoPackage (.gpkg) read/write, and GDB read-only query facade.
+//! Routes all native GDAL/PROJ operations through an isolated persistent `--gdal-service` worker process
+//! with crash recovery, bounded memory/output limits, and strict timeout enforcement.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    io::{BufRead, BufReader, BufWriter, Read, Write},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::{mpsc, Mutex, OnceLock},
+    time::Duration,
+};
+
+const MAX_RESPONSE_BYTES: usize = 100 * 1024 * 1024;
+const CRS_TIMEOUT: Duration = Duration::from_secs(60);
+const DATASET_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Normalized CRS metadata returned by bundled PROJ 9.8.1 via GDAL OSR.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CrsInfo {
+    pub authority: Option<String>,
+    pub wkt: String,
+    pub is_geographic: bool,
+    pub is_projected: bool,
+    pub is_compound: bool,
+}
+
+fn is_valid_runtime_root(dir: &Path) -> bool {
+    dir.join("native").is_dir() && dir.join("proj/proj.db").is_file()
+}
+
+/// Resolve the bundled GDAL/PROJ runtime root directory.
+/// Checks:
+/// 1. Tauri packaged `resource_dir/gdal` (when `app` is provided)
+/// 2. `ZGIS_GDAL_ROOT` environment variable
+/// 3. Development/test `CARGO_MANIFEST_DIR/resources/gdal`
+pub fn resolve_runtime_root(app: Option<&tauri::AppHandle>) -> Result<PathBuf, String> {
+    if let Some(handle) = app {
+        if let Ok(path) = crate::gdb::runtime_root(handle) {
+            return Ok(path);
+        }
+    }
+    if let Ok(env_root) = std::env::var("ZGIS_GDAL_ROOT") {
+        let candidate = PathBuf::from(env_root);
+        if is_valid_runtime_root(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    #[cfg(any(debug_assertions, test))]
+    {
+        let development = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/gdal");
+        if is_valid_runtime_root(&development) {
+            return Ok(development);
+        }
+    }
+    Err("GDAL_RUNTIME_MISSING: bundled GDAL/PROJ runtime is unavailable".into())
+}
+
+/// Resolve the runtime root without a `tauri::AppHandle` (for CLI/MCP/tests).
+pub fn default_runtime_root() -> Result<PathBuf, String> {
+    resolve_runtime_root(None)
+}
+
+#[cfg_attr(test, allow(dead_code))]
+struct PersistentWorker {
+    runtime_root: PathBuf,
+    child: Child,
+    stdin: BufWriter<ChildStdin>,
+    responses: mpsc::Receiver<Result<Vec<u8>, String>>,
+}
+
+#[cfg_attr(test, allow(dead_code))]
+impl PersistentWorker {
+    fn spawn(runtime_root: &Path) -> Result<Self, String> {
+        if !is_valid_runtime_root(runtime_root) {
+            return Err("GDAL_RUNTIME_MISSING: invalid GDAL/PROJ runtime directory".into());
+        }
+        let executable = std::env::current_exe()
+            .map_err(|_| "GDAL_WORKER_FAILED: cannot locate application executable")?;
+        let mut command = Command::new(executable);
+        command
+            .args(["--gdal-service"])
+            .arg(runtime_root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env("PROJ_NETWORK", "OFF")
+            .env("GDAL_DRIVER_PATH", "disable");
+        if let Ok(existing) = std::env::var("PATH") {
+            let mut paths = vec![runtime_root.join("native")];
+            paths.extend(std::env::split_paths(&existing));
+            if let Ok(value) = std::env::join_paths(paths) {
+                command.env("PATH", value);
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|e| format!("GDAL_WORKER_FAILED: cannot start GDAL service worker ({e})"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or("GDAL_WORKER_FAILED: missing worker stdin pipe")?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or("GDAL_WORKER_FAILED: missing worker stdout pipe")?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or("GDAL_WORKER_FAILED: missing worker stderr pipe")?;
+
+        std::thread::spawn(move || {
+            let mut source = stderr;
+            let mut chunk = [0_u8; 4096];
+            while matches!(source.read(&mut chunk), Ok(n) if n > 0) {}
+        });
+
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = Vec::new();
+                let mut overflow = false;
+                loop {
+                    let available = match reader.fill_buf() {
+                        Ok(buf) => buf,
+                        Err(_) => {
+                            let _ = tx.send(Err("GDAL_WORKER_FAILED: cannot read worker output".into()));
+                            return;
+                        }
+                    };
+                    if available.is_empty() {
+                        if !line.is_empty() && !overflow {
+                            let _ = tx.send(Ok(line));
+                        }
+                        return;
+                    }
+                    if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+                        if !overflow && line.len().saturating_add(pos) <= MAX_RESPONSE_BYTES {
+                            line.extend_from_slice(&available[..pos]);
+                        } else {
+                            overflow = true;
+                        }
+                        reader.consume(pos + 1);
+                        break;
+                    }
+                    let len = available.len();
+                    if !overflow && line.len().saturating_add(len) <= MAX_RESPONSE_BYTES {
+                        line.extend_from_slice(available);
+                    } else {
+                        overflow = true;
+                    }
+                    reader.consume(len);
+                }
+                let item = if overflow {
+                    Err("GDB_OUTPUT_LIMIT: result exceeds 100 MiB".into())
+                } else {
+                    Ok(line)
+                };
+                if tx.send(item).is_err() {
+                    return;
+                }
+            }
+        });
+
+        Ok(Self {
+            runtime_root: runtime_root.to_path_buf(),
+            child,
+            stdin: BufWriter::new(stdin),
+            responses: rx,
+        })
+    }
+
+    fn is_alive_for(&mut self, runtime_root: &Path) -> bool {
+        self.runtime_root == runtime_root && matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn call(&mut self, request: &Value, timeout: Duration) -> Result<Value, String> {
+        let mut payload = serde_json::to_vec(request)
+            .map_err(|e| format!("GDAL_REQUEST_INVALID: cannot serialize request ({e})"))?;
+        payload.push(b'\n');
+        self.stdin
+            .write_all(&payload)
+            .and_then(|_| self.stdin.flush())
+            .map_err(|_| "GDAL_WORKER_IO: cannot write request to GDAL service worker")?;
+        let line = match self.responses.recv_timeout(timeout) {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(err)) => return Err(err),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err("GDAL_TIMEOUT: operation exceeded its time budget".into());
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("GDAL_WORKER_IO: GDAL service worker exited unexpectedly".into());
+            }
+        };
+        let mut envelope: Value = serde_json::from_slice(&line)
+            .map_err(|_| "GDAL_WORKER_FAILED: invalid JSON envelope from worker")?;
+        if envelope["ok"] != true {
+            return Err(envelope["error"]
+                .as_str()
+                .unwrap_or("GDAL_WORKER_FAILED: operation failed")
+                .to_string());
+        }
+        Ok(envelope["result"].take())
+    }
+
+    fn kill(mut self) {
+        drop(self.stdin);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+static WORKER: OnceLock<Mutex<Option<PersistentWorker>>> = OnceLock::new();
+
+fn worker_slot() -> &'static Mutex<Option<PersistentWorker>> {
+    WORKER.get_or_init(|| Mutex::new(None))
+}
+
+/// Gracefully terminate the persistent GDAL/PROJ worker process, if running.
+pub fn shutdown_worker() {
+    if let Ok(mut guard) = worker_slot().lock() {
+        if let Some(worker) = guard.take() {
+            worker.kill();
+        }
+    }
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn dispatch_via_worker(
+    runtime_root: &Path,
+    request: &Value,
+    timeout: Duration,
+    retry_on_io: bool,
+) -> Result<Value, String> {
+    let mut guard = worker_slot()
+        .lock()
+        .map_err(|_| "GDAL_STATE_UNAVAILABLE: worker lock poisoned")?;
+    let max_attempts = if retry_on_io { 2 } else { 1 };
+    for attempt in 0..max_attempts {
+        let needs_spawn = match guard.as_mut() {
+            Some(worker) => !worker.is_alive_for(runtime_root),
+            None => true,
+        };
+        if needs_spawn {
+            if let Some(stale) = guard.take() {
+                stale.kill();
+            }
+            *guard = Some(PersistentWorker::spawn(runtime_root)?);
+        }
+        let result = guard
+            .as_mut()
+            .expect("worker spawned")
+            .call(request, timeout);
+        match result {
+            Ok(value) => return Ok(value),
+            Err(err) if err.starts_with("GDAL_TIMEOUT") => {
+                if let Some(hung) = guard.take() {
+                    hung.kill();
+                }
+                return Err(err);
+            }
+            Err(err) if err.starts_with("GDAL_WORKER_IO") => {
+                if let Some(dead) = guard.take() {
+                    dead.kill();
+                }
+                if attempt + 1 < max_attempts {
+                    continue;
+                }
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err("GDAL_WORKER_FAILED: worker retry exhausted".into())
+}
+
+fn dispatch(
+    runtime_root: &Path,
+    request: &Value,
+    timeout: Duration,
+    retry_on_io: bool,
+) -> Result<Value, String> {
+    #[cfg(not(test))]
+    {
+        dispatch_via_worker(runtime_root, request, timeout, retry_on_io)
+    }
+    #[cfg(test)]
+    {
+        let _ = (timeout, retry_on_io);
+        // Exercise full JSON serialization/deserialization boundary against the real bundled GDAL DLL.
+        let encoded = serde_json::to_vec(request)
+            .map_err(|e| format!("GDAL_REQUEST_INVALID: cannot serialize request ({e})"))?;
+        let decoded: Value = serde_json::from_slice(&encoded)
+            .map_err(|e| format!("GDAL_REQUEST_INVALID: cannot decode request ({e})"))?;
+        let result = crate::gdb_native::handle_request(runtime_root, &decoded)?;
+        let out = serde_json::to_vec(&result)
+            .map_err(|e| format!("GDAL_WORKER_FAILED: cannot encode response ({e})"))?;
+        serde_json::from_slice(&out)
+            .map_err(|e| format!("GDAL_WORKER_FAILED: cannot decode response ({e})"))
+    }
+}
+
+/// Identify a CRS definition (EPSG code, WKT1/WKT2, PROJ string, or PROJJSON) using bundled PROJ 9.8.1.
+#[allow(dead_code)]
+pub fn identify_crs(runtime_root: &Path, input: &str) -> Result<CrsInfo, String> {
+    let request = json!({
+        "op": "crs_identify",
+        "crs": input,
+    });
+    let value = dispatch(runtime_root, &request, CRS_TIMEOUT, true)?;
+    serde_json::from_value(value)
+        .map_err(|e| format!("CRS_RESPONSE_INVALID: malformed CRS metadata ({e})"))
+}
+
+/// Reproject GeoJSON features between arbitrary PROJ-supported horizontal CRS definitions.
+/// Preserves Z elevations untouched, rejects non-finite coordinates and 4D M/ZM positions,
+/// and enforces `BallparkAllowed=0`, `OnlyBest=true`, and traditional GIS XY axis order.
+pub fn reproject_features(
+    runtime_root: &Path,
+    features: &[Value],
+    from_crs: &str,
+    to_crs: &str,
+) -> Result<Vec<Value>, String> {
+    let request = json!({
+        "op": "crs_transform",
+        "fromCrs": from_crs,
+        "toCrs": to_crs,
+        "features": features,
+    });
+    let mut value = dispatch(runtime_root, &request, CRS_TIMEOUT, true)?;
+    match value.get_mut("features").map(Value::take) {
+        Some(Value::Array(items)) => Ok(items),
+        _ => Err("CRS_RESPONSE_INVALID: missing transformed features array".into()),
+    }
+}
+
+/// Inspect layers and schema of a read-only `.gdb`, `.gdb.zip`, or `.gpkg` dataset.
+pub fn inspect_dataset(runtime_root: &Path, path: &Path) -> Result<Value, String> {
+    let is_gpkg = path
+        .extension()
+        .is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case("gpkg"));
+    let request = json!({
+        "op": if is_gpkg { "gpkg_open" } else { "open" },
+        "path": path.to_string_lossy(),
+    });
+    dispatch(runtime_root, &request, DATASET_TIMEOUT, true)
+}
+
+/// Read a vector layer from a `.gdb`, `.gdb.zip`, or `.gpkg` dataset into WGS84 GeoJSON features.
+#[allow(dead_code)]
+pub fn read_dataset_layer(
+    runtime_root: &Path,
+    path: &Path,
+    layer: &str,
+    limit: Option<usize>,
+    fields: Option<&[String]>,
+    bounds: Option<[f64; 4]>,
+) -> Result<Value, String> {
+    read_dataset_layer_with_options(runtime_root, path, layer, limit, fields, bounds, false)
+}
+
+/// Read a vector layer from a `.gdb`, `.gdb.zip`, or `.gpkg` dataset with optional approximate datum approval.
+pub fn read_dataset_layer_with_options(
+    runtime_root: &Path,
+    path: &Path,
+    layer: &str,
+    limit: Option<usize>,
+    fields: Option<&[String]>,
+    bounds: Option<[f64; 4]>,
+    allow_approximate_datum: bool,
+) -> Result<Value, String> {
+    let resolved_limit = limit.unwrap_or(100_000);
+    let resolved_limit = u32::try_from(resolved_limit)
+        .map_err(|_| "GDB_LIMIT_INVALID: read limit must be between 1 and 100000")?;
+    crate::gdb_contract::validate_read(resolved_limit, fields, bounds)?;
+    let is_gpkg = path
+        .extension()
+        .is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case("gpkg"));
+    let request = json!({
+        "op": if is_gpkg { "gpkg_read" } else { "read" },
+        "path": path.to_string_lossy(),
+        "layerName": layer,
+        "limit": resolved_limit,
+        "fields": fields,
+        "bounds": bounds,
+        "allowApproximateDatum": allow_approximate_datum,
+    });
+    dispatch(runtime_root, &request, DATASET_TIMEOUT, true)
+}
+
+/// Write GeoJSON features to a new GeoPackage (`.gpkg`) file atomically.
+/// Writes to a same-directory temporary file, explicitly closes GDAL to release Windows SQLite locks,
+/// verifies the target does not already exist (never silently overwrites), and atomically publishes it.
+#[allow(dead_code)]
+pub fn write_gpkg_layer(
+    runtime_root: &Path,
+    path: &Path,
+    layer_name: &str,
+    crs: &str,
+    features: &[Value],
+) -> Result<Value, String> {
+    let request = json!({
+        "op": "gpkg_write",
+        "path": path.to_string_lossy(),
+        "layerName": layer_name,
+        "crs": crs,
+        "features": features,
+    });
+    // Never auto-retry write operations on I/O error
+    dispatch(runtime_root, &request, DATASET_TIMEOUT, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn test_runtime_root() -> PathBuf {
+        default_runtime_root().expect("bundled GDAL/PROJ runtime must be present under src-tauri/resources/gdal")
+    }
+
+    #[test]
+    fn identify_crs_supports_epsg_wkt_and_proj_strings() {
+        let root = test_runtime_root();
+
+        let epsg_4525 = identify_crs(&root, "EPSG:4525").expect("identify EPSG:4525");
+        assert_eq!(epsg_4525.authority.as_deref(), Some("EPSG:4525"));
+        assert!(epsg_4525.is_projected);
+        assert!(!epsg_4525.is_geographic);
+        assert!(!epsg_4525.is_compound);
+        assert!(epsg_4525.wkt.contains("CGCS2000"));
+
+        let epsg_4326 = identify_crs(&root, "EPSG:4326").expect("identify EPSG:4326");
+        assert_eq!(epsg_4326.authority.as_deref(), Some("EPSG:4326"));
+        assert!(epsg_4326.is_geographic);
+        assert!(!epsg_4326.is_projected);
+
+        // Identify back from WKT
+        let from_wkt = identify_crs(&root, &epsg_4525.wkt).expect("identify from WKT");
+        assert_eq!(from_wkt.authority.as_deref(), Some("EPSG:4525"));
+        assert!(from_wkt.is_projected);
+
+        // Identify PROJ string
+        let proj_str = "+proj=tmerc +lat_0=0 +lon_0=117 +k=1 +x_0=39500000 +y_0=0 +ellps=GRS80 +units=m +no_defs";
+        let from_proj = identify_crs(&root, proj_str).expect("identify PROJ string");
+        assert!(from_proj.is_projected);
+        assert!(!from_proj.wkt.is_empty());
+
+        // Reject invalid CRS and filesystem/URL injection
+        assert!(identify_crs(&root, "NOT_A_REAL_CRS_XYZ").is_err());
+        assert!(identify_crs(&root, "https://example.com/test.prj").is_err());
+        assert!(identify_crs(&root, "C:\\Windows\\win.ini").is_err());
+    }
+
+    #[test]
+    fn reproject_cgcs2000_epsg4525_roundtrip_accuracy_and_z_preservation() {
+        let root = test_runtime_root();
+        // Yichang / Hubei area inside CGCS2000 3-degree Gauss-Kruger zone 37 (EPSG:4525, central meridian 111E)
+        let original = vec![
+            json!({
+                "type": "Feature",
+                "id": "pt-1",
+                "geometry": { "type": "Point", "coordinates": [111.28647, 30.69196, 52.375] },
+                "properties": { "name": "宜昌点位" }
+            }),
+            json!({
+                "type": "Feature",
+                "id": "line-1",
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [
+                        [110.8, 30.5, 100.25],
+                        [111.6, 31.1, -15.5]
+                    ]
+                },
+                "properties": { "kind": "route" }
+            }),
+            json!({
+                "type": "Feature",
+                "id": "poly-1",
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[
+                        [110.5, 30.2, 10.0],
+                        [111.5, 30.2, 20.0],
+                        [111.5, 31.2, 30.0],
+                        [110.5, 31.2, 40.0],
+                        [110.5, 30.2, 10.0]
+                    ]]
+                },
+                "properties": { "area": 1 }
+            }),
+        ];
+
+        // Forward: EPSG:4326 -> EPSG:4525 (CGCS2000 3-degree zone 37, central meridian 111E, false easting 37,500,000 m)
+        let projected = reproject_features(&root, &original, "EPSG:4326", "EPSG:4525")
+            .expect("reproject EPSG:4326 -> EPSG:4525");
+        assert_eq!(projected.len(), 3);
+        let p0 = projected[0]["geometry"]["coordinates"].as_array().unwrap();
+        let easting = p0[0].as_f64().unwrap();
+        let northing = p0[1].as_f64().unwrap();
+        let z0 = p0[2].as_f64().unwrap();
+        assert!((37_500_000.0..37_600_000.0).contains(&easting), "unexpected easting: {easting}");
+        assert!((3_350_000.0..3_450_000.0).contains(&northing), "unexpected northing: {northing}");
+        assert_eq!(z0, 52.375, "Z elevation must be preserved verbatim");
+
+        // Inverse: EPSG:4525 -> EPSG:4326
+        let roundtrip = reproject_features(&root, &projected, "EPSG:4525", "EPSG:4326")
+            .expect("reproject EPSG:4525 -> EPSG:4326");
+        assert_eq!(roundtrip.len(), 3);
+
+        // Verify point accuracy < 1e-6 degrees and exact Z preservation
+        let rt_p0 = roundtrip[0]["geometry"]["coordinates"].as_array().unwrap();
+        assert!((rt_p0[0].as_f64().unwrap() - 111.28647).abs() < 1e-6);
+        assert!((rt_p0[1].as_f64().unwrap() - 30.69196).abs() < 1e-6);
+        assert_eq!(rt_p0[2].as_f64().unwrap(), 52.375);
+
+        // Verify line vertices accuracy < 1e-6 degrees and exact Z preservation
+        let rt_line = roundtrip[1]["geometry"]["coordinates"].as_array().unwrap();
+        assert!((rt_line[0][0].as_f64().unwrap() - 110.8).abs() < 1e-6);
+        assert!((rt_line[0][1].as_f64().unwrap() - 30.5).abs() < 1e-6);
+        assert_eq!(rt_line[0][2].as_f64().unwrap(), 100.25);
+        assert!((rt_line[1][0].as_f64().unwrap() - 111.6).abs() < 1e-6);
+        assert!((rt_line[1][1].as_f64().unwrap() - 31.1).abs() < 1e-6);
+        assert_eq!(rt_line[1][2].as_f64().unwrap(), -15.5);
+
+        // Verify polygon ring closure & Z preservation
+        let rt_ring = roundtrip[2]["geometry"]["coordinates"][0].as_array().unwrap();
+        assert_eq!(rt_ring.len(), 5);
+        assert!((rt_ring[2][0].as_f64().unwrap() - 111.5).abs() < 1e-6);
+        assert!((rt_ring[2][1].as_f64().unwrap() - 31.2).abs() < 1e-6);
+        assert_eq!(rt_ring[2][2].as_f64().unwrap(), 30.0);
+
+        // Direct exact EPSG:4525 <-> EPSG:4490 and EPSG:4326 <-> EPSG:3857
+        let to_4490 = reproject_features(&root, &projected, "EPSG:4525", "EPSG:4490")
+            .expect("reproject EPSG:4525 -> EPSG:4490");
+        assert!((to_4490[0]["geometry"]["coordinates"][0].as_f64().unwrap() - 111.28647).abs() < 1e-6);
+        let to_3857 = reproject_features(&root, &original, "EPSG:4326", "EPSG:3857")
+            .expect("reproject EPSG:4326 -> EPSG:3857");
+        let back_4326 = reproject_features(&root, &to_3857, "EPSG:3857", "EPSG:4326")
+            .expect("reproject EPSG:3857 -> EPSG:4326");
+        assert!((back_4326[0]["geometry"]["coordinates"][0].as_f64().unwrap() - 111.28647).abs() < 1e-6);
+        assert_eq!(back_4326[0]["geometry"]["coordinates"][2].as_f64().unwrap(), 52.375);
+
+        // Verify M/ZM 4D coordinates are explicitly rejected
+        let zm_feature = vec![json!({
+            "type": "Feature",
+            "geometry": { "type": "Point", "coordinates": [111.2, 30.6, 10.0, 99.0] },
+            "properties": {}
+        })];
+        let err = reproject_features(&root, &zm_feature, "EPSG:4326", "EPSG:4525").unwrap_err();
+        assert!(err.contains("M/ZM"), "expected M/ZM rejection, got: {err}");
+    }
+
+    #[test]
+    fn gpkg_write_unlock_delete_and_roundtrip_utf8_long_text() {
+        let root = test_runtime_root();
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let gpkg_path = temp_dir.path().join("测试数据_roundtrip.gpkg");
+
+        // Build UTF-8 long text (> 300 bytes)
+        let long_text = format!(
+            "武汉市东湖新技术开发区测绘成果说明：{}",
+            "高精度地理信息空间数据测试段落，包含中文UTF-8多字节字符与数字1234567890。".repeat(8)
+        );
+        assert!(long_text.len() > 300, "test text must exceed 300 bytes");
+
+        let features = vec![
+            json!({
+                "type": "Feature",
+                "geometry": { "type": "Point", "coordinates": [114.3055, 30.5928, 28.5] },
+                "properties": {
+                    "名称": "武汉光谷点位",
+                    "详细说明": long_text,
+                    "面积_平方米": 12345.678,
+                    "是否有效": true,
+                    "编号": 9001
+                }
+            }),
+            json!({
+                "type": "Feature",
+                "geometry": { "type": "Point", "coordinates": [121.4737, 31.2304, 12.25] },
+                "properties": {
+                    "名称": "上海外滩点位",
+                    "详细说明": Value::Null,
+                    "面积_平方米": 987.5,
+                    "是否有效": false,
+                    "编号": 9002
+                }
+            }),
+        ];
+
+        // 1. Write GPKG
+        let write_meta = write_gpkg_layer(&root, &gpkg_path, "空间点位", "EPSG:4326", &features)
+            .expect("write GPKG first time");
+        assert_eq!(write_meta["featureCount"], 2);
+        assert!(write_meta["bytes"].as_u64().unwrap_or(0) > 0);
+        assert!(gpkg_path.is_file());
+
+        // 2. Verify no silent overwrite when target exists
+        let overwrite_err = write_gpkg_layer(&root, &gpkg_path, "空间点位", "EPSG:4326", &features)
+            .unwrap_err();
+        assert!(
+            overwrite_err.contains("GPKG_TARGET_EXISTS"),
+            "must refuse to overwrite existing GPKG, got: {overwrite_err}"
+        );
+
+        // 3. Immediately delete file to prove GDALClose released Windows SQLite file locks!
+        fs::remove_file(&gpkg_path).expect("GPKG file must be immediately deletable without Windows file lock");
+        assert!(!gpkg_path.exists());
+
+        // 4. Write again and verify inspect_dataset + read_dataset_layer roundtrip
+        write_gpkg_layer(&root, &gpkg_path, "空间点位", "EPSG:4326", &features)
+            .expect("write GPKG second time");
+
+        let catalog = inspect_dataset(&root, &gpkg_path).expect("inspect GPKG dataset");
+        let layers = catalog["layers"].as_array().expect("layers array");
+        assert_eq!(layers.len(), 1);
+        assert_eq!(layers[0]["name"], "空间点位");
+        assert_eq!(layers[0]["featureCount"], 2);
+        assert_eq!(layers[0]["sourceCrs"], "EPSG:4326");
+        assert_eq!(layers[0]["supported"], true);
+
+        // Full read
+        let read_all = read_dataset_layer(&root, &gpkg_path, "空间点位", None, None, None)
+            .expect("read all GPKG features");
+        assert_eq!(read_all["loadedCount"], 2);
+        let loaded = read_all["features"].as_array().unwrap();
+        let f0 = &loaded[0];
+        assert!((f0["geometry"]["coordinates"][0].as_f64().unwrap() - 114.3055).abs() < 1e-7);
+        assert!((f0["geometry"]["coordinates"][1].as_f64().unwrap() - 30.5928).abs() < 1e-7);
+        assert_eq!(f0["geometry"]["coordinates"][2].as_f64().unwrap(), 28.5);
+        assert_eq!(f0["properties"]["名称"], "武汉光谷点位");
+        assert_eq!(f0["properties"]["详细说明"], long_text);
+        assert!((f0["properties"]["面积_平方米"].as_f64().unwrap() - 12345.678).abs() < 1e-6);
+        assert_eq!(f0["properties"]["是否有效"], true);
+        assert_eq!(f0["properties"]["编号"], 9001);
+
+        let f1 = &loaded[1];
+        assert_eq!(f1["properties"]["名称"], "上海外滩点位");
+        assert!(f1["properties"]["详细说明"].is_null());
+        assert_eq!(f1["properties"]["是否有效"], false);
+
+        // Spatial bounds filter (RTree): only Wuhan point [114.3055, 30.5928]
+        let selected_fields = vec!["名称".to_string(), "编号".to_string()];
+        let filtered = read_dataset_layer(
+            &root,
+            &gpkg_path,
+            "空间点位",
+            Some(10),
+            Some(&selected_fields),
+            Some([113.0, 29.0, 116.0, 32.0]),
+        )
+        .expect("read bounds-filtered GPKG");
+        assert_eq!(filtered["loadedCount"], 1);
+        assert_eq!(filtered["features"][0]["properties"]["名称"], "武汉光谷点位");
+        assert_eq!(filtered["features"][0]["properties"]["编号"], 9001);
+        assert!(filtered["features"][0]["properties"].get("详细说明").is_none());
+
+        // Delete again after reading to confirm read handle was also fully closed
+        fs::remove_file(&gpkg_path).expect("GPKG file must remain unlocked after read");
+    }
+
+    #[test]
+    fn gpkg_projected_cgcs2000_write_and_wgs84_read_roundtrip() {
+        let root = test_runtime_root();
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let gpkg_path = temp_dir.path().join("cgcs2000_zone37.gpkg");
+
+        // Project WGS84 point into EPSG:4525 first, then write GPKG in EPSG:4525
+        let wgs84_features = vec![json!({
+            "type": "Feature",
+            "geometry": { "type": "Point", "coordinates": [111.28647, 30.69196, 88.125] },
+            "properties": { "站点": "三峡测试点" }
+        })];
+        let projected = reproject_features(&root, &wgs84_features, "EPSG:4326", "EPSG:4525")
+            .expect("project to EPSG:4525");
+
+        write_gpkg_layer(&root, &gpkg_path, "cgcs_points", "EPSG:4525", &projected)
+            .expect("write EPSG:4525 GPKG");
+
+        let catalog = inspect_dataset(&root, &gpkg_path).expect("inspect EPSG:4525 GPKG");
+        assert_eq!(catalog["layers"][0]["sourceCrs"], "EPSG:4525");
+
+        // Strict default requires explicit approximate datum approval for CGCS2000 -> WGS84
+        assert!(read_dataset_layer(&root, &gpkg_path, "cgcs_points", None, None, None).is_err());
+
+        // With allow_approximate_datum = true, reads cleanly back to WGS84 with Z preserved
+        let loaded = read_dataset_layer_with_options(
+            &root,
+            &gpkg_path,
+            "cgcs_points",
+            None,
+            None,
+            None,
+            true,
+        )
+        .expect("read EPSG:4525 GPKG with approximate datum");
+        assert_eq!(loaded["loadedCount"], 1);
+        let coords = loaded["features"][0]["geometry"]["coordinates"].as_array().unwrap();
+        assert!((coords[0].as_f64().unwrap() - 111.28647).abs() < 1e-6);
+        assert!((coords[1].as_f64().unwrap() - 30.69196).abs() < 1e-6);
+        assert_eq!(coords[2].as_f64().unwrap(), 88.125);
+        assert_eq!(loaded["features"][0]["properties"]["站点"], "三峡测试点");
+
+        fs::remove_file(&gpkg_path).expect("projected GPKG unlocked after read");
+    }
+}

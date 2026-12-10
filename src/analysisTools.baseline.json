@@ -16,6 +16,8 @@
     "id": "clip",
     "requiresTarget": true,
     "sourceKinds": [
+      "point",
+      "line",
       "polygon"
     ],
     "targetKinds": [
@@ -28,6 +30,8 @@
     "id": "intersection",
     "requiresTarget": true,
     "sourceKinds": [
+      "point",
+      "line",
       "polygon"
     ],
     "targetKinds": [
@@ -40,6 +44,8 @@
     "id": "difference",
     "requiresTarget": true,
     "sourceKinds": [
+      "point",
+      "line",
       "polygon"
     ],
     "targetKinds": [

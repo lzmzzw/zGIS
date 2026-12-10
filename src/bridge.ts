@@ -232,6 +232,28 @@ export const api = {
     invoke<McpConfigureClientResult>("gis_mcp_configure_client", { clientId }),
   mcpTestBridge: () => invoke<McpBridgeHealthResult>("gis_mcp_test_bridge"),
   mcpSyncBridge: () => invoke<string>("gis_mcp_sync_bridge"),
+  excelPreview: (path: string, sheet?: string) =>
+    invoke<unknown>("gis_excel_preview", { path, sheet: sheet ?? null }),
+  excelImport: (path: string, options: Record<string, unknown>) =>
+    invoke<unknown>("gis_excel_import", { path, options }),
+  planSplitExport: (
+    features: unknown[],
+    field: string,
+    outputDir: string,
+    format: "geojson" | "csv_wkt" | "csv_xy" | "shp_zip",
+    prefix?: string,
+  ) =>
+    invoke<unknown>("gis_plan_split_export", {
+      features,
+      field,
+      outputDir,
+      format,
+      prefix: prefix ?? null,
+    }),
+  executeSplitExport: (
+    features: unknown[],
+    options: Record<string, unknown>,
+  ) => invoke<unknown>("gis_execute_split_export", { features, options }),
   mcpSync: (
     layers: unknown[],
     activeLayerId?: string,

@@ -234,5 +234,17 @@ const messages: Record<string, string> = {
   "插件已托管": "Plugin managed",
   "{0}（已备份原配置）": "{0} (backup saved)",
   "高级与旧版 HTTP 连接配置": "Advanced & legacy HTTP configuration",
+  "保留输入要素位于目标面范围内的部分。": "Keep the portion of input features inside target polygons.",
+  "支持点、线、面被目标面裁剪。目标面定义裁剪范围，结果保留输入属性与高程，不修改原图层。": "Supports clipping points, lines, and polygons by target polygons while preserving attributes and elevations.",
+  "提取输入要素与目标面的共同部分。": "Extract the shared overlap between input features and target polygons.",
+  "支持点、线、面与目标面相交，输出共同覆盖的部分，并关联双方属性。": "Supports intersecting points, lines, and polygons with target polygons while preserving attributes.",
+  "从输入要素中扣除目标面覆盖的部分。": "Remove the portion of input features covered by target polygons.",
+  "支持点、线、面被目标面擦除：保留输入未被目标覆盖的部分，结果保留输入属性。": "Supports erasing points, lines, and polygons with target polygons while preserving input attributes.",
+  "全联合": "Union", "叠加合并": "Overlay union", "自相交": "Self-intersection",
+  "输出两个面图层的无重叠全联合拼图。": "Produce a non-overlapping full union of two polygon layers.",
+  "将两个面图层叠加为互不重叠的相交部分与各自独有部分，并分别保留属性。": "Overlays two polygon layers into non-overlapping intersections and unique remainders while preserving attributes.",
+  "修复几何": "Fix geometries",
+  "确定性修复重复点、未闭合环、环方向与自交面。": "Deterministically repair duplicate vertices, open rings, ring orientation, and self-intersections.",
+  "尝试确定性修复常见几何错误并输出独立副本，默认剔除无法修复的退化几何，不修改原图层。": "Repairs common geometry issues into an independent copy, dropping unfixable degeneracies by default without modifying the source layer.",
 };
 export default messages;

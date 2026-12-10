@@ -6,7 +6,8 @@ export type AnalysisParameter =
   | "predicate"
   | "condition"
   | "metrics"
-  | "aggregations";
+  | "aggregations"
+  | "invalidPolicy";
 
 export interface AnalysisToolMeta {
   id: string;
@@ -63,9 +64,9 @@ export const analysisToolMeta: AnalysisToolMeta[] = [
     id: "clip",
     label: "裁剪",
     category: "叠加分析",
-    description: "保留输入面位于目标面范围内的部分。",
+    description: "保留输入要素位于目标面范围内的部分。",
     keywords: ["clip", "裁切", "掩膜"],
-    help: "输入与目标都须为面图层。目标面定义裁剪范围，结果保留输入属性，不修改原图层。",
+    help: "支持点、线、面被目标面裁剪。目标面定义裁剪范围，结果保留输入属性与高程，不修改原图层。",
     requiresTarget: true,
     parameters: [],
   },
@@ -73,9 +74,9 @@ export const analysisToolMeta: AnalysisToolMeta[] = [
     id: "intersection",
     label: "相交",
     category: "叠加分析",
-    description: "提取两个面图层的共同部分。",
+    description: "提取输入要素与目标面的共同部分。",
     keywords: ["intersection", "intersect", "交集"],
-    help: "将输入面与目标面逐一相交，输出共同覆盖的区域，并关联双方属性。",
+    help: "支持点、线、面与目标面相交，输出共同覆盖的部分，并关联双方属性。",
     requiresTarget: true,
     parameters: [],
   },
@@ -83,9 +84,9 @@ export const analysisToolMeta: AnalysisToolMeta[] = [
     id: "difference",
     label: "差异",
     category: "叠加分析",
-    description: "从输入面中扣除目标面覆盖的部分。",
+    description: "从输入要素中扣除目标面覆盖的部分。",
     keywords: ["difference", "erase", "差集", "擦除"],
-    help: "输入与目标的顺序决定结果：保留输入面未被目标覆盖的区域，结果保留输入属性。",
+    help: "支持点、线、面被目标面擦除：保留输入未被目标覆盖的部分，结果保留输入属性。",
     requiresTarget: true,
     parameters: [],
   },
@@ -294,6 +295,26 @@ export const analysisToolMeta: AnalysisToolMeta[] = [
     requiresTarget: false,
     parameters: [],
     report: true,
+  },
+  {
+    id: "union",
+    label: "全联合",
+    category: "叠加分析",
+    description: "输出两个面图层的无重叠全联合拼图。",
+    keywords: ["union", "全联合", "叠加合并"],
+    help: "将两个面图层叠加为互不重叠的相交部分与各自独有部分，并分别保留属性。",
+    requiresTarget: true,
+    parameters: [],
+  },
+  {
+    id: "fix_geometries",
+    label: "修复几何",
+    category: "质量与统计",
+    description: "确定性修复重复点、未闭合环、环方向与自交面。",
+    keywords: ["fix", "repair", "修复几何", "自相交"],
+    help: "尝试确定性修复常见几何错误并输出独立副本，默认剔除无法修复的退化几何，不修改原图层。",
+    requiresTarget: false,
+    parameters: ["invalidPolicy"],
   },
   {
     id: "clean_geometries",

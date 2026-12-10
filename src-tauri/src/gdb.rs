@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs,
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex},
@@ -103,13 +103,17 @@ fn fingerprint_checked(path: &Path, cancellation: Option<&AtomicBool>) -> Result
     Ok(format!("{:x}", hash.finalize()))
 }
 
-fn runtime_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn runtime_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     let packaged = app.path().resource_dir().map_err(|_| "GDB_RUNTIME_MISSING: cannot locate application resources")?.join("gdal");
-    if packaged.join("native").is_dir() { return Ok(packaged); }
-    #[cfg(debug_assertions)]
+    if packaged.join("native").is_dir() && packaged.join("proj/proj.db").is_file() { return Ok(packaged); }
+    if let Ok(env_root) = std::env::var("ZGIS_GDAL_ROOT") {
+        let candidate = PathBuf::from(env_root);
+        if candidate.join("native").is_dir() && candidate.join("proj/proj.db").is_file() { return Ok(candidate); }
+    }
+    #[cfg(any(debug_assertions, test))]
     {
         let development = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/gdal");
-        if development.join("native").is_dir() { return Ok(development); }
+        if development.join("native").is_dir() && development.join("proj/proj.db").is_file() { return Ok(development); }
     }
     Err("GDB_RUNTIME_MISSING: bundled GDAL runtime is unavailable; repair the application installation".into())
 }
@@ -243,15 +247,86 @@ pub fn gdb_cancel(state: State<'_, GdbState>, request_id: String) -> Result<(), 
     Ok(())
 }
 
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf().map_err(|_| "GDB_REQUEST_INVALID: cannot read worker stdin")?;
+        if available.is_empty() {
+            return Ok(if buf.is_empty() { None } else { Some(buf) });
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if buf.len().saturating_add(pos) > max_bytes {
+                reader.consume(pos + 1);
+                return Err("GDB_REQUEST_INVALID: request exceeds 100 MiB".into());
+            }
+            buf.extend_from_slice(&available[..pos]);
+            reader.consume(pos + 1);
+            if buf.last() == Some(&b'\r') { buf.pop(); }
+            return Ok(Some(buf));
+        }
+        let len = available.len();
+        if buf.len().saturating_add(len) > max_bytes {
+            // Drain until newline or EOF before returning error
+            reader.consume(len);
+            loop {
+                let rem = reader.fill_buf().map_err(|_| "GDB_REQUEST_INVALID: cannot read worker stdin")?;
+                if rem.is_empty() { break; }
+                if let Some(pos) = rem.iter().position(|&b| b == b'\n') {
+                    reader.consume(pos + 1);
+                    break;
+                }
+                let n = rem.len();
+                reader.consume(n);
+            }
+            return Err("GDB_REQUEST_INVALID: request exceeds 100 MiB".into());
+        }
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+}
+
 /// Called before Tauri initialization; worker mode never opens a desktop window or database.
 pub fn worker_entry() -> Option<i32> {
     let args: Vec<_> = std::env::args_os().collect();
-    if args.get(1).is_none_or(|a| a != "--gdb-worker") { return None; }
+    let mode = args.get(1)?.to_str()?;
+    if mode == "--gdal-service" {
+        if args.len() != 3 { return Some(1); }
+        let root = Path::new(&args[2]);
+        let stdin = std::io::stdin();
+        let mut reader = BufReader::new(stdin.lock());
+        let mut stdout = std::io::stdout().lock();
+        loop {
+            let line = match read_bounded_line(&mut reader, MAX_OUTPUT) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => return Some(0),
+                Err(error) => {
+                    let envelope = json!({"ok": false, "error": error});
+                    if serde_json::to_writer(&mut stdout, &envelope).is_err() || stdout.write_all(b"\n").is_err() || stdout.flush().is_err() {
+                        return Some(1);
+                    }
+                    continue;
+                }
+            };
+            if line.iter().all(|b| b.is_ascii_whitespace()) { continue; }
+            let result = match serde_json::from_slice::<Value>(&line) {
+                Ok(request) => crate::gdb_native::handle_request(root, &request),
+                Err(_) => Err("GDB_REQUEST_INVALID: invalid input JSON".into()),
+            };
+            let envelope = match result {
+                Ok(value) => json!({"ok": true, "result": value}),
+                Err(error) => json!({"ok": false, "error": error}),
+            };
+            if serde_json::to_writer(&mut stdout, &envelope).is_err() || stdout.write_all(b"\n").is_err() || stdout.flush().is_err() {
+                return Some(1);
+            }
+        }
+    }
+    if mode != "--gdb-worker" { return None; }
     let result = (|| {
         if args.len() != 3 { return Err("GDB_REQUEST_INVALID: missing bundled runtime path".into()); }
         let mut bytes = Vec::new();
-        std::io::stdin().take(1024 * 1024 + 1).read_to_end(&mut bytes).map_err(|_| "GDB_REQUEST_INVALID: cannot read input")?;
-        if bytes.len() > 1024 * 1024 { return Err("GDB_REQUEST_INVALID: request exceeds 1 MiB".into()); }
+        std::io::stdin().take((MAX_OUTPUT as u64) + 1).read_to_end(&mut bytes).map_err(|_| "GDB_REQUEST_INVALID: cannot read input")?;
+        if bytes.len() > MAX_OUTPUT { return Err("GDB_REQUEST_INVALID: request exceeds 100 MiB".into()); }
         let request: Value = serde_json::from_slice(&bytes).map_err(|_| "GDB_REQUEST_INVALID: invalid input JSON")?;
         crate::gdb_native::execute(Path::new(&args[2]), &request)
     })();
@@ -299,5 +374,15 @@ mod tests {
         assert_ne!(initial, fingerprint(&path).unwrap());
         assert!(source_path(&path).is_ok());
         assert!(source_path(temp.path()).is_err());
+    }
+    #[test]
+    fn bounded_line_reader_handles_ndjson_crlf_and_oversized_lines() {
+        let input = b"{\"op\":\"crs_identify\"}\r\n{\"op\":\"open\"}\n12345678901\n{\"ok\":true}";
+        let mut reader = BufReader::new(&input[..]);
+        assert_eq!(read_bounded_line(&mut reader, 64).unwrap().unwrap(), b"{\"op\":\"crs_identify\"}");
+        assert_eq!(read_bounded_line(&mut reader, 64).unwrap().unwrap(), b"{\"op\":\"open\"}");
+        assert!(read_bounded_line(&mut reader, 10).is_err());
+        assert_eq!(read_bounded_line(&mut reader, 64).unwrap().unwrap(), b"{\"ok\":true}");
+        assert!(read_bounded_line(&mut reader, 64).unwrap().is_none());
     }
 }

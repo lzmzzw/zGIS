@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "profile": "openfilegdb-proj",
+  "profile": "openfilegdb-gpkg-proj",
   "version": "3.13.3",
-  "drivers": ["MEM", "OpenFileGDB"],
+  "drivers": ["MEM", "OpenFileGDB", "GPKG"],
   "sources": {
     "gdal": {
       "version": "3.13.3",

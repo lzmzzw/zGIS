@@ -1033,6 +1033,232 @@ Bearer [已脱敏]|Bearer [redacted]
 配置客户端失败：{0}|Failed to configure client: {0}
 执行桥接握手自检失败：{0}|Failed to run bridge handshake test: {0}
 同步桥接程序失败：{0}|Failed to sync bridge binary: {0}
+属性数值超出有限范围|Attribute number is outside the finite range
+字符串结果超过 64 KiB 上限|String result exceeds the 64 KiB limit
+表达式不支持数组或对象字段值|Expressions do not support array or object field values
+表达式计算结果不是有限数值|Expression evaluated to a non-finite number
+条件表达式必须返回布尔值|Conditional expression must evaluate to a boolean
+表达式函数参数数量不正确|Incorrect number of arguments for expression function
+表达式长度超过上限 2048 字符|Expression length exceeds the 2,048-character limit
+表达式语法无效，相等比较请使用双等号|Invalid expression syntax: use == for equality comparison
+不支持的逻辑运算符|Unsupported logical operator
+字段引用转义不完整|Incomplete escape sequence in field reference
+字段引用缺少闭合右括号|Field reference is missing a closing bracket
+字段引用名称长度必须为 1 至 256|Field reference name must be 1 to 256 characters
+字符串字面量转义不完整|Incomplete escape sequence in string literal
+不支持的字符串转义序列|Unsupported string escape sequence
+字符串字面量缺少闭合引号|String literal is missing a closing quote
+不支持的内置变量: \${0}|Unsupported built-in variable: \${0}
+数值字面量格式无效|Invalid numeric literal format
+表达式包含不支持的字符|Expression contains unsupported characters
+表达式不能为空|Expression cannot be empty
+表达式节点数超过上限 128|Expression node count exceeds the limit of 128
+表达式嵌套深度超过上限 16|Expression nesting depth exceeds the limit of 16
+未知标识符，字段引用请使用方括号: {0}|Unknown identifier; wrap field references in brackets: {0}
+不支持的表达式函数: {0}|Unsupported expression function: {0}
+函数调用缺少闭合右括号|Function call is missing a closing parenthesis
+表达式缺少闭合右括号|Expression is missing a closing parenthesis
+表达式语法无效|Invalid expression syntax
+表达式末尾包含多余内容|Unexpected trailing tokens in expression
+无法计算几何投影范围|Unable to compute geometric projection extent
+算术计算结果溢出|Arithmetic result overflowed
+算术运算要求数值类型|Arithmetic operators require numeric operands
+比较运算要求相同类型的数值或字符串|Comparison operators require matching numeric or string types
+除数不能为零|Division by zero
+数学函数要求数值参数|Math functions require numeric arguments
+round 小数位数必须在 -15 至 15 之间|round decimal places must be between -15 and 15
+round 小数位数必须为整数|round decimal places must be an integer
+字符串函数要求字符串参数|String functions require string arguments
+substr 起始位置必须为整数|substr start position must be an integer
+substr 长度必须为非负整数|substr length must be a non-negative integer
+无法转换为有限数值|Cannot convert value to a finite number
+拆分字段长度必须为 1 至 256|Split field name must be 1 to 256 characters
+拆分分组上限必须为 1 至 1000|Split group limit must be between 1 and 1,000
+分组值超过4096字节|Group value exceeds 4,096 bytes
+分组字段只支持标量或空值|Group field supports only scalar or null values
+属性拆分分组超过上限 {0}|Attribute split group count exceeds limit {0}
+统计分组字段长度必须为1至256|Statistics grouping field name must be 1 to 256 characters
+字段名称长度必须为 1 至 256|Field name must be 1 to 256 characters
+expression 必须是非空字符串|expression must be a non-empty string
+布尔参数必须为 true 或 false|Boolean parameter must be true or false
+枚举参数必须为字符串|Enum parameter must be a string
+不支持的参数枚举值|Unsupported enum parameter value
+targetFields 必须为非空字符串数组|targetFields must be a non-empty array of strings
+targetFields 必须为 1 至 256 个有效字段名|targetFields must contain 1 to 256 valid field names
+prefix 必须为长度不超过 64 的字符串|prefix must be a string of at most 64 characters
+maxGroups 必须为 1 至 1000 的整数|maxGroups must be an integer from 1 to 1,000
+按结构化属性条件提取完整要素副本；严格类型、区分大小写，保留身份和XYZ；要求有效几何|Extract features matching a structured attribute condition; strict types, case-sensitive, preserves identity and XYZ; requires valid geometry.
+按单字段分组统计，最多8指标和1000组；严格数值类型，返回只读表格；要求有效几何|Group by a single field with up to 8 metrics and 1,000 groups; strict numeric types, returns read-only table; requires valid geometry.
+使用有界安全表达式计算派生属性字段；支持四则逻辑、几何内置变量与白名单函数，不修改原几何|Compute a derived attribute field with a bounded safe expression supporting math, logic, geometry variables, and whitelisted functions.
+确定性修复重复顶点、未闭合环、环方向与自交面；无法修复的退化几何按策略丢弃、保留或报错|Deterministically repair duplicate vertices, open rings, ring orientation, and self-intersections; apply drop/keep/fail policy for unfixable geometries.
+面与面全联合叠置，输出无重叠拼图，分别保留相交双侧及各自差集属性|Full polygon union producing non-overlapping intersection and difference pieces with preserved attributes.
+按属性字段等值连接目标图层或无几何属性表；支持左连接、内连接、首匹配与全匹配|Join attributes by field equality against a target layer or geometry-less table; supports left/inner and first/all matching.
+按单属性字段严格类型分组并生成跨平台安全文件名预览报告，不写文件|Group features by a single attribute field and preview cross-platform safe filenames without writing files.
+此工具仅支持点、线或面几何|This tool supports only point, line, or polygon geometries
+输出字段已存在，请启用覆盖开关或更换字段名: {0}|Output field already exists; enable overwriteExisting or choose another name: {0}
+要素缺少 geometry|Feature is missing geometry
+要素几何为空|Feature geometry is null
+要素为空几何|Feature has empty geometry
+退化线几何无法修复|Degenerate line geometry cannot be repaired
+退化多线几何无法修复|Degenerate multiline geometry cannot be repaired
+退化面几何无法修复|Degenerate polygon geometry cannot be repaired
+自交面重构为空，无法修复|Self-intersecting polygon collapsed to empty and cannot be repaired
+退化多面几何无法修复|Degenerate multipolygon geometry cannot be repaired
+自交多面重构为空，无法修复|Self-intersecting multipolygon collapsed to empty and cannot be repaired
+要素 {0} 无法修复几何: {1}|Feature {0} geometry could not be repaired: {1}
+不支持的 geometryMode，可选 auto、wkt、xy 或 none|Unsupported geometryMode; expected auto, wkt, xy, or none
+单要素坐标超过 1000000 预算|Single feature exceeds the 1,000,000 coordinate budget
+Excel 文件不存在或不可访问|Excel file does not exist or is inaccessible
+仅支持读取 Excel 文件，不支持目录|Only Excel files are supported; directories are not supported
+不能读取凭据目录中的文件|Reading files from credential directories is forbidden
+仅支持 .xlsx、.xls、.ods 电子表格文件|Only .xlsx, .xls, and .ods spreadsheet files are supported
+无法打开 Excel 文件：{0}|Cannot open Excel file: {0}
+无法读取 Excel 文件元数据|Cannot read Excel file metadata
+Excel 文件大小不能超过 100 MiB|Excel file size must not exceed 100 MiB
+读取 Excel 文件失败：{0}|Failed to read Excel file: {0}
+电子表格 ZIP 容器损坏或格式无效|Spreadsheet ZIP container is corrupted or invalid
+电子表格 ZIP 条目数超过安全上限 ({0})|Spreadsheet ZIP entry count exceeds safety limit ({0})
+读取电子表格 ZIP 条目失败：{0}|Failed to read spreadsheet ZIP entry: {0}
+电子表格 ZIP 包含越界路径，已拒绝读取|Spreadsheet ZIP contains a path traversal entry and was rejected
+电子表格解压体积超过 200 MiB 安全上限|Spreadsheet uncompressed size exceeds the 200 MiB safety limit
+校验电子表格 ZIP 解压流失败：{0}|Failed to verify spreadsheet ZIP stream: {0}
+无法解析电子表格文件：{0}|Failed to parse spreadsheet file: {0}
+工作表「{0}」行数 ({1}) 超过上限 {2}|Worksheet "{0}" row count ({1}) exceeds limit {2}
+工作表「{0}」列数 ({1}) 超过上限 {2}|Worksheet "{0}" column count ({1}) exceeds limit {2}
+工作表「{0}」单元格总数溢出|Worksheet "{0}" total cell count overflowed
+工作表「{0}」单元格总数 ({1}) 超过上限 {2}|Worksheet "{0}" total cell count ({1}) exceeds limit {2}
+工作表「{0}」第 {1} 行「{2}」列包含非有限数值|Worksheet "{0}" row {1} column "{2}" contains a non-finite number
+工作表「{0}」第 {1} 行「{2}」列数值无法表示为 JSON|Worksheet "{0}" row {1} column "{2}" cannot be represented as JSON
+工作表「{0}」第 {1} 行「{2}」列文本超过 64 KiB 上限|Worksheet "{0}" row {1} column "{2}" text exceeds 64 KiB
+工作表「{0}」第 {1} 行「{2}」列时间文本超过 64 KiB 上限|Worksheet "{0}" row {1} column "{2}" datetime text exceeds 64 KiB
+工作表「{0}」第 {1} 行「{2}」列包含公式错误：{3}|Worksheet "{0}" row {1} column "{2}" contains a formula error: {3}
+工作表「{0}」第 {1} 行 {2} 列表头文本超过 64 KiB 上限|Worksheet "{0}" row {1} column {2} header exceeds 64 KiB
+工作表「{0}」第 {1} 行 {2} 列表头包含非有限数值|Worksheet "{0}" row {1} column {2} header contains a non-finite number
+工作表「{0}」第 {1} 行 {2} 列表头包含公式错误：{3}|Worksheet "{0}" row {1} column {2} header contains a formula error: {3}
+不支持 WKT M/ZM 坐标|WKT M/ZM coordinates are unsupported
+WKT 坐标包含非有限数值|WKT coordinates contain a non-finite number
+WKT 高程坐标包含非有限数值|WKT elevation contains a non-finite number
+不支持空 WKT 点|Empty WKT point is unsupported
+暂不支持 WKT GeometryCollection|WKT GeometryCollection is unsupported
+工作表「{0}」第 {1} 行「{2}」列坐标为非有限数值|Worksheet "{0}" row {1} column "{2}" coordinate is non-finite
+工作表「{0}」第 {1} 行「{2}」列无法解析为坐标数值：{3}|Worksheet "{0}" row {1} column "{2}" cannot be parsed as a coordinate: {3}
+工作表「{0}」第 {1} 行「{2}」列坐标类型无效|Worksheet "{0}" row {1} column "{2}" has an invalid coordinate type
+仅支持二维或带高程 XYZ 坐标，不支持 M/ZM|Only 2D XY or 3D XYZ coordinates are supported; M/ZM is unsupported
+无效 X 坐标|Invalid X coordinate
+无效 Y 坐标|Invalid Y coordinate
+Feature 缺少 geometry|Feature is missing geometry
+几何缺少 coordinates|Geometry is missing coordinates
+读取工作表「{0}」失败：{1}|Failed to read worksheet "{0}": {1}
+电子表格不包含任何工作表|Spreadsheet contains no worksheets
+工作表「{0}」不存在|Worksheet "{0}" does not exist
+options 必须为 JSON 对象|options must be a JSON object
+headerRow 必须为非负整数|headerRow must be a non-negative integer
+wktField 不能与 xField/yField 同时指定|wktField cannot be combined with xField/yField
+指定的表头行 headerRow ({0}) 超出工作表「{1}」总行数 ({2})|Specified headerRow ({0}) exceeds worksheet "{1}" row count ({2})
+工作表「{0}」缺少表头行|Worksheet "{0}" is missing a header row
+指定的 {0} 列「{1}」不存在|Specified {0} column "{1}" does not exist
+未找到 WKT 几何列，请显式指定 wktField|WKT geometry column not found; specify wktField explicitly
+未找到 X/经度列，请显式指定 xField|X/longitude column not found; specify xField explicitly
+未找到 Y/纬度列，请显式指定 yField|Y/latitude column not found; specify yField explicitly
+xField 与 yField 不能指向同一列|xField and yField cannot refer to the same column
+要素数量超过上限 {0}|Feature count exceeds limit {0}
+工作表「{0}」第 {1} 行「{2}」列 WKT 文本超过 64 KiB 上限|Worksheet "{0}" row {1} column "{2}" WKT text exceeds 64 KiB
+工作表「{0}」第 {1} 行「{2}」列 WKT 解析失败|Worksheet "{0}" row {1} column "{2}" WKT parsing failed
+工作表「{0}」第 {1} 行「{2}」列几何无效：{3}|Worksheet "{0}" row {1} column "{2}" has invalid geometry: {3}
+工作表「{0}」第 {1} 行「{2}」列 WKT 值必须为文本|Worksheet "{0}" row {1} column "{2}" WKT value must be text
+工作表「{0}」第 {1} 行 X/Y 坐标不完整（仅一列有值）|Worksheet "{0}" row {1} has incomplete X/Y coordinates
+当前内置仅支持 EPSG:4326/4490/3857，不支持坐标系 {0}（请通过 PROJ 转换服务处理）|Built-in conversion supports EPSG:4326/4490/3857 only; CRS {0} requires the PROJ transform service
+Excel 预览任务异常：{0}|Excel preview task failed: {0}
+Excel 导入任务异常：{0}|Excel import task failed: {0}
+不支持的导出格式，可选 geojson、csv_wkt、csv_xy 或 shp_zip|Unsupported export format; expected geojson, csv_wkt, csv_xy, or shp_zip
+不支持的 conflictPolicy，可选 abort、skip 或 overwrite|Unsupported conflictPolicy; expected abort, skip, or overwrite
+输入元素必须为 GeoJSON Feature|Input item must be a GeoJSON Feature
+Feature 的 properties 必须为对象或 null|Feature properties must be an object or null
+属性值序列化失败：{0}|Failed to serialize property value: {0}
+输出目录不能为空|Output directory cannot be empty
+禁止导出至凭据目录|Exporting to credential directories is forbidden
+指定的输出路径已存在且不是目录|Specified output path exists and is not a directory
+非法输出文件名：{0}|Invalid output filename: {0}
+检测到非法路径穿越文件名：{0}|Illegal path traversal detected in filename: {0}
+检测到路径越界，已拒绝写入：{0}|Output path escapes target directory; write refused: {0}
+输出文件名校验不一致：{0}|Output filename verification mismatch: {0}
+数据超过 256 MiB 上限|Data exceeds the 256 MiB limit
+拆分导出总数据量超过 256 MiB 上限|Split export total data exceeds the 256 MiB limit
+拆分字段名不能为空|Split field name cannot be empty
+输入要素为空，无法拆分|Input features are empty and cannot be split
+拆分分组数量超过上限 ({0})|Split group count exceeds limit ({0})
+仅支持二维或三维 XYZ 坐标|Only 2D or 3D XYZ coordinates are supported
+无效 Z 坐标|Invalid Z coordinate
+坐标序列必须为数组|Coordinate sequence must be an array
+不支持空坐标序列|Empty coordinate sequence is unsupported
+环集合必须为数组|Polygon rings must be an array
+不支持空多边形|Empty polygon is unsupported
+无效几何：缺少 type|Invalid geometry: missing type
+无效几何：缺少 coordinates|Invalid geometry: missing coordinates
+MultiPoint 坐标必须为数组|MultiPoint coordinates must be an array
+不支持空 MultiPoint|Empty MultiPoint is unsupported
+MultiPolygon 坐标必须为数组|MultiPolygon coordinates must be an array
+不支持空 MultiPolygon|Empty MultiPolygon is unsupported
+暂不支持将 {0} 导出为 WKT|Exporting {0} to WKT is unsupported
+GeoJSON 序列化失败：{0}|GeoJSON serialization failed: {0}
+写入 CSV 表头失败：{0}|Failed to write CSV header: {0}
+写入 CSV 数据行失败：{0}|Failed to write CSV row: {0}
+完成 CSV 缓冲失败：{0}|Failed to finalize CSV buffer: {0}
+csv_xy 格式仅支持 Point 点要素或空几何，其他几何类型请改用 csv_wkt|csv_xy supports Point or null geometries only; use csv_wkt for other geometry types
+Point 几何缺少有效 coordinates|Point geometry is missing valid coordinates
+仅支持二维或三维 XYZ 点坐标|Only 2D or 3D XYZ point coordinates are supported
+创建临时文件失败：{0}|Failed to create temporary file: {0}
+同步临时文件落盘失败：{0}|Failed to flush temporary file: {0}
+检查目标文件状态失败：{0}|Failed to check destination file status: {0}
+maxLayers 必须大于 0|maxLayers must be greater than 0
+拆分分组数量超过上限|Split group count exceeds the limit
+拆分分组数量超过内存图层上限 ({0})，请改用目录批量导出|Split group count exceeds in-memory layer limit ({0}); use directory batch export instead
+目标目录已存在 {0} 个同名文件（{1}），已中止整批导出且未写入任何文件|Target directory already contains {0} conflicting file(s) ({1}); batch export aborted with no files written
+准备导出文件「{0}」失败：{1}|Failed preparing export file "{0}": {1}
+拆分导出输出总大小超过 256 MiB 上限|Split export total output exceeds the 256 MiB limit
+创建输出目录失败：{0}|Failed to create output directory: {0}
+写入文件「{0}」失败：{1}；未完成临时文件已清理（此前已落盘 {2} 个文件：[{3}]）|Failed writing file "{0}": {1}; temporary file cleaned up ({2} earlier file(s) written: [{3}])
+拆分预检任务异常：{0}|Split export planning task failed: {0}
+拆分导出任务异常：{0}|Split export task failed: {0}
+capture 必须为 final、summary 或 all|capture must be final, summary, or all
+zgis_batch 参数必须为对象|zgis_batch arguments must be an object
+zgis_batch 缺少 steps 数组|zgis_batch is missing steps array
+zgis_batch 步骤数必须为 1 至 25 步|zgis_batch requires 1 to 25 steps
+zgis_batch 每个步骤必须为对象|Each zgis_batch step must be an object
+zgis_batch 步骤 id 重复：{0}|Duplicate zgis_batch step id: {0}
+zgis_batch 步骤缺少有效 tool 名称|zgis_batch step is missing a valid tool name
+zgis_batch 禁止嵌套调用管道或发现类工具|zgis_batch cannot nest batch or discovery tools
+zgis_batch 步骤 {0} 的 args 必须为对象|zgis_batch step {0} args must be an object
+无效的 $ref 步骤引用|Invalid $ref step reference
+无效的 $ref 字段路径|Invalid $ref field path
+无效的 $ref JSON Pointer 引用|Invalid $ref JSON Pointer reference
+$ref 引用了未执行或不存在的步骤：{0}|$ref references an unexecuted or unknown step: {0}
+$ref 在步骤 {0} 中找不到字段：{1}|$ref could not find field "{1}" in step {0}
+$ref 数组索引无效：{0}|Invalid $ref array index: {0}
+$ref 在步骤 {0} 中数组越界：{1}|$ref array index {1} out of bounds in step {0}
+$ref 无法从步骤 {0} 的标量值继续访问：{1}|$ref cannot traverse scalar value in step {0} at: {1}
+$ref 不能引用未定义或后续步骤：{0}|$ref cannot reference an undefined or later step: {0}
+声明式多步空间处理管道：用 $ref 串联多步分析与发布，默认自动清理中间缓存、支持 dryRun 预检与 atomic 失败回滚|Declarative multi-step spatial pipeline chaining analysis and publishing via $ref with automatic ephemeral cleanup, dryRun preflight, and atomic rollback.
+读取外部矢量或表格文件（GeoJSON/CSV/SHP/ZIP/XLSX/GPKG/GDB）到临时缓存；支持通用 EPSG 与纯属性表；默认仅返回摘要|Load external vector or tabular files (GeoJSON/CSV/SHP/ZIP/XLSX/GPKG/GDB) into cache with universal EPSG and geometry-less table support; summary only by default.
+读取外部矢量或表格文件（GeoJSON/CSV/SHP/ZIP/XLSX/GPKG/GDB）并缓存；支持通用 EPSG 与纯属性表；默认仅返回摘要不吐全量坐标|Load external vector or tabular files (GeoJSON/CSV/SHP/ZIP/XLSX/GPKG/GDB) into cache with universal EPSG and geometry-less table support; summary only by default.
+只读预览 Excel 表格（.xlsx/.xls/.ods）的工作表列表、列名、前 5 行样本及自动识别的坐标列|Read-only preview of Excel spreadsheets (.xlsx/.xls/.ods) returning sheets, columns, first 5 rows, and auto-detected coordinate columns.
+只读探测 File Geodatabase（.gdb/.gdb.zip）或 GeoPackage（.gpkg）内的图层目录、几何类型、字段与范围|Read-only inspection of File Geodatabase (.gdb/.gdb.zip) or GeoPackage (.gpkg) layer catalog, geometry types, fields, and bounds.
+使用随包 PROJ 9.8.1 对图层或结果执行通用 EPSG/WKT 坐标重投影（保留 Z 高程）|Reproject a layer or result across arbitrary EPSG/WKT coordinate systems using bundled PROJ 9.8.1 while preserving Z elevations.
+只读预检按属性拆分批量导出计划，返回安全消毒后的文件名清单、分组数与冲突检查结果，不写磁盘|Read-only preflight for split-by-attribute batch export returning sanitized filenames, group counts, and conflict checks without writing files.
+序列化 Excel 预览失败|Failed to serialize Excel preview
+序列化拆分计划失败|Failed to serialize split export plan
+数据集中未找到可读图层|No readable layers found in dataset
+无效图层名|Invalid layer name
+数据集包含 {0} 个图层，请先调 inspect_gdb_layers 并指定 layer 参数|Dataset contains {0} layers; call inspect_gdb_layers and specify the layer parameter
+BATCH_STEP_FAILED: 步骤 {0} 引用了未知工具 {1}|BATCH_STEP_FAILED: Step {0} references unknown tool {1}
+BATCH_STEP_FAILED: 步骤 {0} ({1}) 预检失败：{2}|BATCH_STEP_FAILED: Step {0} ({1}) preflight failed: {2}
+BATCH_STEP_FAILED: 步骤 {0} ({1}) 参数校验失败：{2}|BATCH_STEP_FAILED: Step {0} ({1}) argument validation failed: {2}
+BATCH_STEP_FAILED: 步骤 {0} ({1}, index={2}) 引用解析失败：{3}|BATCH_STEP_FAILED: Step {0} ({1}, index={2}) reference resolution failed: {3}
+BATCH_STEP_FAILED: 步骤 {0} ({1}, index={2}) 执行失败：{3}|BATCH_STEP_FAILED: Step {0} ({1}, index={2}) failed: {3}
+缺少有效的 geometry.type|Missing valid geometry.type
+累计坐标超过 2000000 预算|Total coordinates exceed the 2,000,000 budget
+经度|Longitude
+纬度|Latitude
 `.trim().split('\n').map((line) => {
   const separator = line.indexOf('|');
   return [line.slice(0, separator), line.slice(separator + 1)];

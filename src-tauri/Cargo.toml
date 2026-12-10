@@ -36,6 +36,7 @@ geo = "0.32"
 geojson = { version = "0.24", features = ["geo-types"] }
 wkt = "0.14"
 csv = "1"
+calamine = "0.40"
 dbase = { version = "0.6", features = ["encoding_rs"] }
 axum = "0.8"
 portable-pty = "0.9"

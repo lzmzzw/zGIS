@@ -36,9 +36,9 @@ fn extract_by_attribute_schema_is_compact_and_complete() {
 }
 
 #[test]
-fn default_catalog_covers_all_33_tools_without_duplicates() {
+fn default_catalog_covers_all_43_tools_without_duplicates() {
     let entries = default_tool_entries();
-    assert_eq!(entries.len(), 33, "expected 8 host + 25 spatial tools");
+    assert_eq!(entries.len(), 43, "expected 13 host + 30 spatial tools");
 
     let mut names = HashSet::new();
     for entry in &entries {
@@ -62,6 +62,11 @@ fn default_catalog_covers_all_33_tools_without_duplicates() {
         "list_results",
         "publish_result",
         "release_result",
+        "reproject",
+        "zgis_batch",
+        "inspect_gdb_layers",
+        "inspect_excel_sheets",
+        "export_split_by_attribute",
     ] {
         assert!(names.contains(host_tool), "missing host tool {host_tool}");
     }
@@ -71,11 +76,11 @@ fn default_catalog_covers_all_33_tools_without_duplicates() {
 }
 
 #[test]
-fn thirty_chinese_and_mixed_queries_meet_top3_accuracy_target() {
+fn forty_chinese_and_mixed_queries_meet_top3_accuracy_target() {
     let entries = default_tool_entries();
 
-    // 30 条纯中文与中英混排真实 GIS 任务检索用例：(查询文本, 可选当前几何类型, 期望命中的工具名)
-    let cases: [(&str, Option<&str>, &str); 30] = [
+    // 40 条纯中文与中英混排真实 GIS 任务检索用例：(查询文本, 可选当前几何类型, 期望命中的工具名)
+    let cases: [(&str, Option<&str>, &str); 40] = [
         ("帮我给道路做500米缓冲区", Some("line"), "buffer"),
         ("用行政区边界裁剪土地利用图层", Some("polygon"), "clip"),
         ("把相邻相同地类的图斑按字段融合", Some("polygon"), "dissolve"),
@@ -106,6 +111,17 @@ fn thirty_chinese_and_mixed_queries_meet_top3_accuracy_target() {
         ("看看当前工作区里有哪些图层", None, "list_layers"),
         ("查看目标图层的字段结构和要素数", None, "describe_layer"),
         ("释放清理不再需要的临时分析缓存回收内存", None, "release_result"),
+        // === 新增 10 条 Phase 1B 核心工具检索回归 ===
+        ("修复自相交蝴蝶结多边形和未闭合面环几何修复", Some("polygon"), "fix_geometries"),
+        ("对两个规划面图层做全联合叠置生成无重叠拼图 union", Some("polygon"), "union"),
+        ("把Excel无几何属性表按行政区编码左连接挂接到地块图层", Some("polygon"), "table_join"),
+        ("用字段计算器公式表达式新建派生属性字段 calculate_field", Some("polygon"), "calculate_field"),
+        ("按乡镇字段分组预览拆分清单和文件名 split_by_attribute", Some("polygon"), "split_by_attribute"),
+        ("把图层坐标系从 CGCS2000 投影转换重投影到 WGS84 EPSG:4326", Some("polygon"), "reproject"),
+        ("把多个空间分析步骤编排成批量流水线工作流一次执行 zgis_batch", None, "zgis_batch"),
+        ("查看本地 FileGDB 地理数据库里有哪些图层和坐标系", None, "inspect_gdb_layers"),
+        ("探测 Excel xlsx 工作簿里有哪些 sheet 工作表和表头字段", None, "inspect_excel_sheets"),
+        ("按区县字段把矢量图层批量拆分导出为多个独立文件", Some("polygon"), "export_split_by_attribute"),
     ];
 
     let mut top1_hits = 0usize;
@@ -136,7 +152,7 @@ fn thirty_chinese_and_mixed_queries_meet_top3_accuracy_target() {
 
     let rate = (top3_hits as f64) / (cases.len() as f64);
     println!(
-        "tool_search 30-query benchmark: Top-1={top1_hits}/{}, Top-3={top3_hits}/{} ({:.1}%)",
+        "tool_search 40-query benchmark: Top-1={top1_hits}/{}, Top-3={top3_hits}/{} ({:.1}%)",
         cases.len(),
         cases.len(),
         rate * 100.0
