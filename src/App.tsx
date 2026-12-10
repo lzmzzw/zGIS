@@ -1267,7 +1267,7 @@ export default function App() {
     () => active?.features.find((feature) => feature.id === selectedId),
     [active?.features, selectedId],
   );
-  const [connection, setConnection] = useState<DbConnection>({
+  const [, setConnection] = useState<DbConnection>({
     host: "localhost",
     port: 5432,
     database: "",
