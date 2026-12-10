@@ -1,86 +1,80 @@
-use super::{atomic_write, ident, Backend, Column};
+use super::{
+    atomic_write, bounded_json_size, ident, scoped_metadata_sql, Backend, Column,
+    ConnectionRegistry,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
     time::Duration,
 };
 use tauri::{Manager, State};
+use tokio::sync::OwnedMutexGuard;
 use tokio_postgres::Client;
 
 const MAX_SOURCES: usize = 64;
 const MAX_COLUMNS: usize = 128;
 const CELL_CHARS: usize = 1024;
+const POSTGIS_SOURCES_FILE: &str = "postgis-sources.json";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DatabaseSource {
-    id: String,
-    name: String,
-    host: String,
-    port: u16,
-    database: String,
-    user: String,
-    ssl_mode: String,
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) database: String,
+    pub(crate) user: String,
+    pub(crate) ssl_mode: String,
 }
 
-fn validate_sources(sources: &[DatabaseSource]) -> Result<(), String> {
+pub(crate) fn validate_sources(sources: &[DatabaseSource]) -> Result<(), String> {
     if sources.len() > MAX_SOURCES {
         return Err("数据源数量超过上限（64）".into());
     }
     let mut ids = HashSet::new();
-    for source in sources {
-        for value in [
-            &source.id,
-            &source.name,
-            &source.host,
-            &source.database,
-            &source.user,
-        ] {
-            if value.trim().is_empty() || value.len() > 512 || value.chars().any(char::is_control) {
-                return Err("数据源配置包含空字段、过长字段或控制字符".into());
-            }
-        }
-        if source.port == 0 || !["disable", "prefer", "require"].contains(&source.ssl_mode.as_str())
+    for s in sources {
+        if [&s.id, &s.name, &s.host, &s.database, &s.user]
+            .iter()
+            .any(|v| v.trim().is_empty() || v.len() > 512 || v.chars().any(char::is_control))
         {
+            return Err("数据源配置包含空字段、过长字段或控制字符".into());
+        }
+        if s.port == 0 || !["disable", "prefer", "require"].contains(&s.ssl_mode.as_str()) {
             return Err("数据源端口或 SSL 模式无效".into());
         }
-        if !ids.insert(&source.id) {
+        if !ids.insert(&s.id) {
             return Err("数据源 ID 重复".into());
         }
     }
     Ok(())
 }
 
-#[tauri::command]
-pub fn save_database_sources(
-    app: tauri::AppHandle,
-    sources: Vec<DatabaseSource>,
+pub(crate) fn save_sources(
+    app: &tauri::AppHandle,
+    filename: &str,
+    sources: &[DatabaseSource],
 ) -> Result<(), String> {
-    validate_sources(&sources)?;
-    let directory = app
-        .path()
-        .app_local_data_dir()
-        .map_err(|_| "配置目录不可用")?;
-    std::fs::create_dir_all(&directory).map_err(|_| "配置目录不可写")?;
-    let bytes = serde_json::to_vec(&sources).map_err(|_| "数据源配置无效")?;
-    atomic_write(&directory.join("postgis-sources.json"), &bytes)
+    validate_sources(sources)?;
+    let dir = app.path().app_local_data_dir().map_err(|_| "配置目录不可用")?;
+    std::fs::create_dir_all(&dir).map_err(|_| "配置目录不可写")?;
+    let bytes = serde_json::to_vec(sources).map_err(|_| "数据源配置无效")?;
+    atomic_write(&dir.join(filename), &bytes)
 }
 
-#[tauri::command]
-pub fn load_database_sources(app: tauri::AppHandle) -> Result<Vec<DatabaseSource>, String> {
+pub(crate) fn load_sources(
+    app: &tauri::AppHandle,
+    filename: &str,
+) -> Result<Vec<DatabaseSource>, String> {
     let path = app
         .path()
         .app_local_data_dir()
         .map_err(|_| "配置目录不可用")?
-        .join("postgis-sources.json");
+        .join(filename);
     if !path.exists() {
         return Ok(vec![]);
     }
-    if std::fs::metadata(&path)
-        .map_err(|_| "数据源配置不可读")?
-        .len()
-        > 256 * 1024
-    {
+    if std::fs::metadata(&path).map_err(|_| "数据源配置不可读")?.len() > 256 * 1024 {
         return Err("数据源配置过大".into());
     }
     let bytes = std::fs::read(path).map_err(|_| "数据源配置不可读")?;
@@ -90,139 +84,201 @@ pub fn load_database_sources(app: tauri::AppHandle) -> Result<Vec<DatabaseSource
     Ok(sources)
 }
 
-#[derive(Clone, Serialize)]
+#[tauri::command]
+pub fn save_database_sources(
+    app: tauri::AppHandle,
+    sources: Vec<DatabaseSource>,
+) -> Result<(), String> {
+    save_sources(&app, POSTGIS_SOURCES_FILE, &sources)
+}
+
+#[tauri::command]
+pub fn load_database_sources(app: tauri::AppHandle) -> Result<Vec<DatabaseSource>, String> {
+    load_sources(&app, POSTGIS_SOURCES_FILE)
+}
+
+#[derive(Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct GeometryColumn {
-    name: String,
-    srid: i32,
+    pub(crate) name: String,
+    pub(crate) srid: i32,
     #[serde(rename = "type")]
-    kind: String,
+    pub(crate) kind: String,
 }
-#[derive(Clone, Serialize)]
+
+#[derive(Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DatabaseTable {
-    schema: String,
-    table: String,
-    columns: Vec<Column>,
-    key_columns: Vec<String>,
-    geometry_columns: Vec<GeometryColumn>,
+    pub(crate) schema: String,
+    pub(crate) table: String,
+    pub(crate) columns: Vec<Column>,
+    pub(crate) key_columns: Vec<String>,
+    pub(crate) geometry_columns: Vec<GeometryColumn>,
 }
+
 #[derive(Serialize)]
 pub struct Catalog {
-    schemas: Vec<String>,
-    tables: Vec<DatabaseTable>,
+    pub(crate) schemas: Vec<String>,
+    pub(crate) tables: Vec<DatabaseTable>,
 }
+
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Preview {
+    pub(crate) columns: Vec<Column>,
+    pub(crate) rows: Vec<Vec<Option<String>>>,
+    pub(crate) truncated: bool,
+}
+
+pub(crate) async fn finish_timed<T, R>(
+    registry: &ConnectionRegistry<T>,
+    connection_id: &str,
+    mut connection: OwnedMutexGuard<Option<T>>,
+    result: Result<Result<R, String>, tokio::time::error::Elapsed>,
+    timeout_error: &str,
+) -> Result<R, String> {
+    match result {
+        Ok(inner) => inner,
+        Err(_) => {
+            connection.take();
+            drop(connection);
+            registry.remove(connection_id).await;
+            Err(timeout_error.into())
+        }
+    }
+}
+
+pub(crate) fn finalize_preview(
     columns: Vec<Column>,
     rows: Vec<Vec<Option<String>>>,
     truncated: bool,
+    oversize_error: &str,
+) -> Result<Preview, String> {
+    let preview = Preview { columns, rows, truncated };
+    bounded_json_size(&preview, 1024 * 1024).map_err(|_| oversize_error.to_string())?;
+    Ok(preview)
+}
+
+pub(crate) fn target_params<'a>(
+    target: &'a Option<(&'a str, &'a str)>,
+) -> Vec<&'a (dyn tokio_postgres::types::ToSql + Sync)> {
+    match target {
+        Some((s, t)) => vec![s, t],
+        None => vec![],
+    }
+}
+
+pub(crate) async fn query_pg_primary_keys(
+    client: &Client,
+    target: Option<(&str, &str)>,
+    err_msg: &str,
+) -> Result<Vec<(String, String, String)>, String> {
+    let params = target_params(&target);
+    let sql = scoped_metadata_sql(
+        "SELECT n.nspname,c.relname,a.attname FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid=i.indrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace JOIN LATERAL unnest(i.indkey) WITH ORDINALITY k(attnum,pos) ON true JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attnum=k.attnum WHERE i.indisprimary AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'",
+        "n.nspname",
+        "c.relname",
+        target.is_some(),
+        " ORDER BY n.nspname,c.relname,k.pos",
+    );
+    let keys = client.query(&sql, &params).await.map_err(|_| err_msg.to_string())?;
+    if keys.len() > 100000 {
+        return Err("主键目录超过浏览上限".into());
+    }
+    Ok(keys.into_iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect())
+}
+
+pub(crate) async fn query_postgis_geometry_columns(
+    client: &Client,
+    target: Option<(&str, &str)>,
+    require_extension: bool,
+    ext_err: &str,
+    geom_err: &str,
+) -> Result<Vec<(String, String, String, i32, String)>, String> {
+    let ext = client
+        .query_opt("SELECT n.nspname FROM pg_catalog.pg_extension e JOIN pg_catalog.pg_namespace n ON n.oid=e.extnamespace WHERE e.extname='postgis'", &[])
+        .await
+        .map_err(|_| ext_err.to_string())?;
+    let Some(row) = ext else {
+        return if require_extension { Err(ext_err.into()) } else { Ok(vec![]) };
+    };
+    let namespace: String = row.get(0);
+    let params = target_params(&target);
+    let sql = super::postgis::geometry_columns_sql(&namespace, target.is_some())?;
+    let rows = client.query(&sql, &params).await.map_err(|_| geom_err.to_string())?;
+    if rows.len() > 100000 {
+        return Err("目录过大，请使用权限限制需要浏览的表".into());
+    }
+    Ok(rows.into_iter().map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4))).collect())
 }
 
 // 目录依据 PostgreSQL 元数据和 SELECT 权限，避免将普通表误判为可加载的空间图层。
-async fn catalog(client: &Client) -> Result<Catalog, String> {
-    catalog_for_table(client, None).await
-}
 async fn catalog_for_table(client: &Client, target: Option<(&str, &str)>) -> Result<Catalog, String> {
-    let (schema, table) = target.unwrap_or(("", ""));
-    let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = if target.is_some() { vec![&schema, &table] } else { vec![] };
+    let params = target_params(&target);
     let schemas = if target.is_none() {
-        let schema_rows = client.query("SELECT nspname FROM pg_catalog.pg_namespace WHERE nspname !~ '^pg_' AND nspname <> 'information_schema' AND has_schema_privilege(oid,'USAGE') ORDER BY nspname LIMIT 10001", &[]).await.map_err(|_| "读取 Schema 失败")?;
-        if schema_rows.len() > 10000 {
+        let rows = client
+            .query("SELECT nspname FROM pg_catalog.pg_namespace WHERE nspname !~ '^pg_' AND nspname <> 'information_schema' AND has_schema_privilege(oid,'USAGE') ORDER BY nspname LIMIT 10001", &[])
+            .await
+            .map_err(|_| "读取 Schema 失败")?;
+        if rows.len() > 10000 {
             return Err("Schema 数量超过浏览上限".into());
         }
-        schema_rows.into_iter().map(|r| r.get(0)).collect()
-    } else { vec![] };
-    let sql = super::scoped_metadata_sql("SELECT n.nspname,c.relname,a.attname,pg_catalog.format_type(a.atttypid,a.atttypmod),NOT a.attnotnull,(a.attidentity <> '' OR a.attgenerated <> ''),a.atthasdef,t.typname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped LEFT JOIN pg_catalog.pg_type t ON t.oid=a.atttypid WHERE c.relkind IN ('r','p','v','m','f') AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' AND has_schema_privilege(n.oid,'USAGE') AND has_table_privilege(c.oid,'SELECT')", "n.nspname", "c.relname", target.is_some(), " ORDER BY n.nspname,c.relname,a.attnum");
+        rows.into_iter().map(|r| r.get(0)).collect()
+    } else {
+        vec![]
+    };
+    let sql = scoped_metadata_sql(
+        "SELECT n.nspname,c.relname,a.attname,pg_catalog.format_type(a.atttypid,a.atttypmod),NOT a.attnotnull,(a.attidentity <> '' OR a.attgenerated <> ''),a.atthasdef,t.typname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped LEFT JOIN pg_catalog.pg_type t ON t.oid=a.atttypid WHERE c.relkind IN ('r','p','v','m','f') AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' AND has_schema_privilege(n.oid,'USAGE') AND has_table_privilege(c.oid,'SELECT')",
+        "n.nspname",
+        "c.relname",
+        target.is_some(),
+        " ORDER BY n.nspname,c.relname,a.attnum",
+    );
     let rows = client.query(&sql, &params).await.map_err(|_| "读取表目录失败")?;
     if rows.len() > 100000 {
         return Err("目录过大，请使用权限限制需要浏览的表".into());
     }
     let mut tables = BTreeMap::<(String, String), DatabaseTable>::new();
     for row in rows {
-        let schema: String = row.get(0);
-        let table: String = row.get(1);
-        let entry = tables
-            .entry((schema.clone(), table.clone()))
-            .or_insert_with(|| DatabaseTable {
-                schema,
-                table,
-                columns: vec![],
-                key_columns: vec![],
-                geometry_columns: vec![],
-            });
+        let (schema, table): (String, String) = (row.get(0), row.get(1));
+        let entry = tables.entry((schema.clone(), table.clone())).or_insert_with(|| DatabaseTable {
+            schema, table, columns: vec![], key_columns: vec![], geometry_columns: vec![],
+        });
         if let Some(name) = row.get::<_, Option<String>>(2) {
             if row.get::<_, Option<String>>(7).as_deref() == Some("geometry") {
-                entry.geometry_columns.push(GeometryColumn {
-                    name: name.clone(),
-                    srid: 0,
-                    kind: "Geometry".into(),
-                });
+                entry.geometry_columns.push(GeometryColumn { name: name.clone(), srid: 0, kind: "Geometry".into() });
             }
             entry.columns.push(Column {
-                name,
-                data_type: row.get(3),
-                nullable: row.get(4),
-                generated: row.get(5),
-                has_default: row.get(6),
+                name, data_type: row.get(3), nullable: row.get(4), generated: row.get(5), has_default: row.get(6),
             });
         }
     }
-    let sql = super::scoped_metadata_sql("SELECT n.nspname,c.relname,a.attname FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid=i.indrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace JOIN LATERAL unnest(i.indkey) WITH ORDINALITY k(attnum,pos) ON true JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attnum=k.attnum WHERE i.indisprimary AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'", "n.nspname", "c.relname", target.is_some(), " ORDER BY n.nspname,c.relname,k.pos");
-    let keys = client.query(&sql, &params).await.map_err(|_| "读取主键失败")?;
-    if keys.len() > 100000 {
-        return Err("主键目录超过浏览上限".into());
-    }
-    for row in keys {
-        if let Some(table) = tables.get_mut(&(row.get(0), row.get(1))) {
-            table.key_columns.push(row.get(2));
+    for (s, t, col) in query_pg_primary_keys(client, target, "读取主键失败").await? {
+        if let Some(table) = tables.get_mut(&(s, t)) {
+            table.key_columns.push(col);
         }
     }
-    let extension = client.query_opt("SELECT n.nspname FROM pg_catalog.pg_extension e JOIN pg_catalog.pg_namespace n ON n.oid=e.extnamespace WHERE e.extname='postgis'", &[]).await.map_err(|_| "读取 PostGIS 元数据失败")?;
-    if let Some(row) = extension {
-        let namespace: String = row.get(0);
-        let sql = super::scoped_metadata_sql(&format!("SELECT f_table_schema,f_table_name,f_geometry_column,srid,type FROM {}.geometry_columns WHERE true", ident(&namespace)?), "f_table_schema", "f_table_name", target.is_some(), "");
-        let geometries = client
-            .query(&sql, &params)
-            .await
-            .map_err(|_| "读取 PostGIS 几何字段失败")?;
-        if geometries.len() > 100000 { return Err("目录过大，请使用权限限制需要浏览的表".into()); }
-        for row in geometries {
-            if let Some(table) = tables.get_mut(&(row.get(0), row.get(1))) {
-                let name: String = row.get(2);
-                if let Some(column) = table
-                    .geometry_columns
-                    .iter_mut()
-                    .find(|column| column.name == name)
-                {
-                    column.srid = row.get(3);
-                    column.kind = row.get(4);
-                }
-            }
+    for (s, t, name, srid, kind) in query_postgis_geometry_columns(
+        client, target, false, "读取 PostGIS 元数据失败", "读取 PostGIS 几何字段失败",
+    )
+    .await?
+    {
+        if let Some(col) = tables.get_mut(&(s, t)).and_then(|tb| tb.geometry_columns.iter_mut().find(|c| c.name == name)) {
+            col.srid = srid;
+            col.kind = kind;
         }
     }
-    Ok(Catalog {
-        schemas,
-        tables: tables.into_values().collect(),
-    })
+    Ok(Catalog { schemas, tables: tables.into_values().collect() })
 }
 
 #[tauri::command]
-pub async fn discover_database_tables(
-    state: State<'_, Backend>,
-    connection_id: String,
-) -> Result<Catalog, String> {
+pub async fn discover_database_tables(state: State<'_, Backend>, connection_id: String) -> Result<Catalog, String> {
     let mut connection = state.databases.acquire(&connection_id).await?;
-    let client = connection.as_mut().ok_or("连接已失效")?;
-    match tokio::time::timeout(Duration::from_secs(15), catalog(client)).await {
-        Ok(result) => result,
-        Err(_) => {
-            *connection = None;
-            drop(connection);
-            state.databases.remove(&connection_id).await;
-            Err("读取目录超时".into())
-        }
-    }
+    let result = {
+        let client = connection.as_mut().ok_or("连接已失效")?;
+        tokio::time::timeout(Duration::from_secs(15), catalog_for_table(client, None)).await
+    };
+    finish_timed(&state.databases, &connection_id, connection, result, "读取目录超时").await
 }
 
 fn preview_sql(table: &DatabaseTable, limit: i64) -> Result<String, String> {
@@ -242,66 +298,34 @@ fn preview_sql(table: &DatabaseTable, limit: i64) -> Result<String, String> {
         if !safe_scalar(&column.data_type) {
             return Ok(format!("CASE WHEN {quoted} IS NULL THEN NULL ELSE '[复杂字段，未读取]'::text END"));
         }
-        let size = if matches!(column.data_type.as_str(), "text" | "bytea" | "character varying" | "character") || column.data_type.starts_with("character varying(") || column.data_type.starts_with("character(") { format!("octet_length({quoted})") } else { format!("pg_column_size({quoted})") };
+        let size = if matches!(column.data_type.as_str(), "text" | "bytea" | "character varying" | "character")
+            || column.data_type.starts_with("character varying(")
+            || column.data_type.starts_with("character(")
+        {
+            format!("octet_length({quoted})")
+        } else {
+            format!("pg_column_size({quoted})")
+        };
         Ok(format!("CASE WHEN {quoted} IS NULL THEN NULL WHEN {size}>4096 THEN '[大字段，未读取]'::text ELSE left({quoted}::text,{CELL_CHARS}) END"))
     }).collect::<Result<Vec<String>, String>>()?;
-    let columns = if expressions.is_empty() {
-        "NULL::text".into()
-    } else {
-        expressions.join(",")
-    };
-    Ok(format!(
-        "SELECT {columns} FROM {}.{} LIMIT $1",
-        ident(&table.schema)?,
-        ident(&table.table)?
-    ))
+    let columns = if expressions.is_empty() { "NULL::text".into() } else { expressions.join(",") };
+    Ok(format!("SELECT {columns} FROM {}.{} LIMIT $1", ident(&table.schema)?, ident(&table.table)?))
 }
 
 fn safe_scalar(kind: &str) -> bool {
-    [
-        "text",
-        "bytea",
-        "boolean",
-        "smallint",
-        "integer",
-        "bigint",
-        "real",
-        "double precision",
-        "money",
-        "uuid",
-        "date",
-        "inet",
-        "cidr",
-        "macaddr",
-        "macaddr8",
-        "character",
-        "character varying",
-        "numeric",
-        "bit",
-        "bit varying",
+    matches!(
+        kind,
+        "text" | "bytea" | "boolean" | "smallint" | "integer" | "bigint" | "real" | "double precision"
+            | "money" | "uuid" | "date" | "inet" | "cidr" | "macaddr" | "macaddr8" | "character"
+            | "character varying" | "numeric" | "bit" | "bit varying"
+            | "timestamp without time zone" | "timestamp with time zone"
+            | "time without time zone" | "time with time zone" | "interval"
+    ) || [
+        "numeric(", "character(", "character varying(", "bit(", "bit varying(",
+        "timestamp(", "time(", "interval(", "interval ",
     ]
-    .contains(&kind)
-        || [
-            "timestamp without time zone",
-            "timestamp with time zone",
-            "time without time zone",
-            "time with time zone",
-            "interval",
-        ]
-        .contains(&kind)
-        || [
-            "numeric(",
-            "character(",
-            "character varying(",
-            "bit(",
-            "bit varying(",
-            "timestamp(",
-            "time(",
-            "interval(",
-            "interval ",
-        ]
-        .iter()
-        .any(|prefix| kind.starts_with(prefix))
+    .iter()
+    .any(|prefix| kind.starts_with(prefix))
 }
 
 #[tauri::command]
@@ -316,52 +340,33 @@ pub async fn preview_database_table(
         return Err("预览条数仅支持 10 或 20".into());
     }
     let mut connection = state.databases.acquire(&connection_id).await?;
-    let client = connection.as_mut().ok_or("连接已失效")?;
-    match tokio::time::timeout(Duration::from_secs(15), async {
-        let selected = catalog_for_table(client, Some((&schema, &table)))
-            .await?
-            .tables
-            .into_iter()
-            .find(|t| t.schema == schema && t.table == table)
-            .ok_or("表不存在或没有 SELECT 权限")?;
-        let sql = preview_sql(&selected, limit)?;
-        let take = limit + 1;
-        let result = client
-            .query(&sql, &[&take])
-            .await
-            .map_err(|_| "读取表预览失败，请检查权限或字段类型")?;
-        let truncated = result.len() > limit as usize;
-        let rows = result
-            .into_iter()
-            .take(limit as usize)
-            .map(|row| {
-                (0..selected.columns.len())
-                    .map(|index| {
-                        row.try_get::<_, Option<String>>(index)
-                            .map_err(|_| "预览字段转换失败".to_string())
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let preview = Preview {
-            columns: selected.columns,
-            rows,
-            truncated,
-        };
-        super::bounded_json_size(&preview, 1024 * 1024)
-            .map_err(|_| "预览结果超过 1 MiB，请选择更少的预览行".to_string())?;
-        Ok(preview)
-    })
-    .await
-    {
-        Ok(result) => result,
-        Err(_) => {
-            *connection = None;
-            drop(connection);
-            state.databases.remove(&connection_id).await;
-            Err("表预览超时".into())
-        }
-    }
+    let result = {
+        let client = connection.as_mut().ok_or("连接已失效")?;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let selected = catalog_for_table(client, Some((&schema, &table)))
+                .await?
+                .tables
+                .into_iter()
+                .find(|t| t.schema == schema && t.table == table)
+                .ok_or("表不存在或没有 SELECT 权限")?;
+            let sql = preview_sql(&selected, limit)?;
+            let take = limit + 1;
+            let result = client.query(&sql, &[&take]).await.map_err(|_| "读取表预览失败，请检查权限或字段类型")?;
+            let truncated = result.len() > limit as usize;
+            let rows = result
+                .into_iter()
+                .take(limit as usize)
+                .map(|row| {
+                    (0..selected.columns.len())
+                        .map(|i| row.try_get::<_, Option<String>>(i).map_err(|_| "预览字段转换失败".to_string()))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            finalize_preview(selected.columns, rows, truncated, "预览结果超过 1 MiB，请选择更少的预览行")
+        })
+        .await
+    };
+    finish_timed(&state.databases, &connection_id, connection, result, "表预览超时").await
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! 桌面与 MCP 共享的有界计算槽与 FIFO 排队调度。取消为协作式，库调用返回前不会释放槽位。
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
     sync::{
         atomic::{AtomicU8, Ordering},
@@ -14,16 +14,32 @@ struct Context {
     state: Arc<AtomicU8>,
     deadline: Instant,
 }
-thread_local! { static CURRENT: RefCell<Option<Context>> = const { RefCell::new(None) }; }
+thread_local! {
+    static CURRENT: RefCell<Option<Context>> = const { RefCell::new(None) };
+    static TICK: Cell<u32> = const { Cell::new(0) };
+}
 pub fn checkpoint() -> Result<(), String> {
-    CURRENT.with(|current| match current.borrow().as_ref() {
-        Some(c) if c.state.load(Ordering::Acquire) == 1 => {
-            Err("ANALYSIS_CANCELLED: 分析已取消".into())
+    CURRENT.with(|current| {
+        let current = current.borrow();
+        let Some(c) = current.as_ref() else {
+            return Ok(());
+        };
+        let state = c.state.load(Ordering::Relaxed);
+        if state == 2 {
+            return Ok(());
         }
-        Some(c) if c.state.load(Ordering::Acquire) == 0 && Instant::now() >= c.deadline => {
-            Err("ANALYSIS_TIMEOUT: 分析超过时间预算".into())
+        if state == 1 {
+            return Err("ANALYSIS_CANCELLED: 分析已取消".into());
         }
-        _ => Ok(()),
+        let tick = TICK.with(|t| {
+            let cur = t.get();
+            t.set(cur.wrapping_add(1));
+            cur
+        });
+        if (tick & 4095) == 0 && Instant::now() >= c.deadline {
+            return Err("ANALYSIS_TIMEOUT: 分析超过时间预算".into());
+        }
+        Ok(())
     })
 }
 /// 原子提交边界：调用者完成所有可失败校验后，在最终状态锁内调用。
@@ -244,15 +260,21 @@ impl AnalysisRuntime {
 }
 impl JobGuard {
     pub fn run<T>(self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-        struct Restore(Option<Context>);
+        struct Restore(Option<Context>, u32);
         impl Drop for Restore {
             fn drop(&mut self) {
                 CURRENT.with(|c| *c.borrow_mut() = self.0.take());
+                TICK.with(|t| t.set(self.1));
             }
         }
-        let _restore = Restore(CURRENT.with(|c| c.replace(Some(self.context.clone()))));
+        let prev_tick = TICK.with(|t| t.replace(0));
+        let _restore = Restore(
+            CURRENT.with(|c| c.replace(Some(self.context.clone()))),
+            prev_tick,
+        );
         checkpoint()?;
         let result = f()?;
+        TICK.with(|t| t.set(0));
         checkpoint()?;
         Ok(result)
     }

@@ -1,6 +1,6 @@
 import { explainAnalysisResult, analysisLayerNotes, restoreAnalysisSourceIds } from "../analysisResult";
 import { useLocale } from "../i18n";
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Download,
   FolderOpen,
@@ -39,13 +39,17 @@ import type {
 import { defaultBasemaps } from "../basemaps";
 import { getAnalysisToolMeta } from "../analysisToolMeta";
 import {
-  importGeoJSON,
   makeLayer,
   type DocumentLayer,
   type ImportOptions,
   type InputFile,
 } from "../domain/core";
-import { errorText, stringify } from "../components/AppPrimitives";
+import {
+  Modal,
+  errorText,
+  normalizeGeoFeatures,
+  stringify,
+} from "../components/AppPrimitives";
 import { useAttributeSearch } from "../useAttributeSearch";
 import { cancelParsing, parseInWorker } from "../workers";
 import { runAnalysis, cancelAnalysis, exportShapefile } from "./analysis";
@@ -54,55 +58,6 @@ import { downloadFile, readBrowserFiles, textExport } from "./files";
 const message = errorText;
 const nameOf = (layer: DocumentLayer) => layer.displayName || layer.name;
 const cell = stringify;
-
-function Modal({
-  title,
-  onClose,
-  children,
-}: {
-  title: string;
-  onClose: () => void;
-  children: ReactNode;
-}) {
-  const { locale, setLocale, t } = useLocale();
-  const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
-    const dialog = ref.current!;
-    const previous = document.activeElement as HTMLElement | null;
-    dialog.showModal();
-    return () => {
-      dialog.close();
-      previous?.focus();
-    };
-  }, []);
-  return (
-    <dialog
-      ref={ref}
-      className="modal web-modal"
-      aria-label={title}
-      onCancel={(event) => {
-        event.preventDefault();
-        onClose();
-      }}
-    >
-      <header>
-        <h2>{title}</h2>
-        <select
-          aria-label={t("语言")}
-          value={locale}
-          onChange={(event) => setLocale(event.target.value as typeof locale)}
-        >
-          <option value="zh-CN">中文</option>
-          <option value="en">English</option>
-        </select>
-        <button aria-label={t(`关闭${title}`)} onClick={onClose}>
-          <X size={16} />
-        </button>
-      </header>
-      {children}
-    </dialog>
-  );
-}
 
 export default function WebApp() {
   const { locale, setLocale, t } = useLocale();
@@ -352,7 +307,8 @@ export default function WebApp() {
         result.type === "FeatureCollection" &&
         Array.isArray(result.features)
       ) {
-        const output = importGeoJSON(JSON.stringify(restoreAnalysisSourceIds(request.operation, result, features)));
+        const restored = restoreAnalysisSourceIds(request.operation, result, features);
+        const output = normalizeGeoFeatures(restored.features);
         const layer = makeLayer(
           /\.geojson$/i.test(name) ? name : `${name}.geojson`,
           output,
@@ -433,6 +389,16 @@ export default function WebApp() {
     if (job.current) await cancelAnalysis(job.current);
     else cancelParsing();
   }
+  const modalLanguageSelect = (
+    <select
+      aria-label={t("语言")}
+      value={locale}
+      onChange={(event) => setLocale(event.target.value as typeof locale)}
+    >
+      <option value="zh-CN">中文</option>
+      <option value="en">English</option>
+    </select>
+  );
   return (
     <div
       className="web-app"
@@ -864,15 +830,39 @@ export default function WebApp() {
           <CommandPalette commands={uiCommands} onClose={() => setCommandOpen(false)} />
         </Suspense>
       )}
-      {gdbOpen && <Modal title={t("导入 GDB")} onClose={() => { gdbAdapter.dispose(); setGdbOpen(false); }}>
-        <Suspense fallback={null}>
-          <GdbPanel adapter={gdbAdapter} onBusy={value => { locked.current = value; setBusy(value); }}
-            onClose={() => { gdbAdapter.dispose(); setGdbOpen(false); }} onImport={layer => {
-              gdbAdapter.dispose(); addLayers([layer]); setGdbOpen(false);
-              setStatus("已添加 GDB 只读图层；下载和分析仅包含已加载数据。");
-            }} />
-        </Suspense>
-      </Modal>}
+      {gdbOpen && (
+        <Modal
+          title={t("导入 GDB")}
+          className="web-modal"
+          showError={false}
+          closeLabel={t(`关闭${t("导入 GDB")}`)}
+          headerExtra={modalLanguageSelect}
+          onClose={() => {
+            gdbAdapter.dispose();
+            setGdbOpen(false);
+          }}
+        >
+          <Suspense fallback={null}>
+            <GdbPanel
+              adapter={gdbAdapter}
+              onBusy={(value) => {
+                locked.current = value;
+                setBusy(value);
+              }}
+              onClose={() => {
+                gdbAdapter.dispose();
+                setGdbOpen(false);
+              }}
+              onImport={(layer) => {
+                gdbAdapter.dispose();
+                addLayers([layer]);
+                setGdbOpen(false);
+                setStatus("已添加 GDB 只读图层；下载和分析仅包含已加载数据。");
+              }}
+            />
+          </Suspense>
+        </Modal>
+      )}
       <footer className="web-status" role="status">
         <span>{t(status)}</span>
         {cancellable && (
@@ -893,6 +883,10 @@ export default function WebApp() {
       {!!pendingFiles.length && (
         <Modal
           title={t("导入文件")}
+          className="web-modal"
+          showError={false}
+          closeLabel={t(`关闭${t("导入文件")}`)}
+          headerExtra={modalLanguageSelect}
           onClose={() => {
             if (!busy) {
               setPendingFiles([]);
@@ -924,6 +918,10 @@ export default function WebApp() {
       {exporting && (
         <Modal
           title={t("下载图层")}
+          className="web-modal"
+          showError={false}
+          closeLabel={t(`关闭${t("下载图层")}`)}
+          headerExtra={modalLanguageSelect}
           onClose={() => {
             if (!busy) setExportId(undefined);
           }}
@@ -1011,7 +1009,14 @@ export default function WebApp() {
         </Modal>
       )}
       {removing && (
-        <Modal title={t("移除图层")} onClose={() => setRemoveId(undefined)}>
+        <Modal
+          title={t("移除图层")}
+          className="web-modal"
+          showError={false}
+          closeLabel={t(`关闭${t("移除图层")}`)}
+          headerExtra={modalLanguageSelect}
+          onClose={() => setRemoveId(undefined)}
+        >
           <p>
             {t(`移除“${nameOf(removing)}”？`)}{" "}
             {removing.dirty

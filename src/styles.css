@@ -92,6 +92,8 @@
 }
 * {
   box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: var(--control-border) transparent;
 }
 [hidden] {
   display: none !important;
@@ -118,9 +120,6 @@ button {
   border-radius: var(--control-radius);
   cursor: pointer;
   white-space: nowrap;
-  transition:
-    background-color 120ms ease,
-    border-color 120ms ease;
 }
 button:hover:not(:disabled) {
   background: var(--hover);
@@ -135,13 +134,10 @@ input:focus-visible,
 select:focus-visible,
 textarea:focus-visible,
 summary:focus-visible,
+a:focus-visible,
+[tabindex="0"]:focus-visible,
 [role="separator"]:focus-visible,
 [role="treeitem"]:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-a:focus-visible,
-[tabindex="0"]:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
@@ -175,8 +171,13 @@ select {
 input[type="checkbox"] {
   width: 14px;
   height: 14px;
+  margin: 0;
+  cursor: pointer;
   accent-color: var(--accent);
   flex-shrink: 0;
+}
+input[type="checkbox"]:disabled {
+  cursor: not-allowed;
 }
 input[type="color"] {
   padding: 3px;
@@ -287,6 +288,7 @@ hr {
   gap: 2px;
 }
 .map-toolbar {
+  --icon-size: var(--icon-size-tool);
   position: absolute;
   top: 12px;
   left: 12px;
@@ -319,6 +321,9 @@ hr {
 .map-toolbar .editing-tools {
   border-top: 1px solid var(--border);
   padding-top: 4px;
+}
+.map-toolbar .editing-tools {
+  --icon-size: var(--icon-size-base);
 }
 .editing-tools {
   color: var(--accent);
@@ -365,11 +370,6 @@ hr {
   background: #c42b1c;
   color: #fff;
 }
-@media (prefers-reduced-motion: reduce) {
-  .window-controls .icon-button {
-    transition: none;
-  }
-}
 details {
   margin: 18px 0;
   border-top: 1px solid var(--border);
@@ -401,7 +401,9 @@ details button {
   font-weight: var(--font-weight-normal);
   border-radius: var(--control-radius);
 }
-.header-menu > summary::-webkit-details-marker {
+.header-menu > summary::-webkit-details-marker,
+.settings-disclosure > summary::-webkit-details-marker,
+.mcp-tool-item > summary::-webkit-details-marker {
   display: none;
 }
 .header-menu > summary:hover,
@@ -631,6 +633,7 @@ details button {
   border-bottom: 1px solid var(--border);
 }
 .search-field {
+  --icon-size: var(--icon-size-sm);
   display: flex;
   align-items: center;
   border: 1px solid var(--control-border);
@@ -708,6 +711,7 @@ th .menu-items {
   overflow-wrap: anywhere;
 }
 .field-add {
+  --icon-size: var(--icon-size-sm);
   height: 22px;
   padding: 0 3px;
 }
@@ -1118,25 +1122,12 @@ dd {
   align-items: center;
   gap: 12px;
 }
-.export-fields input,
-.export-fields select {
-  width: 100%;
-  min-width: 0;
-}
 .export-limits > summary {
   font-size: var(--font-size-sm);
   color: var(--muted);
 }
 .export-limits > p {
   margin-top: 8px;
-}
-@media (max-width: 440px) {
-  .export-source,
-  .export-fields > label,
-  .export-readonly {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 6px;
-  }
 }
 .dialog-summary {
   min-width: 0;
@@ -1161,9 +1152,6 @@ dd {
   margin: 0;
   overflow-wrap: anywhere;
 }
-select[aria-invalid="true"] {
-  border-color: var(--danger);
-}
 .import-file-list {
   display: grid;
   gap: 12px;
@@ -1180,11 +1168,6 @@ select[aria-invalid="true"] {
 @media (max-width: 600px) {
   .dialog-summary {
     padding: 20px 0 0;
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .spin {
-    animation: none;
   }
 }
 @media (max-width: 1100px) {
@@ -1255,6 +1238,7 @@ select[aria-invalid="true"] {
   max-width: 820px;
 }
 .mcp-panel pre {
+  margin: 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   padding: 12px;
@@ -1340,16 +1324,6 @@ select[aria-invalid="true"] {
   display: grid;
   grid-template-columns: 110px minmax(0, 1fr);
   gap: 12px 20px;
-}
-.settings-page .summary-list dt {
-  color: var(--muted);
-}
-.settings-page .summary-list dd {
-  margin: 0;
-  overflow-wrap: anywhere;
-}
-.settings-page .mcp-panel {
-  max-width: 820px;
 }
 @media (max-width: 1050px) {
   .settings-page-body {
@@ -1462,6 +1436,9 @@ select option:disabled {
     background: var(--selected);
     color: var(--accent);
   }
+  select option:checked:disabled {
+    color: var(--disabled-text);
+  }
   select option::checkmark {
     color: var(--accent);
   }
@@ -1495,13 +1472,6 @@ textarea[readonly] {
 input[type="range"] {
   accent-color: var(--accent);
 }
-input[type="checkbox"] {
-  margin: 0;
-  cursor: pointer;
-}
-input[type="checkbox"]:disabled {
-  cursor: not-allowed;
-}
 input::placeholder,
 textarea::placeholder {
   color: var(--muted);
@@ -1523,16 +1493,6 @@ button:not(:disabled):active {
   width: var(--icon-size, var(--icon-size-base));
   height: var(--icon-size, var(--icon-size-base));
   flex-shrink: 0;
-}
-.map-toolbar {
-  --icon-size: var(--icon-size-tool);
-}
-.map-toolbar .editing-tools {
-  --icon-size: var(--icon-size-base);
-}
-.search-field,
-.field-add {
-  --icon-size: var(--icon-size-sm);
 }
 pre,
 code {
@@ -1557,9 +1517,6 @@ textarea {
 }
 .menu-items > button:hover:disabled {
   background: transparent;
-}
-.mcp-panel pre {
-  margin: 0;
 }
 .mcp-panel > [role="alert"] {
   color: var(--danger);
@@ -1586,9 +1543,6 @@ textarea {
 }
 .mcp-address {
   margin: 0;
-}
-.mcp-address dd {
-  overflow-wrap: anywhere;
 }
 .mcp-token-row {
   display: flex;
@@ -1729,9 +1683,6 @@ textarea {
   font-size: var(--font-size-base);
   list-style: none;
 }
-.settings-disclosure > summary::-webkit-details-marker {
-  display: none;
-}
 .settings-disclosure > summary > svg {
   flex-shrink: 0;
   color: var(--muted);
@@ -1753,30 +1704,10 @@ textarea {
 .settings-disclosure-content .form-note {
   margin: 0;
 }
-* {
-  scrollbar-width: thin;
-  scrollbar-color: var(--control-border) transparent;
-}
-@media (prefers-reduced-motion: reduce) {
-  button,
-  summary,
-  select,
-  input,
-  textarea,
-  select::picker-icon {
-    transition: none;
-  }
-}
-
 .modal-actions button:disabled {
   color: var(--disabled-text);
   background: var(--surface);
   border-color: var(--border);
-}
-@supports (appearance: base-select) {
-  select option:checked:disabled {
-    color: var(--disabled-text);
-  }
 }
 
 .layer-panel-resizer {
@@ -1870,9 +1801,6 @@ textarea {
   margin: 0;
   padding: 10px 12px;
   list-style: none;
-}
-.mcp-tool-item > summary::-webkit-details-marker {
-  display: none;
 }
 .mcp-tool-item > summary svg {
   margin-left: auto;
@@ -1971,10 +1899,7 @@ textarea {
   margin-left: 100px;
 }
 .import-fields .checkbox-label input {
-  width: 14px;
-  height: 14px;
   margin: 3px 0 0;
-  flex-shrink: 0;
 }
 .import-copy-note {
   display: block;
@@ -1991,11 +1916,6 @@ textarea {
   font-weight: var(--font-weight-medium);
   margin-bottom: 12px;
 }
-@media (max-width: 440px) {
-  .import-fields .checkbox-label {
-    margin-left: 0;
-  }
-}
 
 /* 设置类弹窗共用紧凑单栏与字段对齐。 */
 .modal:has(.form-grid),
@@ -2009,7 +1929,8 @@ textarea {
   gap: 16px;
   min-width: 0;
 }
-.modal .form-grid > label {
+.modal .form-grid > label,
+.modal .form-grid .two-columns > label {
   display: grid;
   grid-template-columns: 88px minmax(0, 1fr);
   align-items: center;
@@ -2018,24 +1939,9 @@ textarea {
 .modal .form-grid .two-columns {
   display: contents;
 }
-.modal .form-grid .two-columns > label {
-  display: grid;
-  grid-template-columns: 88px minmax(0, 1fr);
-  align-items: center;
-  gap: 12px;
-}
-.modal .form-grid input,
-.modal .form-grid select {
-  width: 100%;
-  min-width: 0;
-}
 .modal .form-grid .checkbox-label {
   display: flex;
   margin-left: 100px;
-}
-.modal .form-grid .checkbox-label input {
-  width: 14px;
-  flex-shrink: 0;
 }
 .modal .form-grid > .form-note {
   margin-left: 100px;
@@ -2047,23 +1953,21 @@ textarea {
 .layer-details > details {
   padding-top: 16px;
   margin-top: 16px;
-  border-top: 1px solid var(--border);
-}
-.layer-details > details > summary {
-  font-size: var(--font-size-sm);
-  font-weight: var(--font-weight-medium);
-  margin-bottom: 12px;
 }
 .layer-details > details > button {
   margin-top: 12px;
   margin-right: 8px;
 }
 @media (max-width: 440px) {
+  .export-source,
+  .export-fields > label,
+  .export-readonly,
   .modal .form-grid > label,
   .modal .form-grid .two-columns > label {
     grid-template-columns: minmax(0, 1fr);
     gap: 6px;
   }
+  .import-fields .checkbox-label,
   .modal .form-grid .checkbox-label,
   .modal .form-grid > .form-note {
     margin-left: 0;
@@ -2214,4 +2118,18 @@ textarea {
   background: var(--danger-fill);
   border-color: var(--danger);
   color: var(--danger);
+}
+@media (prefers-reduced-motion: reduce) {
+  .spin {
+    animation: none;
+  }
+  button,
+  summary,
+  select,
+  input,
+  textarea,
+  select::picker-icon,
+  .window-controls .icon-button {
+    transition: none;
+  }
 }

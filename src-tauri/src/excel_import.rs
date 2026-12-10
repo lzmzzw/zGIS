@@ -138,7 +138,7 @@ struct DetectedColumns {
     y_index: Option<usize>,
 }
 
-fn read_checked_excel_bytes(path: &Path) -> Result<Vec<u8>, String> {
+fn read_checked_excel_bytes(path: &Path) -> Result<(Vec<u8>, bool), String> {
     let canonical = fs::canonicalize(path).map_err(|_| "Excel 文件不存在或不可访问".to_string())?;
     if !canonical.is_file() {
         return Err("仅支持读取 Excel 文件，不支持目录".into());
@@ -185,56 +185,7 @@ fn read_checked_excel_bytes(path: &Path) -> Result<Vec<u8>, String> {
 
     let is_zip_container = matches!(ext.as_str(), "xlsx" | "ods" | "xlsm" | "xlsb")
         || bytes.starts_with(b"PK\x03\x04");
-    if is_zip_container {
-        validate_zip_budget(&bytes, MAX_ZIP_UNCOMPRESSED_BYTES)?;
-    }
-
-    Ok(bytes)
-}
-
-fn validate_zip_budget(bytes: &[u8], max_uncompressed: u64) -> Result<u64, String> {
-    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
-        .map_err(|_| "电子表格 ZIP 容器损坏或格式无效".to_string())?;
-    if archive.len() > MAX_ZIP_ENTRIES {
-        return Err(format!(
-            "电子表格 ZIP 条目数超过安全上限 ({MAX_ZIP_ENTRIES})"
-        ));
-    }
-
-    let mut declared_total = 0u64;
-    let mut actual_total = 0u64;
-    let mut buf = [0u8; 64 * 1024];
-    for index in 0..archive.len() {
-        crate::analysis_runtime::checkpoint()?;
-        let mut entry = archive
-            .by_index(index)
-            .map_err(|e| format!("读取电子表格 ZIP 条目失败：{e}"))?;
-        if entry.enclosed_name().is_none() {
-            return Err("电子表格 ZIP 包含越界路径，已拒绝读取".into());
-        }
-        declared_total = declared_total
-            .checked_add(entry.size())
-            .ok_or_else(|| "电子表格解压体积超过 200 MiB 安全上限".to_string())?;
-        if declared_total > max_uncompressed {
-            return Err("电子表格解压体积超过 200 MiB 安全上限".into());
-        }
-        loop {
-            crate::analysis_runtime::checkpoint()?;
-            let n = entry
-                .read(&mut buf)
-                .map_err(|e| format!("校验电子表格 ZIP 解压流失败：{e}"))?;
-            if n == 0 {
-                break;
-            }
-            actual_total = actual_total
-                .checked_add(n as u64)
-                .ok_or_else(|| "电子表格解压体积超过 200 MiB 安全上限".to_string())?;
-            if actual_total > max_uncompressed {
-                return Err("电子表格解压体积超过 200 MiB 安全上限".into());
-            }
-        }
-    }
-    Ok(actual_total)
+    Ok((bytes, is_zip_container))
 }
 
 type ExactIntMap = HashMap<(u32, u32), String>;
@@ -693,90 +644,139 @@ fn read_zip_entry_string(
     Ok(Some(text))
 }
 
-/// 在调用 `calamine::worksheet_range` 构造稠密矩阵之前，对 `.xlsx`/`.xlsm` 工作表 XML 执行维度预算预检，
-/// 并同步提取超过 IEEE-754 53-bit 安全整数边界的精确整数原文本，避免精度丢失与稀疏表 OOM。
-fn preflight_xlsx_archive(bytes: &[u8]) -> Result<HashMap<String, ExactIntMap>, String> {
-    let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(bytes)) else {
-        return Ok(HashMap::new());
-    };
+/// Single-pass ZIP bomb validation + `.xlsx`/`.xlsm` dimension preflight & >53-bit integer extraction.
+/// Opens and inflates each ZIP entry at most once (except rare custom worksheet targets outside `xl/worksheets/`).
+fn validate_and_preflight_zip(
+    bytes: &[u8],
+    max_uncompressed: u64,
+) -> Result<HashMap<String, ExactIntMap>, String> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
+        .map_err(|_| "电子表格 ZIP 容器损坏或格式无效".to_string())?;
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(format!(
+            "电子表格 ZIP 条目数超过安全上限 ({MAX_ZIP_ENTRIES})"
+        ));
+    }
 
+    let mut declared_total = 0u64;
+    let mut actual_total = 0u64;
+    let mut buf = [0u8; 64 * 1024];
     let mut lower_to_entry: HashMap<String, String> = HashMap::with_capacity(archive.len());
-    for i in 0..archive.len() {
-        if let Ok(entry) = archive.by_index(i) {
-            let name = entry.name().to_string();
-            let normalized = name.replace('\\', "/").trim_start_matches('/').to_ascii_lowercase();
-            lower_to_entry.insert(normalized, name);
+    let mut workbook_xml: Option<String> = None;
+    let mut rels_xml: Option<String> = None;
+    let mut scanned_worksheets: HashMap<String, ExactIntMap> = HashMap::new();
+
+    for index in 0..archive.len() {
+        crate::analysis_runtime::checkpoint()?;
+        let mut entry = archive
+            .by_index(index)
+            .map_err(|e| format!("读取电子表格 ZIP 条目失败：{e}"))?;
+        if entry.enclosed_name().is_none() {
+            return Err("电子表格 ZIP 包含越界路径，已拒绝读取".into());
         }
+        declared_total = declared_total
+            .checked_add(entry.size())
+            .ok_or_else(|| "电子表格解压体积超过 200 MiB 安全上限".to_string())?;
+        if declared_total > max_uncompressed {
+            return Err("电子表格解压体积超过 200 MiB 安全上限".into());
+        }
+
+        let raw_name = entry.name().to_string();
+        let normalized = raw_name
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .to_ascii_lowercase();
+        let is_wb = normalized == "xl/workbook.xml";
+        let is_rels = normalized == "xl/_rels/workbook.xml.rels";
+        let is_ws = normalized.starts_with("xl/worksheets/") && normalized.ends_with(".xml");
+        let capture = is_wb || is_rels || is_ws;
+        let mut captured = if capture {
+            Vec::with_capacity((entry.size() as usize).min(1024 * 1024))
+        } else {
+            Vec::new()
+        };
+
+        loop {
+            crate::analysis_runtime::checkpoint()?;
+            let n = entry
+                .read(&mut buf)
+                .map_err(|e| format!("校验电子表格 ZIP 解压流失败：{e}"))?;
+            if n == 0 {
+                break;
+            }
+            actual_total = actual_total
+                .checked_add(n as u64)
+                .ok_or_else(|| "电子表格解压体积超过 200 MiB 安全上限".to_string())?;
+            if actual_total > max_uncompressed {
+                return Err("电子表格解压体积超过 200 MiB 安全上限".into());
+            }
+            if capture {
+                captured.extend_from_slice(&buf[..n]);
+            }
+        }
+
+        if is_wb {
+            workbook_xml = Some(
+                String::from_utf8(captured)
+                    .map_err(|e| format!("读取电子表格 XML 内容失败：{e}"))?,
+            );
+        } else if is_rels {
+            rels_xml = Some(
+                String::from_utf8(captured)
+                    .map_err(|e| format!("读取电子表格 XML 内容失败：{e}"))?,
+            );
+        } else if is_ws {
+            let xml = String::from_utf8(captured)
+                .map_err(|e| format!("读取电子表格 XML 内容失败：{e}"))?;
+            let ints = scan_xlsx_worksheet_xml(&raw_name, &xml)?;
+            scanned_worksheets.insert(normalized.clone(), ints);
+        }
+        lower_to_entry.insert(normalized, raw_name);
     }
 
     let mut sheet_entries: Vec<(String, String)> = Vec::new();
-    if let (Some(wb_entry), Some(rels_entry)) = (
-        lower_to_entry.get("xl/workbook.xml").cloned(),
-        lower_to_entry.get("xl/_rels/workbook.xml.rels").cloned(),
-    ) {
+    if let (Some(wb_xml), Some(rels_xml)) = (workbook_xml.as_deref(), rels_xml.as_deref()) {
         let mut rel_targets: HashMap<String, String> = HashMap::new();
-        if let Some(rels_xml) = read_zip_entry_string(&mut archive, &rels_entry)? {
-            scan_xml_tags(&rels_xml, |kind, name, attrs, _, _| {
-                if matches!(kind, XmlTagKind::Open | XmlTagKind::Empty) && name == "Relationship" {
-                    if let (Some(id), Some(target)) =
-                        (xml_find_attr(attrs, "Id"), xml_find_attr(attrs, "Target"))
-                    {
-                        rel_targets.insert(id.to_string(), normalize_xlsx_target(target));
-                    }
+        scan_xml_tags(rels_xml, |kind, name, attrs, _, _| {
+            if matches!(kind, XmlTagKind::Open | XmlTagKind::Empty) && name == "Relationship" {
+                if let (Some(id), Some(target)) =
+                    (xml_find_attr(attrs, "Id"), xml_find_attr(attrs, "Target"))
+                {
+                    rel_targets.insert(id.to_string(), normalize_xlsx_target(target));
                 }
-                Ok(())
-            })?;
-        }
+            }
+            Ok(())
+        })?;
 
-        if let Some(wb_xml) = read_zip_entry_string(&mut archive, &wb_entry)? {
-            scan_xml_tags(&wb_xml, |kind, name, attrs, _, _| {
-                if matches!(kind, XmlTagKind::Open | XmlTagKind::Empty) && name == "sheet" {
-                    if let (Some(sheet_name), Some(rel_id)) =
-                        (xml_find_attr(attrs, "name"), xml_find_attr(attrs, "id"))
-                    {
-                        if let Some(target) = rel_targets.get(rel_id) {
-                            let key = target.to_ascii_lowercase();
-                            if let Some(actual_entry) = lower_to_entry.get(&key) {
-                                sheet_entries.push((xml_unescape(sheet_name), actual_entry.clone()));
-                            }
-                        }
+        scan_xml_tags(wb_xml, |kind, name, attrs, _, _| {
+            if matches!(kind, XmlTagKind::Open | XmlTagKind::Empty) && name == "sheet" {
+                if let (Some(sheet_name), Some(rel_id)) =
+                    (xml_find_attr(attrs, "name"), xml_find_attr(attrs, "id"))
+                {
+                    if let Some(target) = rel_targets.get(rel_id) {
+                        sheet_entries.push((xml_unescape(sheet_name), target.to_ascii_lowercase()));
                     }
                 }
-                Ok(())
-            })?;
-        }
+            }
+            Ok(())
+        })?;
     }
 
     let mut exact_large_ints: HashMap<String, ExactIntMap> = HashMap::new();
-    let mut scanned: HashSet<String> = HashSet::new();
-
-    for (sheet_name, entry_name) in sheet_entries {
-        crate::analysis_runtime::checkpoint()?;
-        if let Some(xml) = read_zip_entry_string(&mut archive, &entry_name)? {
-            let ints = scan_xlsx_worksheet_xml(&sheet_name, &xml)?;
+    for (sheet_name, target_lower) in sheet_entries {
+        if let Some(ints) = scanned_worksheets.get(&target_lower) {
             if !ints.is_empty() {
-                exact_large_ints.insert(sheet_name, ints);
+                exact_large_ints.insert(sheet_name, ints.clone());
             }
-        }
-        scanned.insert(entry_name);
-    }
-
-    // 兜底检查所有未被 workbook.xml 映射的工作表 XML，防止畸形清单绕过稀疏表预算拦截。
-    let mut extra_sheets: Vec<String> = lower_to_entry
-        .iter()
-        .filter(|(lower, actual)| {
-            lower.starts_with("xl/worksheets/")
-                && lower.ends_with(".xml")
-                && !scanned.contains(*actual)
-        })
-        .map(|(_, actual)| actual.clone())
-        .collect();
-    extra_sheets.sort();
-
-    for entry_name in extra_sheets {
-        crate::analysis_runtime::checkpoint()?;
-        if let Some(xml) = read_zip_entry_string(&mut archive, &entry_name)? {
-            let _ = scan_xlsx_worksheet_xml(&entry_name, &xml)?;
+        } else if let Some(actual_entry) = lower_to_entry.get(&target_lower) {
+            // Rare fallback for custom worksheet paths outside `xl/worksheets/`.
+            crate::analysis_runtime::checkpoint()?;
+            if let Some(xml) = read_zip_entry_string(&mut archive, actual_entry)? {
+                let ints = scan_xlsx_worksheet_xml(&sheet_name, &xml)?;
+                if !ints.is_empty() {
+                    exact_large_ints.insert(sheet_name, ints);
+                }
+            }
         }
     }
 
@@ -784,9 +784,9 @@ fn preflight_xlsx_archive(bytes: &[u8]) -> Result<HashMap<String, ExactIntMap>, 
 }
 
 fn open_workbook(path: &Path) -> Result<OpenedWorkbook, String> {
-    let bytes = read_checked_excel_bytes(path)?;
-    let exact_large_ints = if bytes.starts_with(b"PK\x03\x04") {
-        preflight_xlsx_archive(&bytes)?
+    let (bytes, is_zip_container) = read_checked_excel_bytes(path)?;
+    let exact_large_ints = if is_zip_container {
+        validate_and_preflight_zip(&bytes, MAX_ZIP_UNCOMPRESSED_BYTES)?
     } else {
         HashMap::new()
     };

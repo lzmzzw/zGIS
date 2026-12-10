@@ -1,5 +1,5 @@
 import { t as translate, useLocale } from "./i18n";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   ChevronDown,
@@ -11,8 +11,8 @@ import {
   RefreshCw,
   Table2,
   Trash2,
-  X,
 } from "lucide-react";
+import { Modal } from "./components/AppPrimitives";
 import {
   api,
   desktop,
@@ -38,86 +38,6 @@ const message = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
 const key = (t: DatabaseTable) => JSON.stringify([t.schema, t.table]);
 type Session = { connectionId: string; catalog: DatabaseCatalog };
-function ManagerDialog({
-  title,
-  children,
-  onClose,
-  busy,
-  returnFocus,
-}: {
-  title: string;
-  children: ReactNode;
-  onClose(): void;
-  busy: boolean;
-  returnFocus: HTMLElement | null;
-}) {
-  useLocale();
-  const ref = useRef<HTMLDialogElement>(null);
-  const initialFocusPending = useRef(true);
-  useEffect(() => {
-    initialFocusPending.current = true;
-    const element = ref.current;
-    element?.showModal();
-    return () => {
-      element?.close();
-      if (returnFocus?.isConnected) returnFocus.focus();
-    };
-  }, [returnFocus]);
-  useEffect(() => {
-    if (busy || !initialFocusPending.current) return;
-    const target =
-      ref.current?.querySelector<HTMLElement>("input:not(:disabled)") ??
-      ref.current?.querySelector<HTMLElement>("button:not(:disabled)");
-    if (target) {
-      target.focus();
-      initialFocusPending.current = false;
-    }
-  }, [busy]);
-  return (
-    <dialog
-      className="modal pg-dialog"
-      ref={ref}
-      aria-label={title}
-      aria-busy={busy}
-      onKeyDown={(event) => {
-        if (event.key !== "Tab") return;
-        const items = [
-          ...event.currentTarget.querySelectorAll<HTMLElement>(
-            "button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex='0']",
-          ),
-        ];
-        const first = items[0],
-          last = items.at(-1);
-        if (event.shiftKey && document.activeElement === first) {
-          event.preventDefault();
-          last?.focus();
-        } else if (!event.shiftKey && document.activeElement === last) {
-          event.preventDefault();
-          first?.focus();
-        }
-      }}
-      onCancel={(event) => {
-        event.preventDefault();
-        if (!busy) onClose();
-      }}
-    >
-      <header className="pg-line pg-spread">
-        <h2>{title}</h2>
-        <button
-          type="button"
-          className="icon-button"
-          aria-label={translate("关闭")}
-          title={translate("关闭")}
-          disabled={busy}
-          onClick={onClose}
-        >
-          <X />
-        </button>
-      </header>
-      {children}
-    </dialog>
-  );
-}
 
 export default function PostgisManager({
   open,
@@ -946,7 +866,12 @@ export default function PostgisManager({
         </section>
       </div>
       {dialog && (
-        <ManagerDialog
+        <Modal
+          className="pg-dialog"
+          headerClassName="pg-line pg-spread"
+          showError={false}
+          autoFocusInput
+          trapFocus
           returnFocus={dialogTrigger.current}
           title={
             dialog === "delete"
@@ -1124,7 +1049,7 @@ export default function PostgisManager({
               </div>
             </form>
           )}
-        </ManagerDialog>
+        </Modal>
       )}
     </section>
   );

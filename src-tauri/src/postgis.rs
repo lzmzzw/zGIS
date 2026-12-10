@@ -1,5 +1,9 @@
 use crate::{
-    append_database_feature, bounded_json_size, ident, io_error, table_sql, Backend,
+    append_database_feature, bounded_json_size, ident, io_error,
+    postgis_catalog::{
+        finish_timed, query_pg_primary_keys, query_postgis_geometry_columns, target_params,
+    },
+    table_sql, Backend,
 };
 use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
@@ -21,6 +25,22 @@ pub(crate) struct ConnectionConfig {
     pub(crate) ssl_mode: String,
 }
 
+async fn connect_with_tls<T>(
+    cfg: &tokio_postgres::Config,
+    tls: T,
+    err_msg: &str,
+) -> Result<Client, String>
+where
+    T: tokio_postgres::tls::MakeTlsConnect<tokio_postgres::Socket> + 'static,
+    T::Stream: Send,
+{
+    let (client, connection) = cfg.connect(tls).await.map_err(|_| err_msg.to_string())?;
+    tauri::async_runtime::spawn(async move {
+        let _ = connection.await;
+    });
+    Ok(client)
+}
+
 #[tauri::command]
 pub async fn connect_database(
     state: State<'_, Backend>,
@@ -34,33 +54,17 @@ pub async fn connect_database(
         .password(&config.password)
         .connect_timeout(Duration::from_secs(10));
     let client = tokio::time::timeout(Duration::from_secs(10), async {
-        Ok::<_, String>(match config.ssl_mode.as_str() {
-            "disable" => {
-                let (c, connection) = cfg
-                    .connect(NoTls)
-                    .await
-                    .map_err(|_| "数据库连接失败，请检查连接参数".to_string())?;
-                tauri::async_runtime::spawn(async move {
-                    let _ = connection.await;
-                });
-                c
-            }
+        match config.ssl_mode.as_str() {
+            "disable" => connect_with_tls(&cfg, NoTls, "数据库连接失败，请检查连接参数").await,
             "require" | "prefer" => {
                 cfg.ssl_mode(tokio_postgres::config::SslMode::Require);
                 let tls = postgres_native_tls::MakeTlsConnector::new(
                     native_tls::TlsConnector::new().map_err(io_error)?,
                 );
-                let (c, connection) = cfg
-                    .connect(tls)
-                    .await
-                    .map_err(|_| "TLS 数据库连接失败，请检查连接参数与受信证书".to_string())?;
-                tauri::async_runtime::spawn(async move {
-                    let _ = connection.await;
-                });
-                c
+                connect_with_tls(&cfg, tls, "TLS 数据库连接失败，请检查连接参数与受信证书").await
             }
-            _ => return Err("sslMode 必须为 disable、require 或 prefer".into()),
-        })
+            _ => Err("sslMode 必须为 disable、require 或 prefer".into()),
+        }
     })
     .await
     .map_err(|_| "数据库连接超时")??;
@@ -111,10 +115,6 @@ pub struct Layer {
     pub(crate) columns: Vec<Column>,
 }
 
-async fn discover(client: &Client) -> Result<Vec<Layer>, String> {
-    discover_scoped(client, None).await
-}
-
 pub(crate) fn scoped_metadata_sql(
     base: &str,
     schema_column: &str,
@@ -130,30 +130,16 @@ pub(crate) fn scoped_metadata_sql(
     format!("{base}{filter}{order} LIMIT 100001")
 }
 
-fn geometry_columns_sql(namespace: &str, targeted: bool) -> Result<String, String> {
+pub(crate) fn geometry_columns_sql(namespace: &str, targeted: bool) -> Result<String, String> {
     let base = format!(
-        "SELECT f_table_schema,f_table_name,f_geometry_column,srid FROM {}.geometry_columns WHERE true",
+        "SELECT f_table_schema,f_table_name,f_geometry_column,srid,type FROM {}.geometry_columns WHERE true",
         ident(namespace)?
     );
-    Ok(scoped_metadata_sql(
-        &base,
-        "f_table_schema",
-        "f_table_name",
-        targeted,
-        "",
-    ))
+    Ok(scoped_metadata_sql(&base, "f_table_schema", "f_table_name", targeted, ""))
 }
 
-async fn discover_scoped(
-    client: &Client,
-    target: Option<(&str, &str)>,
-) -> Result<Vec<Layer>, String> {
-    let (schema, table) = target.unwrap_or(("", ""));
-    let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = if target.is_some() {
-        vec![&schema, &table]
-    } else {
-        vec![]
-    };
+async fn discover_scoped(client: &Client, target: Option<(&str, &str)>) -> Result<Vec<Layer>, String> {
+    let params = target_params(&target);
     let sql = scoped_metadata_sql(
         "SELECT table_schema,table_name,column_name,data_type,is_nullable,(is_identity='YES' OR is_generated<>'NEVER'),(column_default IS NOT NULL) FROM information_schema.columns WHERE table_schema NOT IN ('pg_catalog','information_schema')",
         "table_schema",
@@ -167,74 +153,35 @@ async fn discover_scoped(
     }
     let mut tables: HashMap<(String, String), Vec<Column>> = HashMap::new();
     for r in rows {
-        tables
-            .entry((r.get(0), r.get(1)))
-            .or_default()
-            .push(Column {
-                name: r.get(2),
-                data_type: r.get(3),
-                nullable: r.get::<_, String>(4) == "YES",
-                generated: r.get(5),
-                has_default: r.get(6),
-            });
-    }
-    let sql = scoped_metadata_sql(
-        "SELECT tc.table_schema,tc.table_name,kcu.column_name FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name=kcu.constraint_name AND tc.table_schema=kcu.table_schema AND tc.table_name=kcu.table_name WHERE tc.constraint_type='PRIMARY KEY'",
-        "tc.table_schema",
-        "tc.table_name",
-        target.is_some(),
-        " ORDER BY kcu.ordinal_position",
-    );
-    let keys = client.query(&sql, &params).await.map_err(io_error)?;
-    if keys.len() > 100000 {
-        return Err("主键目录超过浏览上限".into());
+        tables.entry((r.get(0), r.get(1))).or_default().push(Column {
+            name: r.get(2),
+            data_type: r.get(3),
+            nullable: r.get::<_, String>(4) == "YES",
+            generated: r.get(5),
+            has_default: r.get(6),
+        });
     }
     let mut keymap: HashMap<(String, String), Vec<String>> = HashMap::new();
-    for r in keys {
-        keymap
-            .entry((r.get(0), r.get(1)))
-            .or_default()
-            .push(r.get(2));
+    for (s, t, col) in query_pg_primary_keys(client, target, "读取主键失败").await? {
+        keymap.entry((s, t)).or_default().push(col);
     }
-    let extension = client
-        .query_opt(
-            "SELECT n.nspname FROM pg_catalog.pg_extension e JOIN pg_catalog.pg_namespace n ON n.oid=e.extnamespace WHERE e.extname='postgis'",
-            &[],
-        )
-        .await
-        .map_err(|_| "PostGIS geometry_columns 不可读取，请确认扩展和权限".to_string())?;
-    let namespace: String = extension
-        .ok_or_else(|| "PostGIS geometry_columns 不可读取，请确认扩展和权限".to_string())?
-        .get(0);
-    let sql = geometry_columns_sql(&namespace, target.is_some())?;
-    let geom = client
-        .query(&sql, &params)
-        .await
-        .map_err(|_| "PostGIS geometry_columns 不可读取，请确认扩展和权限".to_string())?;
-    if geom.len() > 100000 {
-        return Err("目录过大，请使用权限限制需要浏览的表".into());
-    }
+    let postgis_err = "PostGIS geometry_columns 不可读取，请确认扩展和权限";
+    let geom = query_postgis_geometry_columns(client, target, true, postgis_err, postgis_err).await?;
     let mut out = Vec::new();
-    for r in geom {
-        let schema: String = r.get(0);
-        let table: String = r.get(1);
+    for (schema, table, geometry_column, srid, _) in geom {
+        let key = (schema.clone(), table.clone());
         out.push(Layer {
-            columns: tables
-                .get(&(schema.clone(), table.clone()))
-                .cloned()
-                .unwrap_or_default(),
-            key_columns: keymap
-                .get(&(schema.clone(), table.clone()))
-                .cloned()
-                .unwrap_or_default(),
+            columns: tables.get(&key).cloned().unwrap_or_default(),
+            key_columns: keymap.get(&key).cloned().unwrap_or_default(),
             schema,
             table,
-            geometry_column: r.get(2),
+            geometry_column,
             geometry_kind: "geometry".into(),
-            srid: r.get(3),
+            srid,
         });
     }
     for ((schema, table), columns) in tables {
+        let key_columns = keymap.get(&(schema.clone(), table.clone())).cloned().unwrap_or_default();
         for column in &columns {
             if ["text", "character varying", "character"].contains(&column.data_type.as_str()) {
                 out.push(Layer {
@@ -243,10 +190,7 @@ async fn discover_scoped(
                     geometry_column: column.name.clone(),
                     geometry_kind: "wkt".into(),
                     srid: 4326,
-                    key_columns: keymap
-                        .get(&(schema.clone(), table.clone()))
-                        .cloned()
-                        .unwrap_or_default(),
+                    key_columns: key_columns.clone(),
                     columns: columns.clone(),
                 });
             }
@@ -256,21 +200,13 @@ async fn discover_scoped(
 }
 
 #[tauri::command]
-pub async fn discover_layers(
-    state: State<'_, Backend>,
-    connection_id: String,
-) -> Result<Vec<Layer>, String> {
+pub async fn discover_layers(state: State<'_, Backend>, connection_id: String) -> Result<Vec<Layer>, String> {
     let mut connection = state.databases.acquire(&connection_id).await?;
-    let client = connection.as_mut().ok_or("连接已失效")?;
-    match tokio::time::timeout(Duration::from_secs(15), discover(client)).await {
-        Ok(result) => result,
-        Err(_) => {
-            connection.take();
-            drop(connection);
-            state.databases.remove(&connection_id).await;
-            Err("读取目录超时，连接已断开".into())
-        }
-    }
+    let result = {
+        let client = connection.as_mut().ok_or("连接已失效")?;
+        tokio::time::timeout(Duration::from_secs(15), discover_scoped(client, None)).await
+    };
+    finish_timed(&state.databases, &connection_id, connection, result, "读取目录超时，连接已断开").await
 }
 
 async fn validated(client: &Client, requested: &Layer) -> Result<Layer, String> {
@@ -353,104 +289,98 @@ pub async fn query_layer(
         return Err("加载条数必须为1至100000".into());
     }
     let mut connection = state.databases.acquire(&connection_id).await?;
-    let client = connection.as_mut().ok_or("连接已失效")?;
-    let result = tokio::time::timeout(Duration::from_secs(30), async {
-        let layer = validated(
-            client,
-            &Layer {
-                schema,
-                table,
-                geometry_column,
-                geometry_kind,
-                srid: srid.unwrap_or(4326),
-                key_columns: vec![],
-                columns: vec![],
-            },
-        )
-        .await?;
-        let count = limit;
-        let geom = geometry_expr(&layer)?;
-        let bbox = validate_bbox(bbox)?;
-        let filter = if bbox.is_some() && layer.geometry_kind == "geometry" {
-            if layer.srid == 0 {
-                format!(" WHERE ST_Transform(({geom}),4326) && ST_MakeEnvelope($2,$3,$4,$5,4326)")
+    let result = {
+        let client = connection.as_mut().ok_or("连接已失效")?;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let layer = validated(
+                client,
+                &Layer {
+                    schema,
+                    table,
+                    geometry_column,
+                    geometry_kind,
+                    srid: srid.unwrap_or(4326),
+                    key_columns: vec![],
+                    columns: vec![],
+                },
+            )
+            .await?;
+            let count = limit;
+            let geom = geometry_expr(&layer)?;
+            let bbox = validate_bbox(bbox)?;
+            let filter = if bbox.is_some() && layer.geometry_kind == "geometry" {
+                if layer.srid == 0 {
+                    format!(" WHERE ST_Transform(({geom}),4326) && ST_MakeEnvelope($2,$3,$4,$5,4326)")
+                } else {
+                    format!(
+                        " WHERE {geom} && ST_Transform(ST_MakeEnvelope($2,$3,$4,$5,4326),{})",
+                        layer.srid
+                    )
+                }
             } else {
-                format!(
-                    " WHERE {geom} && ST_Transform(ST_MakeEnvelope($2,$3,$4,$5,4326),{})",
-                    layer.srid
-                )
-            }
-        } else {
-            String::new()
-        };
-        let ordering = order_by(&layer)?;
-        let sql = format!(
-            "SELECT {}, ST_AsGeoJSON(ST_Transform(({geom}),4326))::jsonb FROM {}{filter}{ordering} LIMIT $1",
-            record_expr(&layer)?,
-            table_sql(&layer.schema, &layer.table)?
-        );
-        let take = count + 1;
-        let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&take];
-        if layer.geometry_kind == "geometry" {
-            if let Some(b) = &bbox {
-                for n in b {
-                    params.push(n);
+                String::new()
+            };
+            let ordering = order_by(&layer)?;
+            let sql = format!(
+                "SELECT {}, ST_AsGeoJSON(ST_Transform(({geom}),4326))::jsonb FROM {}{filter}{ordering} LIMIT $1",
+                record_expr(&layer)?,
+                table_sql(&layer.schema, &layer.table)?
+            );
+            let take = count + 1;
+            let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&take];
+            if layer.geometry_kind == "geometry" {
+                if let Some(b) = &bbox {
+                    for n in b {
+                        params.push(n);
+                    }
                 }
             }
-        }
-        let rows = client
-            .query_raw(&sql, params.iter().copied())
-            .await
-            .map_err(|_| "读取失败，请检查 WKT、SRID 和几何类型")?;
-        tokio::pin!(rows);
-        let mut features = Vec::new();
-        let mut truncated = false;
-        let mut bytes = bounded_json_size(
-            &json!({"features":[],"srid":effective_srid(&layer),"truncated":false}),
-            100 * 1024 * 1024,
-        )?;
-        while let Some(row) = rows.try_next().await.map_err(|_| "空间数据读取失败")? {
-            if features.len() >= count as usize {
-                truncated = true;
-                break;
+            let rows = client
+                .query_raw(&sql, params.iter().copied())
+                .await
+                .map_err(|_| "读取失败，请检查 WKT、SRID 和几何类型")?;
+            tokio::pin!(rows);
+            let mut features = Vec::new();
+            let mut truncated = false;
+            let mut bytes = bounded_json_size(
+                &json!({"features":[],"srid":effective_srid(&layer),"truncated":false}),
+                100 * 1024 * 1024,
+            )?;
+            while let Some(row) = rows.try_next().await.map_err(|_| "空间数据读取失败")? {
+                if features.len() >= count as usize {
+                    truncated = true;
+                    break;
+                }
+                let baseline: Value = row.try_get(0).map_err(|_| "属性数据读取失败")?;
+                let mut properties = baseline
+                    .as_object()
+                    .ok_or("属性记录必须为对象")?
+                    .clone();
+                properties.remove(&layer.geometry_column);
+                let key: serde_json::Map<String, Value> = layer
+                    .key_columns
+                    .iter()
+                    .map(|k| (k.clone(), baseline[k].clone()))
+                    .collect();
+                let id = if key.is_empty() {
+                    features.len().to_string()
+                } else {
+                    Value::Object(key.clone()).to_string()
+                };
+                let geometry: Option<Value> = row.try_get(1).map_err(|_| "几何数据读取失败")?;
+                let feature = json!({"id":id,"geometry":geometry,"properties":properties,"dbKey":key,"baseline":baseline});
+                append_database_feature(&mut features, feature, &mut bytes)?;
+                if features.len() % 256 == 0 {
+                    tokio::task::yield_now().await;
+                }
             }
-            let baseline: Value = row.try_get(0).map_err(|_| "属性数据读取失败")?;
-            let mut properties = baseline
-                .as_object()
-                .ok_or("属性记录必须为对象")?
-                .clone();
-            properties.remove(&layer.geometry_column);
-            let key: serde_json::Map<String, Value> = layer
-                .key_columns
-                .iter()
-                .map(|k| (k.clone(), baseline[k].clone()))
-                .collect();
-            let id = if key.is_empty() {
-                features.len().to_string()
-            } else {
-                Value::Object(key.clone()).to_string()
-            };
-            let geometry: Option<Value> = row.try_get(1).map_err(|_| "几何数据读取失败")?;
-            let feature = json!({"id":id,"geometry":geometry,"properties":properties,"dbKey":key,"baseline":baseline});
-            append_database_feature(&mut features, feature, &mut bytes)?;
-            if features.len() % 256 == 0 {
-                tokio::task::yield_now().await;
-            }
-        }
-        let mut result = json!({"srid":effective_srid(&layer),"truncated":truncated});
-        result["features"] = Value::Array(features);
-        Ok(result)
-    })
-    .await;
-    match result {
-        Ok(result) => result,
-        Err(_) => {
-            connection.take();
-            drop(connection);
-            state.databases.remove(&connection_id).await;
-            Err("空间加载超时，连接已断开".into())
-        }
-    }
+            let mut result = json!({"srid":effective_srid(&layer),"truncated":truncated});
+            result["features"] = Value::Array(features);
+            Ok(result)
+        })
+        .await
+    };
+    finish_timed(&state.databases, &connection_id, connection, result, "空间加载超时，连接已断开").await
 }
 
 #[derive(Deserialize)]
@@ -646,20 +576,22 @@ pub(crate) fn validate_bbox(bbox: Option<Vec<f64>>) -> Result<Option<Vec<f64>>, 
     Ok(bbox)
 }
 
-fn order_by(layer: &Layer) -> Result<String, String> {
-    if layer.key_columns.is_empty() {
+pub(crate) fn build_order_by(
+    key_columns: &[String],
+    quote: fn(&str) -> Result<String, String>,
+) -> Result<String, String> {
+    if key_columns.is_empty() {
         Ok(String::new())
     } else {
         Ok(format!(
             " ORDER BY {}",
-            layer
-                .key_columns
-                .iter()
-                .map(|k| ident(k))
-                .collect::<Result<Vec<_>, _>>()?
-                .join(",")
+            key_columns.iter().map(|k| quote(k)).collect::<Result<Vec<_>, _>>()?.join(",")
         ))
     }
+}
+
+fn order_by(layer: &Layer) -> Result<String, String> {
+    build_order_by(&layer.key_columns, ident)
 }
 
 /// 为常见标量主键生成可命中 B-tree 主键索引的等值条件；未知或自定义类型回退到文本比较。
@@ -735,6 +667,33 @@ pub(crate) fn validate_geometry(geometry: &Option<Value>) -> Result<(), String> 
     Ok(())
 }
 
+async fn lock_and_verify_baseline(
+    tx: &tokio_postgres::Transaction<'_>,
+    layer: &Layer,
+    target: &str,
+    where_clause: &str,
+    db_key: &Value,
+    baseline: &Value,
+    conflict_msg: &str,
+) -> Result<(), String> {
+    if layer
+        .key_columns
+        .iter()
+        .any(|k| db_key.get(k).is_none() || db_key[k].is_null())
+    {
+        return Err("变更缺少有效主键".into());
+    }
+    let sql = format!(
+        "SELECT {} FROM {target} WHERE {where_clause} FOR UPDATE",
+        record_expr(layer)?
+    );
+    let rows = tx.query(&sql, &[&db_key]).await.map_err(io_error)?;
+    if rows.len() != 1 || !baseline_matches(&rows[0].get::<_, Value>(0), baseline) {
+        return Err(conflict_msg.into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn commit_changes(
     state: State<'_, Backend>,
@@ -747,234 +706,214 @@ pub async fn commit_changes(
         return Err("单次提交最多 10000 条".into());
     }
     let mut connection = state.databases.acquire(&connection_id).await?;
-    let client = connection.as_mut().ok_or("连接已失效")?;
-    let result = tokio::time::timeout(Duration::from_secs(35), async {
-        let original_layer = validated(client, &layer).await?;
-        let schema_changes = schema_changes.unwrap_or_default();
-        let geometry_columns = if schema_changes.is_empty() {
-            vec![]
-        } else {
-            discover_scoped(client, Some((&original_layer.schema, &original_layer.table)))
-                .await?
-                .into_iter()
-                .filter(|other| other.geometry_kind == "geometry")
-                .map(|other| other.geometry_column)
-                .collect()
-        };
-        let (layer, schema_statements) =
-            schema_change_plan(&original_layer, &schema_changes, &geometry_columns)?;
-        let target = table_sql(&layer.schema, &layer.table)?;
-        let where_clause = key_where(&layer)?;
-        let tx = client.transaction().await.map_err(io_error)?;
-        tx.batch_execute("SET LOCAL statement_timeout='30s'; SET LOCAL lock_timeout='5s'")
-            .await
-            .map_err(io_error)?;
-        if !schema_changes.is_empty() {
-            tx.batch_execute(&format!("LOCK TABLE {target} IN ACCESS EXCLUSIVE MODE"))
+    let result = {
+        let client = connection.as_mut().ok_or("连接已失效")?;
+        tokio::time::timeout(Duration::from_secs(35), async {
+            let original_layer = validated(client, &layer).await?;
+            let schema_changes = schema_changes.unwrap_or_default();
+            let geometry_columns = if schema_changes.is_empty() {
+                vec![]
+            } else {
+                discover_scoped(client, Some((&original_layer.schema, &original_layer.table)))
+                    .await?
+                    .into_iter()
+                    .filter(|other| other.geometry_kind == "geometry")
+                    .map(|other| other.geometry_column)
+                    .collect()
+            };
+            let (layer, schema_statements) =
+                schema_change_plan(&original_layer, &schema_changes, &geometry_columns)?;
+            let target = table_sql(&layer.schema, &layer.table)?;
+            let where_clause = key_where(&layer)?;
+            let tx = client.transaction().await.map_err(io_error)?;
+            tx.batch_execute("SET LOCAL statement_timeout='30s'; SET LOCAL lock_timeout='5s'")
                 .await
-                .map_err(|_| "无法锁定字段结构，提交已回滚")?;
-            for change in &changes {
-                if change.kind == "insert" {
-                    continue;
+                .map_err(io_error)?;
+            if !schema_changes.is_empty() {
+                tx.batch_execute(&format!("LOCK TABLE {target} IN ACCESS EXCLUSIVE MODE"))
+                    .await
+                    .map_err(|_| "无法锁定字段结构，提交已回滚")?;
+                let original_where = key_where(&original_layer)?;
+                for change in changes.iter().filter(|c| c.kind != "insert") {
+                    lock_and_verify_baseline(
+                        &tx,
+                        &original_layer,
+                        &target,
+                        &original_where,
+                        &change.db_key,
+                        &change.baseline,
+                        "记录已被其他操作修改或删除，字段和数据提交已回滚",
+                    )
+                    .await?;
                 }
-                if original_layer
-                    .key_columns
-                    .iter()
-                    .any(|name| change.db_key.get(name).is_none() || change.db_key[name].is_null())
-                {
-                    return Err("变更缺少有效主键".into());
-                }
-                let sql = format!(
-                    "SELECT {} FROM {target} WHERE {} FOR UPDATE",
-                    record_expr(&original_layer)?,
-                    key_where(&original_layer)?
-                );
-                let rows = tx.query(&sql, &[&change.db_key]).await.map_err(io_error)?;
-                if rows.len() != 1
-                    || !baseline_matches(&rows[0].get::<_, Value>(0), &change.baseline)
-                {
-                    return Err("记录已被其他操作修改或删除，字段和数据提交已回滚".into());
+                for (change, statement) in schema_changes.iter().zip(schema_statements) {
+                    if change.kind == "rename" || change.kind == "delete" {
+                        guard_schema_triggers(&tx, &target).await?;
+                    }
+                    if change.kind == "delete" {
+                        guard_drop_dependencies(&tx, &target, &change.name).await?;
+                    }
+                    tx.batch_execute(&statement)
+                        .await
+                        .map_err(|_| "字段结构修改失败，请检查权限或依赖；提交已回滚")?;
                 }
             }
-            for (change, statement) in schema_changes.iter().zip(schema_statements) {
-                if change.kind == "rename" || change.kind == "delete" {
-                    guard_schema_triggers(&tx, &target).await?;
+            for change in &changes {
+                let baseline = if change.kind == "insert" {
+                    Value::Null
+                } else {
+                    mapped_schema_baseline(&change.baseline, &schema_changes)?
+                };
+                let geometry_changed =
+                    change.kind == "insert" || change.geometry_changed.unwrap_or(true);
+                if change.kind != "delete" && geometry_changed {
+                    validate_geometry(&change.geometry)?;
+                    let geometry = change
+                        .geometry
+                        .as_ref()
+                        .filter(|v| !v.is_null())
+                        .map(Value::to_string);
+                    let row = tx
+                        .query_one(
+                            "SELECT ST_IsValid(ST_SetSRID(ST_GeomFromGeoJSON($1::text),4326))",
+                            &[&geometry],
+                        )
+                        .await
+                        .map_err(|_| "几何解析失败，提交已回滚")?;
+                    if row.get::<_, Option<bool>>(0) == Some(false) {
+                        return Err("几何拓扑无效，提交已回滚".into());
+                    }
+                }
+                if !["insert", "update", "delete"].contains(&change.kind.as_str()) {
+                    return Err("未知变更类型".into());
+                }
+                if change.kind != "insert" {
+                    lock_and_verify_baseline(
+                        &tx,
+                        &layer,
+                        &target,
+                        &where_clause,
+                        &change.db_key,
+                        &baseline,
+                        "记录已被其他操作修改或删除，提交已回滚",
+                    )
+                    .await?;
                 }
                 if change.kind == "delete" {
-                    guard_drop_dependencies(&tx, &target, &change.name).await?;
-                }
-                tx.batch_execute(&statement)
+                    tx.execute(
+                        &format!("DELETE FROM {target} WHERE {where_clause}"),
+                        &[&change.db_key],
+                    )
                     .await
-                    .map_err(|_| "字段结构修改失败，请检查权限或依赖；提交已回滚")?;
-            }
-        }
-        for change in &changes {
-            let baseline = if change.kind == "insert" {
-                Value::Null
-            } else {
-                mapped_schema_baseline(&change.baseline, &schema_changes)?
-            };
-            let geometry_changed =
-                change.kind == "insert" || change.geometry_changed.unwrap_or(true);
-            if change.kind != "delete" && geometry_changed {
-                validate_geometry(&change.geometry)?;
+                    .map_err(io_error)?;
+                    continue;
+                }
+                let props = change.properties.as_object().ok_or("属性必须为对象")?;
+                let mut columns = Vec::new();
+                let mut expressions = Vec::new();
+                let mut normalized = serde_json::Map::new();
+                for (name, value) in props {
+                    if name == &layer.geometry_column {
+                        continue;
+                    }
+                    let col = layer
+                        .columns
+                        .iter()
+                        .find(|c| &c.name == name)
+                        .ok_or("属性字段不属于发现的表")?;
+                    if col.generated {
+                        if change.kind == "update" && baseline.get(name) != Some(value) {
+                            return Err("不能修改自动生成字段".into());
+                        }
+                        continue;
+                    }
+                    if change.kind == "update" && baseline.get(name) == Some(value) {
+                        continue;
+                    }
+                    if value.is_null() && !col.nullable {
+                        return Err(format!("字段 {name} 不允许 NULL"));
+                    }
+                    if change.kind == "insert" && value.is_null() && col.has_default {
+                        continue;
+                    }
+                    if col.data_type == "USER-DEFINED" {
+                        return Err("不支持编辑自定义字段类型".into());
+                    }
+                    columns.push(ident(name)?);
+                    expressions.push(format!(
+                        "(jsonb_populate_record(NULL::{target},$2::jsonb)).{}",
+                        ident(name)?
+                    ));
+                    let normalized_value =
+                        if ["json", "jsonb"].contains(&col.data_type.as_str()) && !value.is_null() {
+                            match value.as_str() {
+                                Some(text) => serde_json::from_str(text)
+                                    .map_err(|_| format!("字段 {name} 需要合法 JSON"))?,
+                                None => value.clone(),
+                            }
+                        } else {
+                            value.clone()
+                        };
+                    normalized.insert(name.clone(), normalized_value);
+                }
+                if geometry_changed {
+                    columns.push(ident(&layer.geometry_column)?);
+                    let geo = if layer.geometry_kind == "geometry" {
+                        format!(
+                            "ST_Transform(ST_SetSRID(ST_GeomFromGeoJSON($3::text),4326),{})",
+                            effective_srid(&layer)
+                        )
+                    } else {
+                        format!(
+                            "ST_AsText(ST_Transform(ST_SetSRID(ST_GeomFromGeoJSON($3::text),4326),{}))",
+                            effective_srid(&layer)
+                        )
+                    };
+                    expressions.push(geo);
+                }
+                if columns.is_empty() {
+                    continue;
+                }
                 let geometry = change
                     .geometry
                     .as_ref()
                     .filter(|v| !v.is_null())
                     .map(Value::to_string);
-                let row = tx
-                    .query_one(
-                        "SELECT ST_IsValid(ST_SetSRID(ST_GeomFromGeoJSON($1::text),4326))",
-                        &[&geometry],
-                    )
-                    .await
-                    .map_err(|_| "几何解析失败，提交已回滚")?;
-                if row.get::<_, Option<bool>>(0) == Some(false) {
-                    return Err("几何拓扑无效，提交已回滚".into());
-                }
-            }
-            if !["insert", "update", "delete"].contains(&change.kind.as_str()) {
-                return Err("未知变更类型".into());
-            }
-            if change.kind != "insert" {
-                if layer
-                    .key_columns
-                    .iter()
-                    .any(|k| change.db_key.get(k).is_none() || change.db_key[k].is_null())
-                {
-                    return Err("变更缺少有效主键".into());
-                }
-                let sql = format!(
-                    "SELECT {} FROM {target} WHERE {where_clause} FOR UPDATE",
-                    record_expr(&layer)?
-                );
-                let rows = tx.query(&sql, &[&change.db_key]).await.map_err(io_error)?;
-                if rows.len() != 1 || !baseline_matches(&rows[0].get::<_, Value>(0), &baseline) {
-                    return Err("记录已被其他操作修改或删除，提交已回滚".into());
-                }
-            }
-            if change.kind == "delete" {
-                tx.execute(
-                    &format!("DELETE FROM {target} WHERE {where_clause}"),
-                    &[&change.db_key],
-                )
-                .await
-                .map_err(io_error)?;
-                continue;
-            }
-            let props = change.properties.as_object().ok_or("属性必须为对象")?;
-            let mut columns = Vec::new();
-            let mut expressions = Vec::new();
-            let mut normalized = serde_json::Map::new();
-            for (name, value) in props {
-                if name == &layer.geometry_column {
-                    continue;
-                }
-                let col = layer
-                    .columns
-                    .iter()
-                    .find(|c| &c.name == name)
-                    .ok_or("属性字段不属于发现的表")?;
-                if col.generated {
-                    if change.kind == "update" && baseline.get(name) != Some(value) {
-                        return Err("不能修改自动生成字段".into());
-                    }
-                    continue;
-                }
-                if change.kind == "update" && baseline.get(name) == Some(value) {
-                    continue;
-                }
-                if value.is_null() && !col.nullable {
-                    return Err(format!("字段 {name} 不允许 NULL"));
-                }
-                if change.kind == "insert" && value.is_null() && col.has_default {
-                    continue;
-                }
-                if col.data_type == "USER-DEFINED" {
-                    return Err("不支持编辑自定义字段类型".into());
-                }
-                columns.push(ident(name)?);
-                expressions.push(format!(
-                    "(jsonb_populate_record(NULL::{target},$2::jsonb)).{}",
-                    ident(name)?
-                ));
-                let normalized_value =
-                    if ["json", "jsonb"].contains(&col.data_type.as_str()) && !value.is_null() {
-                        match value.as_str() {
-                            Some(text) => serde_json::from_str(text)
-                                .map_err(|_| format!("字段 {name} 需要合法 JSON"))?,
-                            None => value.clone(),
-                        }
-                    } else {
-                        value.clone()
-                    };
-                normalized.insert(name.clone(), normalized_value);
-            }
-            if geometry_changed {
-                columns.push(ident(&layer.geometry_column)?);
-                let geo = if layer.geometry_kind == "geometry" {
+                let properties = Value::Object(normalized);
+                let sql = if change.kind == "insert" {
                     format!(
-                        "ST_Transform(ST_SetSRID(ST_GeomFromGeoJSON($3::text),4326),{})",
-                        effective_srid(&layer)
+                        "WITH input AS (SELECT $1::jsonb,$2::jsonb,$3::text) INSERT INTO {target} ({}) SELECT {}",
+                        columns.join(","),
+                        expressions.join(",")
                     )
                 } else {
                     format!(
-                        "ST_AsText(ST_Transform(ST_SetSRID(ST_GeomFromGeoJSON($3::text),4326),{}))",
-                        effective_srid(&layer)
+                        "WITH input AS (SELECT $1::jsonb,$2::jsonb,$3::text) UPDATE {target} SET {} WHERE {where_clause}",
+                        columns
+                            .iter()
+                            .zip(&expressions)
+                            .map(|(c, e)| format!("{c}={e}"))
+                            .collect::<Vec<_>>()
+                            .join(",")
                     )
                 };
-                expressions.push(geo);
+                let affected = tx
+                    .execute(&sql, &[&change.db_key, &properties, &geometry])
+                    .await
+                    .map_err(io_error)?;
+                if affected != 1 {
+                    return Err("提交行数异常，已回滚".into());
+                }
             }
-            if columns.is_empty() {
-                continue;
-            }
-            let geometry = change
-                .geometry
-                .as_ref()
-                .filter(|v| !v.is_null())
-                .map(Value::to_string);
-            let properties = Value::Object(normalized);
-            let sql = if change.kind == "insert" {
-                format!(
-                    "WITH input AS (SELECT $1::jsonb,$2::jsonb,$3::text) INSERT INTO {target} ({}) SELECT {}",
-                    columns.join(","),
-                    expressions.join(",")
-                )
-            } else {
-                format!(
-                    "WITH input AS (SELECT $1::jsonb,$2::jsonb,$3::text) UPDATE {target} SET {} WHERE {where_clause}",
-                    columns
-                        .iter()
-                        .zip(&expressions)
-                        .map(|(c, e)| format!("{c}={e}"))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                )
-            };
-            let affected = tx
-                .execute(&sql, &[&change.db_key, &properties, &geometry])
-                .await
-                .map_err(io_error)?;
-            if affected != 1 {
-                return Err("提交行数异常，已回滚".into());
-            }
-        }
-        tx.commit().await.map_err(|_| {
-            "提交结果待核对：连接在事务完成时异常，请重新读取数据库，不要直接重复提交".to_string()
-        })?;
-        Ok(json!({"committed":changes.len(),"reloadRequired":true}))
-    })
-    .await;
-    match result {
-        Ok(result) => result,
-        Err(_) => {
-            connection.take();
-            drop(connection);
-            state.databases.remove(&connection_id).await;
-            Err("图层提交超时，连接已断开；请重新读取核实结果".into())
-        }
-    }
+            tx.commit().await.map_err(|_| {
+                "提交结果待核对：连接在事务完成时异常，请重新读取数据库，不要直接重复提交"
+                    .to_string()
+            })?;
+            Ok(json!({"committed":changes.len(),"reloadRequired":true}))
+        })
+        .await
+    };
+    finish_timed(&state.databases, &connection_id, connection, result, "图层提交超时，连接已断开；请重新读取核实结果").await
 }
 
 fn export_batch_validate_sql() -> &'static str {
@@ -1033,57 +972,49 @@ pub async fn export_database(
         "Geometry"
     };
     let mut connection = state.databases.acquire(&connection_id).await?;
-    let client = connection.as_mut().ok_or("连接已失效")?;
     let insert_sql = export_batch_insert_sql(&target);
-    let result = tokio::time::timeout(Duration::from_secs(60), async {
-        let tx = client.transaction().await.map_err(io_error)?;
-        tx.batch_execute("SET LOCAL statement_timeout='60s'; SET LOCAL lock_timeout='5s'")
-            .await
-            .map_err(io_error)?;
-        tx.batch_execute(&format!(
-            "CREATE TABLE {target} (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, properties jsonb NOT NULL, geom geometry({geometry_type},4326))"
-        ))
-        .await
-        .map_err(io_error)?;
-        for chunk in list.chunks(EXPORT_BATCH_SIZE) {
-            let mut props_batch = Vec::with_capacity(chunk.len());
-            let mut geom_batch = Vec::with_capacity(chunk.len());
-            for f in chunk {
-                props_batch.push(f.get("properties").cloned().unwrap_or_else(|| json!({})));
-                geom_batch.push(
-                    f.get("geometry")
-                        .filter(|v| !v.is_null())
-                        .map(Value::to_string),
-                );
-            }
-            let row = tx
-                .query_one(export_batch_validate_sql(), &[&geom_batch])
-                .await
-                .map_err(|_| "几何解析失败，导入已回滚")?;
-            if row.get::<_, Option<bool>>(0) == Some(false) {
-                return Err("几何拓扑无效，导入已回滚".into());
-            }
-            tx.execute(&insert_sql, &[&props_batch, &geom_batch])
+    let result = {
+        let client = connection.as_mut().ok_or("连接已失效")?;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let tx = client.transaction().await.map_err(io_error)?;
+            tx.batch_execute("SET LOCAL statement_timeout='60s'; SET LOCAL lock_timeout='5s'")
                 .await
                 .map_err(io_error)?;
-        }
-        tx.commit()
+            tx.batch_execute(&format!(
+                "CREATE TABLE {target} (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, properties jsonb NOT NULL, geom geometry({geometry_type},4326))"
+            ))
             .await
-            .map_err(|_| {
+            .map_err(io_error)?;
+            for chunk in list.chunks(EXPORT_BATCH_SIZE) {
+                let mut props_batch = Vec::with_capacity(chunk.len());
+                let mut geom_batch = Vec::with_capacity(chunk.len());
+                for f in chunk {
+                    props_batch.push(f.get("properties").cloned().unwrap_or_else(|| json!({})));
+                    geom_batch.push(
+                        f.get("geometry")
+                            .filter(|v| !v.is_null())
+                            .map(Value::to_string),
+                    );
+                }
+                let row = tx
+                    .query_one(export_batch_validate_sql(), &[&geom_batch])
+                    .await
+                    .map_err(|_| "几何解析失败，导入已回滚")?;
+                if row.get::<_, Option<bool>>(0) == Some(false) {
+                    return Err("几何拓扑无效，导入已回滚".into());
+                }
+                tx.execute(&insert_sql, &[&props_batch, &geom_batch])
+                    .await
+                    .map_err(io_error)?;
+            }
+            tx.commit().await.map_err(|_| {
                 "提交结果待核对：请确认目标表是否已创建，不要直接重复导入".to_string()
             })?;
-        Ok(json!({"inserted":list.len(),"schema":schema,"table":table}))
-    })
-    .await;
-    match result {
-        Ok(result) => result,
-        Err(_) => {
-            connection.take();
-            drop(connection);
-            state.databases.remove(&connection_id).await;
-            Err("提交结果待核对：请确认目标表是否已创建，不要直接重复导入".into())
-        }
-    }
+            Ok(json!({"inserted":list.len(),"schema":schema,"table":table}))
+        })
+        .await
+    };
+    finish_timed(&state.databases, &connection_id, connection, result, "提交结果待核对：请确认目标表是否已创建，不要直接重复导入").await
 }
 
 #[cfg(test)]

@@ -417,8 +417,8 @@ fn reject_workspace_sync(m: &GisMcp, reason: &str) -> Result<(), String> {
 }
 fn sync_workspace(m: &GisMcp, layers: Vec<Value>, active: Option<String>, incremental: bool, removed: Vec<String>) -> Result<(), String> {
     let result: Result<(), String> = (|| {
+        const MAX_SYNC_BYTES: usize = 100 * 1024 * 1024;
         if layers.len() > 100 || removed.len() > 100 { return Err("最多同步100图层".into()); }
-        super::bounded_json_size(&layers, 100 * 1024 * 1024).map_err(|_| "同步图层总大小超过100MB")?;
         let mut ids = std::collections::HashSet::new();
         let mut count = 0;
         for l in &layers {
@@ -433,7 +433,14 @@ fn sync_workspace(m: &GisMcp, layers: Vec<Value>, active: Option<String>, increm
             }
         }
         if count > 100_000 { return Err("最多同步100000要素".into()); }
-        let updates = layers.into_iter().map(LayerSnapshot::from_value).collect::<Result<Vec<_>, _>>()?;
+        // Single streaming serialization pass per layer: computes both exact UTF-8 byte count and SHA-256 fingerprint.
+        let mut remaining_bytes = MAX_SYNC_BYTES.saturating_sub(layers.len().saturating_sub(1) + 2);
+        let mut updates = Vec::with_capacity(layers.len());
+        for layer in layers {
+            let snap = LayerSnapshot::from_value_with_budget(layer, remaining_bytes)?;
+            remaining_bytes = remaining_bytes.saturating_sub(snap.bytes);
+            updates.push(snap);
+        }
         let mut i = m.lock_inner();
         let mut next = if incremental { i.layers.clone() } else { Vec::new() };
         next.retain(|l| !removed.contains(&l.id));
@@ -442,7 +449,7 @@ fn sync_workspace(m: &GisMcp, layers: Vec<Value>, active: Option<String>, increm
             else { next.push(layer); }
         }
         if next.len() > 100 || next.iter().map(|l| l.features.len()).sum::<usize>() > 100_000 { return Err("工作区超过100图层或100000要素".into()); }
-        if next.iter().map(|l| l.bytes).sum::<usize>().saturating_add(next.len().saturating_sub(1)+2) > 100*1024*1024 { return Err("同步图层总大小超过100MB".into()); }
+        if next.iter().map(|l| l.bytes).sum::<usize>().saturating_add(next.len().saturating_sub(1)+2) > MAX_SYNC_BYTES { return Err("同步图层总大小超过100MB".into()); }
         let old = std::mem::replace(&mut i.layers, next);
         i.active = active;
         i.sync_error = None;
@@ -500,20 +507,25 @@ struct LayerSnapshot {
     bytes: usize,
 }
 impl LayerSnapshot {
-    fn from_value(mut value: Value) -> Result<Arc<Self>, String> {
+    #[cfg(test)]
+    fn from_value(value: Value) -> Result<Arc<Self>, String> {
+        Self::from_value_with_budget(value, 100 * 1024 * 1024)
+    }
+    fn from_value_with_budget(mut value: Value, max_bytes: usize) -> Result<Arc<Self>, String> {
         let id = value["id"].as_str().ok_or("无效图层id")?.to_owned();
         let name = value["name"].as_str().ok_or("无效图层名称")?.to_owned();
         let Some(Value::Array(features)) = value.as_object_mut().and_then(|o| o.remove("features")) else {
             return Err("缺少features".into());
         };
-        const MAX_LAYER_BYTES: usize = 100 * 1024 * 1024;
+        // Guard against oversized non-feature layer metadata before hashing features.
+        super::bounded_json_size(&value, max_bytes).map_err(|_| "同步图层总大小超过100MB")?;
         let envelope = super::bounded_json_size(
             &json!({"id": &id, "name": &name, "features": []}),
-            MAX_LAYER_BYTES,
+            max_bytes,
         )
         .map_err(|_| "同步图层总大小超过100MB")?;
-        // 单次流式遍历同时完成体积预算与 SHA-256 指纹计算，避免大层二次序列化。
-        let feature_budget = MAX_LAYER_BYTES.saturating_sub(envelope.saturating_sub(2));
+        // Single streaming pass computes both UTF-8 byte count and SHA-256 fingerprint.
+        let feature_budget = max_bytes.saturating_sub(envelope.saturating_sub(2));
         let (feature_bytes, version) = bounded_features_fingerprint(&features, feature_budget)
             .map_err(|_| "同步图层总大小超过100MB")?;
         let bytes = envelope.saturating_sub(2) + feature_bytes;
@@ -2207,6 +2219,206 @@ fn stale(i: &Inner, r: &Cached) -> bool {
     })
 }
 
+struct BatchRunner<'a> {
+    m: &'a GisMcp,
+    generation: u64,
+    session_id: &'a str,
+    parsed: crate::mcp_batch::ParsedBatch,
+    args_hash: Option<String>,
+    outputs: HashMap<String, Value>,
+    step_summaries: Vec<Value>,
+    created_results: Vec<String>,
+    created_publications: Vec<String>,
+    expected_rev: Option<u64>,
+}
+
+enum BatchStart<'a> {
+    Done(Value),
+    Run(Box<BatchRunner<'a>>),
+}
+
+impl<'a> BatchRunner<'a> {
+    fn start(
+        m: &'a GisMcp,
+        args: &Value,
+        generation: u64,
+        session_id: &'a str,
+        parsed: crate::mcp_batch::ParsedBatch,
+    ) -> Result<BatchStart<'a>, String> {
+        let args_hash = parsed
+            .idempotency_key
+            .as_ref()
+            .map(|_| IdempotencyStore::hash_args("zgis_batch", args));
+        let initial_revision = {
+            let mut i = current_inner(m, generation)?;
+            check_expected_revision(&i, parsed.if_revision)?;
+            if !parsed.dry_run {
+                if let (Some(key), Some(hash)) = (&parsed.idempotency_key, &args_hash) {
+                    if let Some(replayed) = i.idempotency.lookup(session_id, key, hash)? {
+                        return Ok(BatchStart::Done(replayed));
+                    }
+                }
+            }
+            i.workspace_revision
+        };
+
+        if parsed.dry_run {
+            let mut prior_ids = std::collections::HashSet::new();
+            let mut preview = Vec::with_capacity(parsed.steps.len());
+            for step in &parsed.steps {
+                let def = definition_catalog()
+                    .iter()
+                    .find(|d| d["name"] == step.tool)
+                    .ok_or_else(|| format!("BATCH_STEP_FAILED: 步骤 {} 引用了未知工具 {}", step.id, step.tool))?;
+                let resolved = crate::mcp_batch::dry_run_resolve_refs(&step.args, &prior_ids)
+                    .map_err(|e| format!("BATCH_STEP_FAILED: 步骤 {} ({}) 预检失败：{e}", step.id, step.tool))?;
+                validate(&resolved, &def["inputSchema"])
+                    .map_err(|e| format!("BATCH_STEP_FAILED: 步骤 {} ({}) 参数校验失败：{e}", step.id, step.tool))?;
+                prior_ids.insert(step.id.clone());
+                preview.push(json!({
+                    "id": step.id,
+                    "tool": step.tool,
+                    "riskLevel": crate::mcp_batch::step_risk_level(&step.tool),
+                    "valid": true,
+                }));
+            }
+            return Ok(BatchStart::Done(json!({
+                "dryRun": true,
+                "valid": true,
+                "stepCount": parsed.steps.len(),
+                "capture": parsed.capture.as_str(),
+                "atomic": parsed.atomic,
+                "workspaceRevision": initial_revision,
+                "stepsPreview": preview,
+            })));
+        }
+
+        let step_count = parsed.steps.len();
+        let expected_rev = parsed.if_revision;
+        Ok(BatchStart::Run(Box::new(Self {
+            m,
+            generation,
+            session_id,
+            parsed,
+            args_hash,
+            outputs: HashMap::new(),
+            step_summaries: Vec::with_capacity(step_count),
+            created_results: Vec::new(),
+            created_publications: Vec::new(),
+            expected_rev,
+        })))
+    }
+
+    fn rollback_if_atomic(&self) {
+        if self.parsed.atomic {
+            rollback_batch(
+                self.m,
+                self.generation,
+                self.session_id,
+                &self.created_results,
+                &self.created_publications,
+            );
+        }
+    }
+
+    fn prepare_step(&self, idx: usize) -> Result<Value, String> {
+        let step = &self.parsed.steps[idx];
+        let mut resolved_args = crate::mcp_batch::resolve_refs(&step.args, &self.outputs).map_err(|err| {
+            self.rollback_if_atomic();
+            format!(
+                "BATCH_STEP_FAILED: 步骤 {} ({}, index={idx}) 引用解析失败：{err}",
+                step.id, step.tool
+            )
+        })?;
+        if step.tool == "publish_result" {
+            forward_if_revision(&mut resolved_args, self.expected_rev).map_err(|err| {
+                self.rollback_if_atomic();
+                format!(
+                    "BATCH_STEP_FAILED: 步骤 {} ({}, index={idx}) 执行失败：{err}",
+                    step.id, step.tool
+                )
+            })?;
+        }
+        Ok(resolved_args)
+    }
+
+    fn record_step(&mut self, idx: usize, step_result: Result<Value, String>) -> Result<(), String> {
+        let step = &self.parsed.steps[idx];
+        let step_out = step_result.map_err(|err| {
+            self.rollback_if_atomic();
+            format!(
+                "BATCH_STEP_FAILED: 步骤 {} ({}, index={idx}) 执行失败：{err}",
+                step.id, step.tool
+            )
+        })?;
+        if step.tool == "publish_result" {
+            if step_out["published"].as_bool() == Some(true)
+                && step_out["alreadyPublished"].as_bool() != Some(true)
+            {
+                if let Some(pid) = step_out["resultId"].as_str() {
+                    self.created_publications.push(pid.to_owned());
+                }
+                if self.expected_rev.is_some() {
+                    self.expected_rev = step_out["workspaceRevision"]
+                        .as_u64()
+                        .or_else(|| self.expected_rev.map(|r| r.saturating_add(1)));
+                }
+            }
+        } else if let Some(rid) = step_out["resultId"].as_str() {
+            self.created_results.push(rid.to_owned());
+        }
+        self.step_summaries.push(crate::mcp_batch::summarize_step_output(step, &step_out));
+        self.outputs.insert(step.id.clone(), step_out);
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Value, String> {
+        let last_step = self.parsed.steps.last().unwrap();
+        let final_output = self.outputs.get(&last_step.id).cloned().unwrap_or(Value::Null);
+        let keep_result_id = final_output["resultId"].as_str().map(str::to_owned);
+        if self.parsed.capture != crate::mcp_batch::CaptureMode::All {
+            let mut evicted = Vec::new();
+            if let Ok(mut i) = current_inner(self.m, self.generation) {
+                for rid in &self.created_results {
+                    if keep_result_id.as_deref() == Some(rid.as_str()) {
+                        continue;
+                    }
+                    if i.results.get(rid).is_some_and(|r| r.session_id == self.session_id && !r.pinned) {
+                        if let Some(removed) = i.results.remove(rid) {
+                            evicted.push(removed);
+                        }
+                    }
+                }
+            }
+            drop(evicted);
+        }
+
+        let mut resp = json!({
+            "completedSteps": self.parsed.steps.len(),
+            "capture": self.parsed.capture.as_str(),
+            "atomic": self.parsed.atomic,
+            "rolledBack": false,
+            "finalResult": final_output,
+            "steps": match self.parsed.capture {
+                crate::mcp_batch::CaptureMode::All => self.parsed.steps.iter().map(|s| json!({"id": s.id, "tool": s.tool, "output": self.outputs.get(&s.id).cloned().unwrap_or(Value::Null)})).collect::<Vec<_>>(),
+                _ => self.step_summaries,
+            },
+        });
+        if let Some(rid) = keep_result_id {
+            resp["resultId"] = json!(rid);
+        }
+        if let Some(count) = final_output["featureCount"].as_u64() {
+            resp["featureCount"] = json!(count);
+        }
+        if let (Some(key), Some(hash)) = (self.parsed.idempotency_key, self.args_hash) {
+            if let Ok(mut i) = current_inner(self.m, self.generation) {
+                i.idempotency.insert(self.session_id, key, hash, resp.clone());
+            }
+        }
+        Ok(resp)
+    }
+}
+
 fn execute_zgis_batch(
     m: &GisMcp,
     args: &Value,
@@ -2214,167 +2426,18 @@ fn execute_zgis_batch(
     session_id: &str,
 ) -> Result<Value, String> {
     let parsed = crate::mcp_batch::parse_batch_request(args)?;
-    let args_hash = parsed
-        .idempotency_key
-        .as_ref()
-        .map(|_| IdempotencyStore::hash_args("zgis_batch", args));
-    let initial_revision = {
-        let mut i = current_inner(m, generation)?;
-        if let Some(expected) = parsed.if_revision {
-            if i.workspace_revision != expected {
-                return Err(format!(
-                    "REVISION_CONFLICT: 预期工作区版本 {expected}，当前为 {}，请重新调用 zgis_context",
-                    i.workspace_revision
-                ));
-            }
-        }
-        if !parsed.dry_run {
-            if let (Some(key), Some(hash)) = (&parsed.idempotency_key, &args_hash) {
-                if let Some(replayed) = i.idempotency.lookup(session_id, key, hash)? {
-                    return Ok(replayed);
-                }
-            }
-        }
-        i.workspace_revision
+    let mut runner = match BatchRunner::start(m, args, generation, session_id, parsed)? {
+        BatchStart::Done(resp) => return Ok(resp),
+        BatchStart::Run(runner) => runner,
     };
-
-    if parsed.dry_run {
-        let mut prior_ids = std::collections::HashSet::new();
-        let mut preview = Vec::with_capacity(parsed.steps.len());
-        for step in &parsed.steps {
-            let def = definition_catalog()
-                .iter()
-                .find(|d| d["name"] == step.tool)
-                .ok_or_else(|| format!("BATCH_STEP_FAILED: 步骤 {} 引用了未知工具 {}", step.id, step.tool))?;
-            let resolved = crate::mcp_batch::dry_run_resolve_refs(&step.args, &prior_ids)
-                .map_err(|e| format!("BATCH_STEP_FAILED: 步骤 {} ({}) 预检失败：{e}", step.id, step.tool))?;
-            validate(&resolved, &def["inputSchema"])
-                .map_err(|e| format!("BATCH_STEP_FAILED: 步骤 {} ({}) 参数校验失败：{e}", step.id, step.tool))?;
-            prior_ids.insert(step.id.clone());
-            preview.push(json!({
-                "id": step.id,
-                "tool": step.tool,
-                "riskLevel": crate::mcp_batch::step_risk_level(&step.tool),
-                "valid": true,
-            }));
-        }
-        return Ok(json!({
-            "dryRun": true,
-            "valid": true,
-            "stepCount": parsed.steps.len(),
-            "capture": parsed.capture.as_str(),
-            "atomic": parsed.atomic,
-            "workspaceRevision": initial_revision,
-            "stepsPreview": preview,
-        }));
-    }
-
-    let mut outputs: HashMap<String, Value> = HashMap::new();
-    let mut step_summaries: Vec<Value> = Vec::with_capacity(parsed.steps.len());
-    let mut created_results: Vec<String> = Vec::new();
-    let mut created_publications: Vec<String> = Vec::new();
-    let mut expected_rev = parsed.if_revision;
-
-    for (idx, step) in parsed.steps.iter().enumerate() {
+    for idx in 0..runner.parsed.steps.len() {
         crate::analysis_runtime::checkpoint()?;
-        let mut resolved_args = match crate::mcp_batch::resolve_refs(&step.args, &outputs) {
-            Ok(v) => v,
-            Err(err) => {
-                if parsed.atomic {
-                    rollback_batch(m, generation, session_id, &created_results, &created_publications);
-                }
-                return Err(format!(
-                    "BATCH_STEP_FAILED: 步骤 {} ({}, index={idx}) 引用解析失败：{err}",
-                    step.id, step.tool
-                ));
-            }
-        };
-        if step.tool == "publish_result" {
-            if let Err(err) = forward_if_revision(&mut resolved_args, expected_rev) {
-                if parsed.atomic {
-                    rollback_batch(m, generation, session_id, &created_results, &created_publications);
-                }
-                return Err(format!(
-                    "BATCH_STEP_FAILED: 步骤 {} ({}, index={idx}) 执行失败：{err}",
-                    step.id, step.tool
-                ));
-            }
-        }
-        let step_out = match call_expected_with_sample(m, &step.tool, &resolved_args, generation, session_id, 0) {
-            Ok(v) => v,
-            Err(err) => {
-                if parsed.atomic {
-                    rollback_batch(m, generation, session_id, &created_results, &created_publications);
-                }
-                return Err(format!(
-                    "BATCH_STEP_FAILED: 步骤 {} ({}, index={idx}) 执行失败：{err}",
-                    step.id, step.tool
-                ));
-            }
-        };
-        if step.tool == "publish_result" {
-            if step_out["published"].as_bool() == Some(true)
-                && step_out["alreadyPublished"].as_bool() != Some(true)
-            {
-                if let Some(pid) = step_out["resultId"].as_str() {
-                    created_publications.push(pid.to_owned());
-                }
-                if expected_rev.is_some() {
-                    expected_rev = step_out["workspaceRevision"]
-                        .as_u64()
-                        .or_else(|| expected_rev.map(|r| r.saturating_add(1)));
-                }
-            }
-        } else if let Some(rid) = step_out["resultId"].as_str() {
-            created_results.push(rid.to_owned());
-        }
-        step_summaries.push(crate::mcp_batch::summarize_step_output(step, &step_out));
-        outputs.insert(step.id.clone(), step_out);
+        let resolved_args = runner.prepare_step(idx)?;
+        let tool = runner.parsed.steps[idx].tool.clone();
+        let step_res = call_expected_with_sample(m, &tool, &resolved_args, generation, session_id, 0);
+        runner.record_step(idx, step_res)?;
     }
-
-    let last_step = parsed.steps.last().unwrap();
-    let final_output = outputs.get(&last_step.id).cloned().unwrap_or(Value::Null);
-    let keep_result_id = final_output["resultId"].as_str().map(str::to_owned);
-    if parsed.capture != crate::mcp_batch::CaptureMode::All {
-        let mut evicted = Vec::new();
-        if let Ok(mut i) = current_inner(m, generation) {
-            for rid in &created_results {
-                if keep_result_id.as_deref() == Some(rid.as_str()) {
-                    continue;
-                }
-                if i.results.get(rid).is_some_and(|r| r.session_id == session_id && !r.pinned) {
-                    if let Some(removed) = i.results.remove(rid) {
-                        evicted.push(removed);
-                    }
-                }
-            }
-        }
-        drop(evicted);
-    }
-
-    let mut resp = json!({
-        "completedSteps": parsed.steps.len(),
-        "capture": parsed.capture.as_str(),
-        "atomic": parsed.atomic,
-        "rolledBack": false,
-        "finalResult": final_output,
-        "steps": match parsed.capture {
-            crate::mcp_batch::CaptureMode::All => parsed.steps.iter().map(|s| json!({"id": s.id, "tool": s.tool, "output": outputs.get(&s.id).cloned().unwrap_or(Value::Null)})).collect::<Vec<_>>(),
-            _ => step_summaries,
-        },
-    });
-    if let Some(rid) = keep_result_id {
-        resp["resultId"] = json!(rid);
-    }
-    if let Some(count) = final_output["featureCount"].as_u64() {
-        resp["featureCount"] = json!(count);
-    }
-    if let (Some(key), Some(hash)) = (parsed.idempotency_key, args_hash) {
-        if let Ok(mut i) = current_inner(m, generation) {
-            i.idempotency.insert(session_id, key, hash, resp.clone());
-        }
-    }
-    Ok(resp)
+    runner.finish()
 }
 
 fn rollback_batch(
@@ -2606,167 +2669,36 @@ async fn execute_zgis_batch_dispatch(
         .await;
     }
 
-    let args_hash = parsed
-        .idempotency_key
-        .as_ref()
-        .map(|_| IdempotencyStore::hash_args("zgis_batch", args));
-    {
-        let mut i = current_inner(m, generation)?;
-        check_expected_revision(&i, parsed.if_revision)?;
-        if let (Some(key), Some(hash)) = (&parsed.idempotency_key, &args_hash) {
-            if let Some(replayed) = i.idempotency.lookup(session_id, key, hash)? {
-                return Ok(replayed);
-            }
-        }
-    }
+    let mut runner = match BatchRunner::start(m, args, generation, session_id, parsed)? {
+        BatchStart::Done(resp) => return Ok(resp),
+        BatchStart::Run(runner) => runner,
+    };
 
-    let mut outputs: HashMap<String, Value> = HashMap::new();
-    let mut step_summaries: Vec<Value> = Vec::with_capacity(parsed.steps.len());
-    let mut created_results: Vec<String> = Vec::new();
-    let mut created_publications: Vec<String> = Vec::new();
-    let mut expected_rev = parsed.if_revision;
-
-    for (idx, step) in parsed.steps.iter().enumerate() {
-        let mut resolved_args = match crate::mcp_batch::resolve_refs(&step.args, &outputs) {
-            Ok(v) => v,
-            Err(err) => {
-                if parsed.atomic {
-                    rollback_batch(
-                        m,
-                        generation,
-                        session_id,
-                        &created_results,
-                        &created_publications,
-                    );
-                }
-                return Err(format!(
-                    "BATCH_STEP_FAILED: 步骤 {} ({}, index={idx}) 引用解析失败：{err}",
-                    step.id, step.tool
-                ));
-            }
-        };
-        if step.tool == "publish_result" {
-            if let Err(err) = forward_if_revision(&mut resolved_args, expected_rev) {
-                if parsed.atomic {
-                    rollback_batch(
-                        m,
-                        generation,
-                        session_id,
-                        &created_results,
-                        &created_publications,
-                    );
-                }
-                return Err(format!(
-                    "BATCH_STEP_FAILED: 步骤 {} ({}, index={idx}) 执行失败：{err}",
-                    step.id, step.tool
-                ));
-            }
-        }
-        let step_result = if is_bridge_tool(&step.tool) {
-            call_bridge_tool(m, &step.tool, &resolved_args, generation, session_id, expected_rev).await
+    for idx in 0..runner.parsed.steps.len() {
+        let resolved_args = runner.prepare_step(idx)?;
+        let step_tool = runner.parsed.steps[idx].tool.clone();
+        let step_id = runner.parsed.steps[idx].id.clone();
+        let step_result = if is_bridge_tool(&step_tool) {
+            call_bridge_tool(m, &step_tool, &resolved_args, generation, session_id, runner.expected_rev).await
         } else {
-            let step_job = format!("{runtime_job_id}:{}", step.id);
+            let step_job = format!("{runtime_job_id}:{step_id}");
             run_sync_tool_on_blocking(
                 m,
-                &step.tool,
+                &step_tool,
                 &resolved_args,
                 generation,
                 session_id,
                 0,
                 runtime_owner,
                 &step_job,
-                is_heavy_tool(&step.tool, &resolved_args),
+                is_heavy_tool(&step_tool, &resolved_args),
             )
             .await
         };
-        let step_out = match step_result {
-            Ok(v) => v,
-            Err(err) => {
-                if parsed.atomic {
-                    rollback_batch(
-                        m,
-                        generation,
-                        session_id,
-                        &created_results,
-                        &created_publications,
-                    );
-                }
-                return Err(format!(
-                    "BATCH_STEP_FAILED: 步骤 {} ({}, index={idx}) 执行失败：{err}",
-                    step.id, step.tool
-                ));
-            }
-        };
-        if step.tool == "publish_result" {
-            if step_out["published"].as_bool() == Some(true)
-                && step_out["alreadyPublished"].as_bool() != Some(true)
-            {
-                if let Some(pid) = step_out["resultId"].as_str() {
-                    created_publications.push(pid.to_owned());
-                }
-                if expected_rev.is_some() {
-                    expected_rev = step_out["workspaceRevision"]
-                        .as_u64()
-                        .or_else(|| expected_rev.map(|r| r.saturating_add(1)));
-                }
-            }
-        } else if let Some(rid) = step_out["resultId"].as_str() {
-            created_results.push(rid.to_owned());
-        }
-        step_summaries.push(crate::mcp_batch::summarize_step_output(step, &step_out));
-        outputs.insert(step.id.clone(), step_out);
+        runner.record_step(idx, step_result)?;
     }
 
-    let last_step = parsed.steps.last().unwrap();
-    let final_output = outputs.get(&last_step.id).cloned().unwrap_or(Value::Null);
-    let keep_result_id = final_output["resultId"].as_str().map(str::to_owned);
-    if parsed.capture != crate::mcp_batch::CaptureMode::All {
-        let mut evicted = Vec::new();
-        if let Ok(mut i) = current_inner(m, generation) {
-            for rid in &created_results {
-                if keep_result_id.as_deref() == Some(rid.as_str()) {
-                    continue;
-                }
-                if i.results
-                    .get(rid)
-                    .is_some_and(|r| r.session_id == session_id && !r.pinned)
-                {
-                    if let Some(removed) = i.results.remove(rid) {
-                        evicted.push(removed);
-                    }
-                }
-            }
-        }
-        drop(evicted);
-    }
-
-    let mut resp = json!({
-        "completedSteps": parsed.steps.len(),
-        "capture": parsed.capture.as_str(),
-        "atomic": parsed.atomic,
-        "rolledBack": false,
-        "finalResult": final_output,
-        "steps": match parsed.capture {
-            crate::mcp_batch::CaptureMode::All => parsed
-                .steps
-                .iter()
-                .map(|s| json!({"id": s.id, "tool": s.tool, "output": outputs.get(&s.id).cloned().unwrap_or(Value::Null)}))
-                .collect::<Vec<_>>(),
-            _ => step_summaries,
-        },
-    });
-    if let Some(rid) = keep_result_id {
-        resp["resultId"] = json!(rid);
-    }
-    if let Some(count) = final_output["featureCount"].as_u64() {
-        resp["featureCount"] = json!(count);
-    }
-    if let (Some(key), Some(hash)) = (parsed.idempotency_key, args_hash) {
-        if let Ok(mut i) = current_inner(m, generation) {
-            i.idempotency.insert(session_id, key, hash, resp.clone());
-        }
-    }
-    Ok(resp)
+    runner.finish()
 }
 
 fn layer_display_label(m: &GisMcp, layer_id: &str) -> String {
@@ -3137,6 +3069,72 @@ async fn call_bridge_tool(
     }
 }
 
+struct L3AuditCtx<'a> {
+    mcp: &'a GisMcp,
+    tool: &'a str,
+    target_name: String,
+    format: &'a str,
+}
+
+impl<'a> L3AuditCtx<'a> {
+    fn fail(&self, status: &str, approved: bool, summary: &str) {
+        self.mcp.log_l3_audit(
+            self.tool,
+            status,
+            approved,
+            &self.target_name,
+            self.format,
+            0,
+            0,
+            summary,
+        );
+    }
+
+    fn ok(&self, file_count: usize, bytes_written: u64, summary: &str) {
+        self.mcp.log_l3_audit(
+            self.tool,
+            "ok",
+            true,
+            &self.target_name,
+            self.format,
+            file_count,
+            bytes_written,
+            summary,
+        );
+    }
+}
+
+async fn request_l3_approval_checked(
+    m: &GisMcp,
+    generation: u64,
+    expected_revision: Option<u64>,
+    audit: &L3AuditCtx<'_>,
+    req: L3RequestInput,
+) -> Result<(), String> {
+    let check_rev = || {
+        let i = current_inner(m, generation)?;
+        check_expected_revision(&i, expected_revision)
+    };
+    if let Err(err) = check_rev() {
+        audit.fail("error", false, "会话授权或工作区版本已改变");
+        return Err(err);
+    }
+    if let Err(err) = m.ui_bridge.l3.request_approval(req).await {
+        let status = if err.starts_with("USER_REJECTED:") {
+            "rejected"
+        } else {
+            "error"
+        };
+        audit.fail(status, false, "未获批准或确认超时");
+        return Err(err);
+    }
+    if let Err(err) = check_rev() {
+        audit.fail("error", false, "会话授权或工作区版本已改变");
+        return Err(err);
+    }
+    Ok(())
+}
+
 async fn export_layer_tool(
     m: &GisMcp,
     args: &Value,
@@ -3161,21 +3159,18 @@ async fn export_layer_tool(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let audit = L3AuditCtx {
+        mcp: m,
+        tool: "export_layer",
+        target_name,
+        format,
+    };
 
     let (features, default_label) =
         match extract_source_features(m, args, generation, session_id, "export_layer") {
             Ok(pair) => pair,
             Err(err) => {
-                m.log_l3_audit(
-                    "export_layer",
-                    "error",
-                    false,
-                    &target_name,
-                    format,
-                    0,
-                    0,
-                    "来源无效",
-                );
+                audit.fail("error", false, "来源无效");
                 return Err(err);
             }
         };
@@ -3184,16 +3179,7 @@ async fn export_layer_tool(
     let estimated_bytes = match crate::bounded_json_size(features.as_ref(), 256 * 1024 * 1024) {
         Ok(b) => b,
         Err(_) => {
-            m.log_l3_audit(
-                "export_layer",
-                "error",
-                false,
-                &target_name,
-                format,
-                0,
-                0,
-                "导出数据超过 256 MiB 上限",
-            );
+            audit.fail("error", false, "导出数据超过 256 MiB 上限");
             return Err("导出数据超过 256 MiB 上限".into());
         }
     };
@@ -3201,31 +3187,13 @@ async fn export_layer_tool(
     let exists = match target_path.try_exists() {
         Ok(flag) => flag,
         Err(e) => {
-            m.log_l3_audit(
-                "export_layer",
-                "error",
-                false,
-                &target_name,
-                format,
-                0,
-                0,
-                "检查目标文件状态失败",
-            );
+            audit.fail("error", false, "检查目标文件状态失败");
             return Err(format!("检查目标文件状态失败：{e}"));
         }
     };
 
     if exists && !overwrite {
-        m.log_l3_audit(
-            "export_layer",
-            "rejected",
-            false,
-            &target_name,
-            format,
-            0,
-            0,
-            "目标文件已存在且未传 overwrite",
-        );
+        audit.fail("rejected", false, "目标文件已存在且未传 overwrite");
         return Err("目标文件已存在，如需覆盖请显式传 overwrite=true 并经桌面确认".into());
     }
 
@@ -3241,59 +3209,7 @@ async fn export_layer_tool(
         estimated_bytes,
         overwrite_warning,
     };
-
-    if let Err(err) = (|| {
-        let i = current_inner(m, generation)?;
-        check_expected_revision(&i, expected_revision)
-    })() {
-        m.log_l3_audit(
-            "export_layer",
-            "error",
-            false,
-            &target_name,
-            format,
-            0,
-            0,
-            "会话授权或工作区版本已改变",
-        );
-        return Err(err);
-    }
-
-    if let Err(err) = m.ui_bridge.l3.request_approval(req).await {
-        let status = if err.starts_with("USER_REJECTED:") {
-            "rejected"
-        } else {
-            "error"
-        };
-        m.log_l3_audit(
-            "export_layer",
-            status,
-            false,
-            &target_name,
-            format,
-            0,
-            0,
-            "未获批准或确认超时",
-        );
-        return Err(err);
-    }
-
-    if let Err(err) = (|| {
-        let i = current_inner(m, generation)?;
-        check_expected_revision(&i, expected_revision)
-    })() {
-        m.log_l3_audit(
-            "export_layer",
-            "error",
-            false,
-            &target_name,
-            format,
-            0,
-            0,
-            "会话授权或工作区版本已改变",
-        );
-        return Err(err);
-    }
+    request_l3_approval_checked(m, generation, expected_revision, &audit, req).await?;
 
     let gdal_root = resolve_gdal_root_opt(m);
     let format_owned = format.to_owned();
@@ -3317,16 +3233,7 @@ async fn export_layer_tool(
 
     match export_result {
         Ok(bytes_written) => {
-            m.log_l3_audit(
-                "export_layer",
-                "ok",
-                true,
-                &target_name,
-                format,
-                1,
-                bytes_written,
-                "导出完成",
-            );
+            audit.ok(1, bytes_written, "导出完成");
             Ok(json!({
                 "exported": true,
                 "path": target_path.to_string_lossy(),
@@ -3337,16 +3244,7 @@ async fn export_layer_tool(
             }))
         }
         Err(err) => {
-            m.log_l3_audit(
-                "export_layer",
-                "error",
-                true,
-                &target_name,
-                format,
-                0,
-                0,
-                "导出落盘失败",
-            );
+            audit.fail("error", true, "导出落盘失败");
             Err(err)
         }
     }
@@ -3369,16 +3267,7 @@ async fn export_split_by_attribute_tool(
     let output_dir = match validate_export_path(&output_dir_str, true) {
         Ok(p) => p,
         Err(err) => {
-            m.log_l3_audit(
-                "export_split_by_attribute",
-                "error",
-                false,
-                "",
-                &format,
-                0,
-                0,
-                "输出目录校验失败",
-            );
+            m.log_l3_audit("export_split_by_attribute", "error", false, "", &format, 0, 0, "输出目录校验失败");
             return Err(err);
         }
     };
@@ -3386,6 +3275,12 @@ async fn export_split_by_attribute_tool(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| output_dir.to_string_lossy().into_owned());
+    let audit = L3AuditCtx {
+        mcp: m,
+        tool: "export_split_by_attribute",
+        target_name: dir_name,
+        format: &format,
+    };
 
     let (features, _default_label) = match extract_source_features(
         m,
@@ -3396,16 +3291,7 @@ async fn export_split_by_attribute_tool(
     ) {
         Ok(pair) => pair,
         Err(err) => {
-            m.log_l3_audit(
-                "export_split_by_attribute",
-                "error",
-                false,
-                &dir_name,
-                &format,
-                0,
-                0,
-                "来源无效",
-            );
+            audit.fail("error", false, "来源无效");
             return Err(err);
         }
     };
@@ -3429,32 +3315,14 @@ async fn export_split_by_attribute_tool(
     {
         Ok(p) => p,
         Err(err) => {
-            m.log_l3_audit(
-                "export_split_by_attribute",
-                "error",
-                false,
-                &dir_name,
-                &format,
-                0,
-                0,
-                "拆分预检失败",
-            );
+            audit.fail("error", false, "拆分预检失败");
             return Err(err);
         }
     };
 
     let policy_str = conflict_policy.as_deref().unwrap_or("abort");
     if policy_str == "abort" && !plan.conflicts.is_empty() {
-        m.log_l3_audit(
-            "export_split_by_attribute",
-            "rejected",
-            false,
-            &dir_name,
-            &format,
-            0,
-            0,
-            "目标目录存在同名文件冲突",
-        );
+        audit.fail("rejected", false, "目标目录存在同名文件冲突");
         return Err(format!(
             "目标目录已存在 {} 个同名文件，已中止整批导出且未写入任何文件",
             plan.conflicts.len()
@@ -3475,59 +3343,7 @@ async fn export_split_by_attribute_tool(
         estimated_bytes: plan.estimated_bytes,
         overwrite_warning: !plan.conflicts.is_empty(),
     };
-
-    if let Err(err) = (|| {
-        let i = current_inner(m, generation)?;
-        check_expected_revision(&i, expected_revision)
-    })() {
-        m.log_l3_audit(
-            "export_split_by_attribute",
-            "error",
-            false,
-            &dir_name,
-            &format,
-            0,
-            0,
-            "会话授权或工作区版本已改变",
-        );
-        return Err(err);
-    }
-
-    if let Err(err) = m.ui_bridge.l3.request_approval(req).await {
-        let status = if err.starts_with("USER_REJECTED:") {
-            "rejected"
-        } else {
-            "error"
-        };
-        m.log_l3_audit(
-            "export_split_by_attribute",
-            status,
-            false,
-            &dir_name,
-            &format,
-            0,
-            0,
-            "未获批准或确认超时",
-        );
-        return Err(err);
-    }
-
-    if let Err(err) = (|| {
-        let i = current_inner(m, generation)?;
-        check_expected_revision(&i, expected_revision)
-    })() {
-        m.log_l3_audit(
-            "export_split_by_attribute",
-            "error",
-            false,
-            &dir_name,
-            &format,
-            0,
-            0,
-            "会话授权或工作区版本已改变",
-        );
-        return Err(err);
-    }
+    request_l3_approval_checked(m, generation, expected_revision, &audit, req).await?;
 
     let gdal_root = resolve_gdal_root_opt(m);
     let options = crate::split_export::SplitExportOptions {
@@ -3538,31 +3354,18 @@ async fn export_split_by_attribute_tool(
         conflict_policy,
         crs: crs.clone(),
     };
+    let format_for_exec = format.clone();
     let exec_result = tokio::task::spawn_blocking(move || {
-        let export_features = if format != "shp_zip" {
-            if let Some(target_crs) = crs
-                .as_deref()
-                .map(str::trim)
-                .filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case("EPSG:4326"))
-            {
-                let root = match gdal_root {
-                    Some(path) => path,
-                    None => crate::proj_crs::default_runtime_root()?,
-                };
-                Some(crate::proj_crs::reproject_features(
-                    &root,
-                    &features,
-                    "EPSG:4326",
-                    target_crs,
-                )?)
-            } else {
-                None
-            }
+        let slice = if format_for_exec != "shp_zip" {
+            maybe_reproject_from_wgs84(
+                gdal_root.as_deref(),
+                &features,
+                crs.as_deref().unwrap_or("EPSG:4326"),
+            )?
         } else {
-            None
+            std::borrow::Cow::Borrowed(features.as_slice())
         };
-        let slice = export_features.as_deref().unwrap_or(features.as_slice());
-        crate::split_export::execute_split_export(slice, &options)
+        crate::split_export::execute_split_export(slice.as_ref(), &options)
     })
     .await
     .map_err(|_| "拆分导出任务异常".to_owned())?;
@@ -3570,29 +3373,11 @@ async fn export_split_by_attribute_tool(
     match exec_result {
         Ok(res) => {
             let bytes_written: u64 = res.written_files.iter().map(|f| f.bytes as u64).sum();
-            m.log_l3_audit(
-                "export_split_by_attribute",
-                "ok",
-                true,
-                &dir_name,
-                &res.format,
-                res.written_files.len(),
-                bytes_written,
-                "批量拆分导出完成",
-            );
+            audit.ok(res.written_files.len(), bytes_written, "批量拆分导出完成");
             serde_json::to_value(&res).map_err(|_| "序列化拆分导出结果失败".into())
         }
         Err(err) => {
-            m.log_l3_audit(
-                "export_split_by_attribute",
-                "error",
-                true,
-                &dir_name,
-                args["format"].as_str().unwrap_or(""),
-                0,
-                0,
-                "批量拆分导出失败",
-            );
+            audit.fail("error", true, "批量拆分导出失败");
             Err(err)
         }
     }
@@ -3609,6 +3394,27 @@ fn resolve_gdal_root_opt(m: &GisMcp) -> Option<PathBuf> {
         let _ = m;
         crate::proj_crs::default_runtime_root().ok()
     }
+}
+
+fn maybe_reproject_from_wgs84<'a>(
+    gdal_root: Option<&std::path::Path>,
+    features: &'a [Value],
+    target_crs: &str,
+) -> Result<std::borrow::Cow<'a, [Value]>, String> {
+    let normalized = target_crs.trim();
+    if normalized.is_empty() || normalized.eq_ignore_ascii_case("EPSG:4326") {
+        return Ok(std::borrow::Cow::Borrowed(features));
+    }
+    let root = match gdal_root {
+        Some(path) => path.to_path_buf(),
+        None => crate::proj_crs::default_runtime_root()?,
+    };
+    Ok(std::borrow::Cow::Owned(crate::proj_crs::reproject_features(
+        &root,
+        features,
+        "EPSG:4326",
+        normalized,
+    )?))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3631,49 +3437,25 @@ fn export_layer_blocking(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("EPSG:4326");
-    let get_root = || -> Result<PathBuf, String> {
-        match gdal_root {
-            Some(path) => Ok(path.to_path_buf()),
-            None => crate::proj_crs::default_runtime_root(),
-        }
-    };
 
     match format {
         "geojson" => {
-            let reprojected = if !normalized_crs.eq_ignore_ascii_case("EPSG:4326") {
-                let root = get_root()?;
-                Some(crate::proj_crs::reproject_features(
-                    &root,
-                    features,
-                    "EPSG:4326",
-                    normalized_crs,
-                )?)
-            } else {
-                None
-            };
-            let slice = reprojected.as_deref().unwrap_or(features);
+            let slice = maybe_reproject_from_wgs84(gdal_root, features, normalized_crs)?;
             let fc = json!({
                 "type": "FeatureCollection",
-                "features": slice,
+                "features": slice.as_ref(),
             });
             let bytes =
                 serde_json::to_vec(&fc).map_err(|e| format!("GeoJSON 序列化失败：{e}"))?;
-            atomic_export_bytes(target, &bytes, overwrite)?;
+            crate::split_export::atomic_export_bytes(target, &bytes, overwrite)?;
             Ok(bytes.len() as u64)
         }
         "gpkg" => {
-            let root = get_root()?;
-            let reprojected = if !normalized_crs.eq_ignore_ascii_case("EPSG:4326") {
-                Some(crate::proj_crs::reproject_features(
-                    &root,
-                    features,
-                    "EPSG:4326",
-                    normalized_crs,
-                )?)
-            } else {
-                None
+            let root = match gdal_root {
+                Some(path) => path.to_path_buf(),
+                None => crate::proj_crs::default_runtime_root()?,
             };
-            let slice = reprojected.as_deref().unwrap_or(features);
+            let slice = maybe_reproject_from_wgs84(Some(&root), features, normalized_crs)?;
             let resolved_layer = layer_name
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -3690,7 +3472,7 @@ fn export_layer_blocking(
                     &temp,
                     &resolved_layer,
                     normalized_crs,
-                    slice,
+                    slice.as_ref(),
                 );
                 if let Err(err) = write_res {
                     let _ = std::fs::remove_file(&temp);
@@ -3706,7 +3488,7 @@ fn export_layer_blocking(
                     target,
                     &resolved_layer,
                     normalized_crs,
-                    slice,
+                    slice.as_ref(),
                 )?;
             }
             let len = std::fs::metadata(target).map(|m| m.len()).unwrap_or(0);
@@ -3725,363 +3507,23 @@ fn export_layer_blocking(
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "layer".to_owned());
             let bytes = crate::shapefile_export::build_zip_crs(features, &stem, normalized_crs)?;
-            atomic_export_bytes(target, &bytes, overwrite)?;
+            crate::split_export::atomic_export_bytes(target, &bytes, overwrite)?;
             Ok(bytes.len() as u64)
         }
         "csv_wkt" => {
-            let reprojected = if !normalized_crs.eq_ignore_ascii_case("EPSG:4326") {
-                let root = get_root()?;
-                Some(crate::proj_crs::reproject_features(
-                    &root,
-                    features,
-                    "EPSG:4326",
-                    normalized_crs,
-                )?)
-            } else {
-                None
-            };
-            let slice = reprojected.as_deref().unwrap_or(features);
-            let bytes = serialize_features_csv_wkt(slice)?;
-            atomic_export_bytes(target, &bytes, overwrite)?;
+            let slice = maybe_reproject_from_wgs84(gdal_root, features, normalized_crs)?;
+            let bytes = crate::split_export::serialize_features_csv_wkt(slice.as_ref())?;
+            crate::split_export::atomic_export_bytes(target, &bytes, overwrite)?;
             Ok(bytes.len() as u64)
         }
         "csv_xy" => {
-            let reprojected = if !normalized_crs.eq_ignore_ascii_case("EPSG:4326") {
-                let root = get_root()?;
-                Some(crate::proj_crs::reproject_features(
-                    &root,
-                    features,
-                    "EPSG:4326",
-                    normalized_crs,
-                )?)
-            } else {
-                None
-            };
-            let slice = reprojected.as_deref().unwrap_or(features);
-            let bytes = serialize_features_csv_xy(slice)?;
-            atomic_export_bytes(target, &bytes, overwrite)?;
+            let slice = maybe_reproject_from_wgs84(gdal_root, features, normalized_crs)?;
+            let bytes = crate::split_export::serialize_features_csv_xy(slice.as_ref())?;
+            crate::split_export::atomic_export_bytes(target, &bytes, overwrite)?;
             Ok(bytes.len() as u64)
         }
         _ => Err("不支持的导出格式".into()),
     }
-}
-
-fn atomic_export_bytes(target: &std::path::Path, bytes: &[u8], overwrite: bool) -> Result<(), String> {
-    use std::io::Write;
-    let temp = target.with_file_name(format!(".zgis-export-{}.tmp", uuid::Uuid::new_v4()));
-    let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)
-            .map_err(|e| format!("创建临时导出文件失败：{e}"))?;
-        file.write_all(bytes)
-            .map_err(|e| format!("写入临时导出文件失败：{e}"))?;
-        file.sync_all()
-            .map_err(|e| format!("同步导出文件落盘失败：{e}"))?;
-        drop(file);
-        if overwrite {
-            crate::replace_file(&temp, target)?;
-        } else {
-            crate::publish_new(&temp, target)?;
-            #[cfg(not(windows))]
-            let _ = std::fs::remove_file(&temp);
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    result
-}
-
-fn collect_export_columns(features: &[Value]) -> Vec<String> {
-    let mut cols = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for feature in features {
-        if let Some(props) = feature.get("properties").and_then(Value::as_object) {
-            for key in props.keys() {
-                if seen.insert(key.clone()) {
-                    cols.push(key.clone());
-                }
-            }
-        }
-    }
-    cols
-}
-
-fn pick_export_column(existing: &[String], preferred: &str, fallback: &str) -> String {
-    if !existing.iter().any(|c| c.eq_ignore_ascii_case(preferred)) {
-        return preferred.to_owned();
-    }
-    let mut candidate = fallback.to_owned();
-    let mut idx = 2usize;
-    while existing.iter().any(|c| c.eq_ignore_ascii_case(&candidate)) {
-        candidate = format!("{fallback}_{idx}");
-        idx += 1;
-    }
-    candidate
-}
-
-fn format_export_csv_cell(value: Option<&Value>) -> String {
-    match value {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Number(n)) => n.to_string(),
-        Some(Value::Bool(b)) => if *b { "true" } else { "false" }.to_owned(),
-        Some(other) => serde_json::to_string(other).unwrap_or_default(),
-    }
-}
-
-fn export_coord_pair(coord: &Value) -> Result<(String, bool), String> {
-    let arr = coord.as_array().ok_or("坐标必须为数组")?;
-    if ![2, 3].contains(&arr.len()) {
-        return Err("仅支持二维或三维 XYZ 坐标".into());
-    }
-    let x = arr[0]
-        .as_f64()
-        .filter(|v| v.is_finite())
-        .ok_or("无效 X 坐标")?;
-    let y = arr[1]
-        .as_f64()
-        .filter(|v| v.is_finite())
-        .ok_or("无效 Y 坐标")?;
-    if arr.len() == 3 {
-        let z = arr[2]
-            .as_f64()
-            .filter(|v| v.is_finite())
-            .ok_or("无效 Z 坐标")?;
-        Ok((format!("{x} {y} {z}"), true))
-    } else {
-        Ok((format!("{x} {y}"), false))
-    }
-}
-
-fn export_coord_seq(coords: &Value) -> Result<(String, bool), String> {
-    let arr = coords.as_array().ok_or("坐标序列必须为数组")?;
-    if arr.is_empty() {
-        return Err("不支持空坐标序列".into());
-    }
-    let mut has_z = false;
-    let mut parts = Vec::with_capacity(arr.len());
-    for item in arr {
-        let (pt, z) = export_coord_pair(item)?;
-        has_z |= z;
-        parts.push(pt);
-    }
-    Ok((parts.join(", "), has_z))
-}
-
-fn export_ring_list(rings: &Value) -> Result<(String, bool), String> {
-    let arr = rings.as_array().ok_or("环集合必须为数组")?;
-    if arr.is_empty() {
-        return Err("不支持空多边形".into());
-    }
-    let mut has_z = false;
-    let mut parts = Vec::with_capacity(arr.len());
-    for ring in arr {
-        let (seq, z) = export_coord_seq(ring)?;
-        has_z |= z;
-        parts.push(format!("({seq})"));
-    }
-    Ok((parts.join(", "), has_z))
-}
-
-fn export_geometry_to_wkt(geometry: &Value) -> Result<String, String> {
-    if geometry.is_null() {
-        return Ok(String::new());
-    }
-    let kind = geometry
-        .get("type")
-        .and_then(Value::as_str)
-        .ok_or("无效几何：缺少 type")?;
-    let coords = geometry
-        .get("coordinates")
-        .ok_or("无效几何：缺少 coordinates")?;
-    match kind {
-        "Point" => {
-            let (pt, z) = export_coord_pair(coords)?;
-            Ok(if z {
-                format!("POINT Z ({pt})")
-            } else {
-                format!("POINT ({pt})")
-            })
-        }
-        "MultiPoint" => {
-            let arr = coords.as_array().ok_or("MultiPoint 坐标必须为数组")?;
-            if arr.is_empty() {
-                return Err("不支持空 MultiPoint".into());
-            }
-            let mut has_z = false;
-            let mut parts = Vec::with_capacity(arr.len());
-            for item in arr {
-                let (pt, z) = export_coord_pair(item)?;
-                has_z |= z;
-                parts.push(format!("({pt})"));
-            }
-            Ok(if has_z {
-                format!("MULTIPOINT Z ({})", parts.join(", "))
-            } else {
-                format!("MULTIPOINT ({})", parts.join(", "))
-            })
-        }
-        "LineString" => {
-            let (seq, z) = export_coord_seq(coords)?;
-            Ok(if z {
-                format!("LINESTRING Z ({seq})")
-            } else {
-                format!("LINESTRING ({seq})")
-            })
-        }
-        "MultiLineString" => {
-            let (list, z) = export_ring_list(coords)?;
-            Ok(if z {
-                format!("MULTILINESTRING Z ({list})")
-            } else {
-                format!("MULTILINESTRING ({list})")
-            })
-        }
-        "Polygon" => {
-            let (list, z) = export_ring_list(coords)?;
-            Ok(if z {
-                format!("POLYGON Z ({list})")
-            } else {
-                format!("POLYGON ({list})")
-            })
-        }
-        "MultiPolygon" => {
-            let arr = coords.as_array().ok_or("MultiPolygon 坐标必须为数组")?;
-            if arr.is_empty() {
-                return Err("不支持空 MultiPolygon".into());
-            }
-            let mut has_z = false;
-            let mut parts = Vec::with_capacity(arr.len());
-            for poly in arr {
-                let (rings, z) = export_ring_list(poly)?;
-                has_z |= z;
-                parts.push(format!("({rings})"));
-            }
-            Ok(if has_z {
-                format!("MULTIPOLYGON Z ({})", parts.join(", "))
-            } else {
-                format!("MULTIPOLYGON ({})", parts.join(", "))
-            })
-        }
-        _ => Err(format!("暂不支持将 {kind} 导出为 WKT")),
-    }
-}
-
-fn serialize_features_csv_wkt(features: &[Value]) -> Result<Vec<u8>, String> {
-    let prop_cols = collect_export_columns(features);
-    let wkt_col = pick_export_column(&prop_cols, "wkt", "_wkt");
-    let mut writer = csv::Writer::from_writer(Vec::new());
-    let mut headers = prop_cols.clone();
-    headers.push(wkt_col);
-    writer
-        .write_record(&headers)
-        .map_err(|e| format!("写入 CSV 表头失败：{e}"))?;
-    for feature in features {
-        let props = feature.get("properties").and_then(Value::as_object);
-        let mut row = Vec::with_capacity(headers.len());
-        for col in &prop_cols {
-            row.push(format_export_csv_cell(props.and_then(|m| m.get(col))));
-        }
-        let geom = feature.get("geometry").unwrap_or(&Value::Null);
-        row.push(export_geometry_to_wkt(geom)?);
-        writer
-            .write_record(&row)
-            .map_err(|e| format!("写入 CSV 数据行失败：{e}"))?;
-    }
-    writer
-        .into_inner()
-        .map_err(|e| format!("完成 CSV 缓冲失败：{e}"))
-}
-
-fn serialize_features_csv_xy(features: &[Value]) -> Result<Vec<u8>, String> {
-    let prop_cols = collect_export_columns(features);
-    let mut has_z = false;
-    let mut coords_list: Vec<Option<(f64, f64, Option<f64>)>> = Vec::with_capacity(features.len());
-    for feature in features {
-        let geom = feature.get("geometry").unwrap_or(&Value::Null);
-        if geom.is_null() {
-            coords_list.push(None);
-            continue;
-        }
-        if geom.get("type").and_then(Value::as_str) != Some("Point") {
-            return Err(
-                "csv_xy 格式仅支持 Point 点要素或空几何，其他几何类型请改用 csv_wkt".into(),
-            );
-        }
-        let coords = geom
-            .get("coordinates")
-            .and_then(Value::as_array)
-            .ok_or("Point 几何缺少有效 coordinates")?;
-        if ![2, 3].contains(&coords.len()) {
-            return Err("仅支持二维或三维 XYZ 点坐标".into());
-        }
-        let x = coords[0]
-            .as_f64()
-            .filter(|v| v.is_finite())
-            .ok_or("无效 X 坐标")?;
-        let y = coords[1]
-            .as_f64()
-            .filter(|v| v.is_finite())
-            .ok_or("无效 Y 坐标")?;
-        let z = if coords.len() == 3 {
-            has_z = true;
-            Some(
-                coords[2]
-                    .as_f64()
-                    .filter(|v| v.is_finite())
-                    .ok_or("无效 Z 坐标")?,
-            )
-        } else {
-            None
-        };
-        coords_list.push(Some((x, y, z)));
-    }
-    let x_col = pick_export_column(&prop_cols, "x", "_geom_x");
-    let y_col = pick_export_column(&prop_cols, "y", "_geom_y");
-    let z_col = has_z.then(|| pick_export_column(&prop_cols, "z", "_geom_z"));
-    let mut writer = csv::Writer::from_writer(Vec::new());
-    let mut headers = prop_cols.clone();
-    headers.push(x_col);
-    headers.push(y_col);
-    if let Some(zc) = &z_col {
-        headers.push(zc.clone());
-    }
-    writer
-        .write_record(&headers)
-        .map_err(|e| format!("写入 CSV 表头失败：{e}"))?;
-    for (feature, coord) in features.iter().zip(coords_list) {
-        let props = feature.get("properties").and_then(Value::as_object);
-        let mut row = Vec::with_capacity(headers.len());
-        for col in &prop_cols {
-            row.push(format_export_csv_cell(props.and_then(|m| m.get(col))));
-        }
-        match coord {
-            Some((x, y, z)) => {
-                row.push(x.to_string());
-                row.push(y.to_string());
-                if z_col.is_some() {
-                    row.push(z.map(|v| v.to_string()).unwrap_or_default());
-                }
-            }
-            None => {
-                row.push(String::new());
-                row.push(String::new());
-                if z_col.is_some() {
-                    row.push(String::new());
-                }
-            }
-        }
-        writer
-            .write_record(&row)
-            .map_err(|e| format!("写入 CSV 数据行失败：{e}"))?;
-    }
-    writer
-        .into_inner()
-        .map_err(|e| format!("完成 CSV 缓冲失败：{e}"))
 }
 fn bounded_sample_limited(features: &[Value], max_items: usize) -> Vec<Value> {
     if max_items == 0 {

@@ -83,6 +83,7 @@ import {
   Modal,
   errorText,
   nativeTextTarget,
+  normalizeGeoFeatures,
   stringify,
 } from "./components/AppPrimitives";
 import { useWindowChrome } from "./hooks/useWindowChrome";
@@ -126,7 +127,6 @@ import {
   geometryFromWkt,
   makeLayer,
   parseProperties,
-  importGeoJSON,
 } from "./domain/core";
 import type { DocumentLayer, GeoFeature, ImportOptions } from "./domain/types";
 import { parseInWorker, cancelParsing } from "./workers";
@@ -1092,12 +1092,7 @@ export default function App() {
             const featureList = Array.isArray(item.features)
               ? item.features
               : [];
-            const geoFeatures = importGeoJSON(
-              JSON.stringify({
-                type: "FeatureCollection",
-                features: featureList,
-              }),
-            );
+            const geoFeatures = normalizeGeoFeatures(featureList);
             return makeLayer(name, geoFeatures, "geojson", {
               dirty: true,
               warnings: ["按属性拆分的内存副本，核对后可保存或导出。"],
@@ -1243,12 +1238,7 @@ export default function App() {
       .map((result) =>
         makeLayer(
           result.name,
-          importGeoJSON(
-            JSON.stringify({
-              type: "FeatureCollection",
-              features: result.features,
-            }),
-          ),
+          normalizeGeoFeatures(result.features),
           "geojson",
           {
             id: `mcp-publication-${result.id}`,
@@ -1513,7 +1503,7 @@ export default function App() {
       omitEditSession ? undefined : sessionRef.current,
     );
     // 小快照日志覆盖原生写入前的强退窗口；大快照只走原生二进制备份。
-    writeRecoveryJournal(content);
+    writeRecoveryJournal(content, undefined, documents);
     return persistSnapshot(content, true);
   }
   function persistSnapshot(content: TextContent, barrier = false) {
@@ -1661,18 +1651,19 @@ export default function App() {
       unlisten?.();
     };
   }, []);
-  useEffect(() => {
-    if (
-      !desktop ||
-      !recoveryReady ||
-      recoveryBlocked.current ||
-      restoringSession.current ||
-      exitPending.current ||
-      busy
-    )
-      return;
-    const timer = setTimeout(() => {
-      if (exitPending.current || busyRef.current) return;
+  const recoveryPending = useRef(false);
+  const recoveryTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
+    undefined,
+  );
+  const scheduleRecoverySnapshot = useCallback(() => {
+    clearTimeout(recoveryTimer.current);
+    recoveryTimer.current = setTimeout(() => {
+      recoveryTimer.current = undefined;
+      if (exitPending.current || busyRef.current) {
+        if (!exitPending.current) recoveryPending.current = true;
+        return;
+      }
+      recoveryPending.current = false;
       let content: TextContent;
       try {
         content = snapshotWorkspaceContent(
@@ -1680,7 +1671,7 @@ export default function App() {
           currentTree.current,
           sessionRef.current,
         );
-        writeRecoveryJournal(content);
+        writeRecoveryJournal(content, undefined, currentLayers.current);
       } catch (reason) {
         setError("恢复副本保存失败：" + errorText(reason));
         return;
@@ -1688,22 +1679,64 @@ export default function App() {
       // debounce 后才准备安全元数据；传输队列只保留源引用，不保留完整正文。
       void persistSnapshot(content).catch(() => setStatus("恢复副本保存失败"));
     }, 150);
-    return () => clearTimeout(timer);
+  }, []);
+  useEffect(() => () => clearTimeout(recoveryTimer.current), []);
+  // 仅在持久化数据或编辑草稿变化时触发全量恢复快照；纯 UI 选中/工具/普通弹窗切换不重写 50 MB 副本。
+  const editingSnapping = editingLayerId ? snapping : false;
+  const panelDraftKind =
+    editingLayerId &&
+    !featurePreview &&
+    (draftModal === "json" || draftModal === "wkt") &&
+    selectedId
+      ? draftModal
+      : null;
+  const panelDraftFeatureId = panelDraftKind ? selectedId : undefined;
+  const panelDraftText = panelDraftKind
+    ? panelDraftKind === "json"
+      ? propertyText
+      : wktText
+    : undefined;
+  useEffect(() => {
+    if (
+      !desktop ||
+      !recoveryReady ||
+      recoveryBlocked.current ||
+      restoringSession.current ||
+      exitPending.current
+    )
+      return;
+    if (busy) {
+      recoveryPending.current = true;
+      clearTimeout(recoveryTimer.current);
+      return;
+    }
+    scheduleRecoverySnapshot();
   }, [
     layers,
     tree,
     recoveryReady,
-    modal,
-    busy,
     editingLayerId,
-    selectedId,
-    tool,
-    snapping,
+    editingSnapping,
     drawDraft,
     cellDraft,
-    propertyText,
-    wktText,
+    panelDraftKind,
+    panelDraftFeatureId,
+    panelDraftText,
+    scheduleRecoverySnapshot,
   ]);
+  useEffect(() => {
+    if (
+      busy ||
+      !recoveryPending.current ||
+      !desktop ||
+      !recoveryReady ||
+      recoveryBlocked.current ||
+      restoringSession.current ||
+      exitPending.current
+    )
+      return;
+    scheduleRecoverySnapshot();
+  }, [busy, recoveryReady, scheduleRecoverySnapshot]);
   useEffect(() => {
     const handler = (event: BeforeUnloadEvent) => {
       if (!desktop && (Boolean(editingLayerId) || cellDraft !== null)) {
@@ -1857,7 +1890,12 @@ export default function App() {
         result.type === "FeatureCollection" &&
         Array.isArray(result.features)
       ) {
-        const features = importGeoJSON(JSON.stringify(restoreAnalysisSourceIds(request.operation, result, input)));
+        const restored = restoreAnalysisSourceIds(
+          request.operation,
+          result,
+          input,
+        );
+        const features = normalizeGeoFeatures(restored.features);
         const layer = makeLayer(
           /\.geojson$/i.test(name) ? name : `${name}.geojson`,
           features,

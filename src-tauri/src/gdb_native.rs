@@ -13,6 +13,7 @@ use std::{
 };
 #[cfg(not(target_os = "emscripten"))]
 use std::{
+    collections::VecDeque,
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -66,7 +67,7 @@ struct GpkgApi {
     OGR_F_SetFieldDouble: unsafe extern "C" fn(Handle, c_int, c_double),
     OGR_F_SetFieldNull: unsafe extern "C" fn(Handle, c_int),
     OGR_F_SetGeometryDirectly: unsafe extern "C" fn(Handle, Handle) -> c_int,
-    OGR_G_CreateFromWkt: unsafe extern "C" fn(*mut *mut c_char, Handle, *mut Handle) -> c_int,
+    OGR_G_CreateFromWkb: unsafe extern "C" fn(*const c_void, Handle, *mut Handle, c_int) -> c_int,
     OGR_G_DestroyGeometry: unsafe extern "C" fn(Handle),
     OGR_L_CreateFeature: unsafe extern "C" fn(Handle, Handle) -> c_int,
 }
@@ -102,12 +103,26 @@ impl GpkgApi {
             OGR_F_SetFieldDouble: sym!(OGR_F_SetFieldDouble: unsafe extern "C" fn(Handle, c_int, c_double)),
             OGR_F_SetFieldNull: sym!(OGR_F_SetFieldNull: unsafe extern "C" fn(Handle, c_int)),
             OGR_F_SetGeometryDirectly: sym!(OGR_F_SetGeometryDirectly: unsafe extern "C" fn(Handle, Handle) -> c_int),
-            OGR_G_CreateFromWkt: sym!(OGR_G_CreateFromWkt: unsafe extern "C" fn(*mut *mut c_char, Handle, *mut Handle) -> c_int),
+            OGR_G_CreateFromWkb: sym!(OGR_G_CreateFromWkb: unsafe extern "C" fn(*const c_void, Handle, *mut Handle, c_int) -> c_int),
             OGR_G_DestroyGeometry: sym!(OGR_G_DestroyGeometry: unsafe extern "C" fn(Handle)),
             OGR_L_CreateFeature: sym!(OGR_L_CreateFeature: unsafe extern "C" fn(Handle, Handle) -> c_int),
         }))
     }
 }
+
+#[cfg(not(target_os = "emscripten"))]
+const CRS_TRANSFORM_CACHE_CAPACITY: usize = 32;
+
+#[cfg(not(target_os = "emscripten"))]
+struct CachedCrsTransform {
+    key: (String, String),
+    stages: Vec<Handle>,
+    target_is_geog: bool,
+    approximate_datum: bool,
+}
+
+#[cfg(not(target_os = "emscripten"))]
+unsafe impl Send for CachedCrsTransform {}
 
 macro_rules! gdal_api {
     ($($name:ident: unsafe extern "C" fn($($arg:ty),*) $(-> $ret:ty)?;)+) => {
@@ -117,7 +132,23 @@ macro_rules! gdal_api {
             #[cfg(not(target_os = "emscripten"))]
             gpkg: Option<GpkgApi>,
             #[cfg(not(target_os = "emscripten"))]
+            crs_cache: Mutex<VecDeque<CachedCrsTransform>>,
+            #[cfg(not(target_os = "emscripten"))]
             _library: Library,
+        }
+        #[cfg(not(target_os = "emscripten"))]
+        impl Drop for Gdal {
+            fn drop(&mut self) {
+                if let Ok(mut cache) = self.crs_cache.lock() {
+                    for entry in cache.drain(..) {
+                        for handle in entry.stages {
+                            if !handle.is_null() {
+                                unsafe { (self.OCTDestroyCoordinateTransformation)(handle); }
+                            }
+                        }
+                    }
+                }
+            }
         }
         #[cfg(target_os = "emscripten")]
         #[allow(non_snake_case)]
@@ -131,7 +162,7 @@ macro_rules! gdal_api {
             unsafe fn from_library(library: Library) -> Result<Self, String> {
                 $(let $name = *library.get::<unsafe extern "C" fn($($arg),*) $(-> $ret)?>(concat!(stringify!($name), "\0").as_bytes()).map_err(|_| concat!("GDB_RUNTIME_INVALID: missing ", stringify!($name)))?;)+
                 let gpkg = GpkgApi::try_from_library(&library)?;
-                Ok(Self { $($name,)+ gpkg, _library: library })
+                Ok(Self { $($name,)+ gpkg, crs_cache: Mutex::new(VecDeque::with_capacity(CRS_TRANSFORM_CACHE_CAPACITY)), _library: library })
             }
             #[cfg(target_os = "emscripten")]
             fn from_static() -> Self { Self { $($name: gdal_link::$name,)+ } }
@@ -339,6 +370,12 @@ impl Drop for SpatialRef<'_> {
     }
 }
 struct CoordTransform<'a> { api: &'a Gdal, handle: Handle }
+impl CoordTransform<'_> {
+    #[cfg(not(target_os = "emscripten"))]
+    fn into_raw(mut self) -> Handle {
+        std::mem::replace(&mut self.handle, ptr::null_mut())
+    }
+}
 impl Drop for CoordTransform<'_> {
     fn drop(&mut self) {
         if !self.handle.is_null() {
@@ -401,12 +438,38 @@ impl<'a> Transformation<'a> {
             Ok(result)
         }
     }
-    fn point(&self, mut x: f64, mut y: f64) -> Result<[f64; 2], String> {
-        if !x.is_finite() || !y.is_finite() { return Err("GDB_COORDINATE_INVALID: non-finite source coordinate".into()); }
-        if unsafe { (self.api.OCTTransform)(self.forward, 1, &mut x, &mut y, ptr::null_mut()) } == 0 || !x.is_finite() || !y.is_finite() || !(-180.0..=180.0).contains(&x) || !(-90.0..=90.0).contains(&y) {
-            return Err("GDB_CRS_TRANSFORM_FAILED: source coordinate cannot be converted reliably to WGS84".into());
+    fn transform_batch(&self, xs: &mut [f64], ys: &mut [f64]) -> Result<(), String> {
+        debug_assert_eq!(xs.len(), ys.len());
+        const CHUNK: usize = 4096;
+        for (xc, yc) in xs.chunks_mut(CHUNK).zip(ys.chunks_mut(CHUNK)) {
+            for (&x, &y) in xc.iter().zip(yc.iter()) {
+                if !x.is_finite() || !y.is_finite() {
+                    return Err("GDB_COORDINATE_INVALID: non-finite source coordinate".into());
+                }
+            }
+            if unsafe {
+                (self.api.OCTTransform)(
+                    self.forward,
+                    xc.len() as c_int,
+                    xc.as_mut_ptr(),
+                    yc.as_mut_ptr(),
+                    ptr::null_mut(),
+                )
+            } == 0
+            {
+                return Err("GDB_CRS_TRANSFORM_FAILED: source coordinate cannot be converted reliably to WGS84".into());
+            }
+            for (&x, &y) in xc.iter().zip(yc.iter()) {
+                if !x.is_finite()
+                    || !y.is_finite()
+                    || !(-180.0..=180.0).contains(&x)
+                    || !(-90.0..=90.0).contains(&y)
+                {
+                    return Err("GDB_CRS_TRANSFORM_FAILED: source coordinate cannot be converted reliably to WGS84".into());
+                }
+            }
         }
-        Ok([x, y])
+        Ok(())
     }
     fn filter(&self, layer: Handle, bounds: [f64; 4]) -> Result<(), String> {
         let [mut west, mut south, mut east, mut north] = [0.0; 4];
@@ -469,6 +532,41 @@ impl Budget {
         Ok(())
     }
 }
+unsafe fn read_point_sequence(
+    api: &Gdal,
+    handle: Handle,
+    count: c_int,
+    z: bool,
+    transform: &Transformation<'_>,
+) -> Result<Vec<Value>, String> {
+    let n = count as usize;
+    let mut xs = Vec::with_capacity(n);
+    let mut ys = Vec::with_capacity(n);
+    let mut zs = if z { Vec::with_capacity(n) } else { Vec::new() };
+    for i in 0..count {
+        xs.push((api.OGR_G_GetX)(handle, i));
+        ys.push((api.OGR_G_GetY)(handle, i));
+        if z {
+            let zv = (api.OGR_G_GetZ)(handle, i);
+            if !zv.is_finite() {
+                return Err("GDB_COORDINATE_INVALID: non-finite elevation".into());
+            }
+            zs.push(zv);
+        }
+    }
+    transform.transform_batch(&mut xs, &mut ys)?;
+    let mut positions = Vec::with_capacity(n);
+    if z {
+        for i in 0..n {
+            positions.push(Value::Array(vec![json!(xs[i]), json!(ys[i]), json!(zs[i])]));
+        }
+    } else {
+        for i in 0..n {
+            positions.push(Value::Array(vec![json!(xs[i]), json!(ys[i])]));
+        }
+    }
+    Ok(positions)
+}
 fn geometry(api: &Gdal, handle: Handle, transform: &Transformation<'_>, budget: &mut Budget) -> Result<Value, String> {
     if handle.is_null() { return Ok(Value::Null); }
     unsafe {
@@ -481,16 +579,52 @@ fn geometry(api: &Gdal, handle: Handle, transform: &Transformation<'_>, budget: 
                 let count = (api.OGR_G_GetPointCount)(handle);
                 if count < 0 || kind == 1 && count != 1 { return Err("GDB_GEOMETRY_INVALID: invalid point count".into()); }
                 budget.add(count as usize)?;
-                let mut positions = Vec::with_capacity(count as usize);
-                for i in 0..count {
-                    let [x, y] = transform.point((api.OGR_G_GetX)(handle, i), (api.OGR_G_GetY)(handle, i))?;
-                    let mut position = vec![json!(x), json!(y)];
-                    if z { let z = (api.OGR_G_GetZ)(handle, i); if !z.is_finite() { return Err("GDB_COORDINATE_INVALID: non-finite elevation".into()); } position.push(json!(z)); }
-                    positions.push(Value::Array(position));
-                }
+                let mut positions = read_point_sequence(api, handle, count, z, transform)?;
                 if kind == 1 { positions.remove(0) } else { Value::Array(positions) }
             }
-            3..=6 => {
+            4 => {
+                let count = (api.OGR_G_GetGeometryCount)(handle);
+                if count < 0 || count as usize > MAX_FEATURE_COORDS { return Err("GDB_GEOMETRY_LIMIT: too many geometry parts".into()); }
+                let n = count as usize;
+                let mut xs = Vec::with_capacity(n);
+                let mut ys = Vec::with_capacity(n);
+                let mut zs = if z { Vec::with_capacity(n) } else { Vec::new() };
+                for i in 0..count {
+                    let child = (api.OGR_G_GetGeometryRef)(handle, i);
+                    if child.is_null() { return Err("GDB_GEOMETRY_INVALID: missing geometry part".into()); }
+                    let (child_kind, child_measured) = geometry_kind((api.OGR_G_GetGeometryType)(child));
+                    if child_kind != 1 || child_measured || (api.OGR_G_IsMeasured)(child) != 0 || ((api.OGR_G_Is3D)(child) != 0) != z {
+                        return Err("GDB_GEOMETRY_INVALID: inconsistent multi-geometry type or coordinate dimensions".into());
+                    }
+                    if (api.OGR_G_IsEmpty)(child) != 0 {
+                        return Err("GDB_GEOMETRY_UNSUPPORTED: empty non-null geometry cannot be represented faithfully".into());
+                    }
+                    if (api.OGR_G_GetPointCount)(child) != 1 {
+                        return Err("GDB_GEOMETRY_INVALID: invalid point count".into());
+                    }
+                    budget.add(1)?;
+                    xs.push((api.OGR_G_GetX)(child, 0));
+                    ys.push((api.OGR_G_GetY)(child, 0));
+                    if z {
+                        let zv = (api.OGR_G_GetZ)(child, 0);
+                        if !zv.is_finite() { return Err("GDB_COORDINATE_INVALID: non-finite elevation".into()); }
+                        zs.push(zv);
+                    }
+                }
+                transform.transform_batch(&mut xs, &mut ys)?;
+                let mut parts = Vec::with_capacity(n);
+                if z {
+                    for i in 0..n {
+                        parts.push(Value::Array(vec![json!(xs[i]), json!(ys[i]), json!(zs[i])]));
+                    }
+                } else {
+                    for i in 0..n {
+                        parts.push(Value::Array(vec![json!(xs[i]), json!(ys[i])]));
+                    }
+                }
+                Value::Array(parts)
+            }
+            3 | 5 | 6 => {
                 let count = (api.OGR_G_GetGeometryCount)(handle);
                 if count < 0 || count as usize > MAX_FEATURE_COORDS { return Err("GDB_GEOMETRY_LIMIT: too many geometry parts".into()); }
                 let mut parts = Vec::with_capacity(count as usize);
@@ -499,7 +633,7 @@ fn geometry(api: &Gdal, handle: Handle, transform: &Transformation<'_>, budget: 
                     if child.is_null() { return Err("GDB_GEOMETRY_INVALID: missing geometry part".into()); }
                     if kind != 3 {
                         let (child_kind, child_measured) = geometry_kind((api.OGR_G_GetGeometryType)(child));
-                        let expected = match kind { 4 => 1, 5 => 2, _ => 3 };
+                        let expected = if kind == 5 { 2 } else { 3 };
                         if child_kind != expected || child_measured || ((api.OGR_G_Is3D)(child) != 0) != z {
                             return Err("GDB_GEOMETRY_INVALID: inconsistent multi-geometry type or coordinate dimensions".into());
                         }
@@ -509,13 +643,7 @@ fn geometry(api: &Gdal, handle: Handle, transform: &Transformation<'_>, budget: 
                         let count = (api.OGR_G_GetPointCount)(child);
                         if count < 4 { return Err("GDB_GEOMETRY_INVALID: polygon ring has fewer than four positions".into()); }
                         budget.add(count as usize)?;
-                        let mut ring = Vec::with_capacity(count as usize);
-                        for i in 0..count {
-                            let [x, y] = transform.point((api.OGR_G_GetX)(child, i), (api.OGR_G_GetY)(child, i))?;
-                            let mut position = vec![json!(x), json!(y)];
-                            if z { let z = (api.OGR_G_GetZ)(child, i); if !z.is_finite() { return Err("GDB_COORDINATE_INVALID: non-finite elevation".into()); } position.push(json!(z)); }
-                            ring.push(Value::Array(position));
-                        }
+                        let ring = read_point_sequence(api, child, count, z, transform)?;
                         if ring.first() != ring.last() { return Err("GDB_GEOMETRY_INVALID: polygon ring is not closed".into()); }
                         parts.push(Value::Array(ring));
                     } else { parts.push(geometry(api, child, transform, budget)?["coordinates"].take()); }
@@ -934,22 +1062,11 @@ fn epsg_srs<'a>(api: &'a Gdal, code: c_int) -> Result<SpatialRef<'a>, String> {
     Ok(srs)
 }
 
-fn crs_transform(api: &Gdal, request: &Value) -> Result<Value, String> {
-    let from_crs = request
-        .get("fromCrs")
-        .and_then(Value::as_str)
-        .ok_or("CRS_REQUEST_INVALID: missing 'fromCrs'")?;
-    let to_crs = request
-        .get("toCrs")
-        .and_then(Value::as_str)
-        .ok_or("CRS_REQUEST_INVALID: missing 'toCrs'")?;
-    let features = request
-        .get("features")
-        .and_then(Value::as_array)
-        .ok_or("CRS_REQUEST_INVALID: missing 'features' array")?;
-    if features.len() > 100_000 {
-        return Err("CRS_LIMIT_EXCEEDED: at most 100000 features per transform request".into());
-    }
+fn build_crs_transform_stages<'a>(
+    api: &'a Gdal,
+    from_crs: &str,
+    to_crs: &str,
+) -> Result<(Vec<CoordTransform<'a>>, bool, bool), String> {
     let source = parse_srs(api, from_crs)?;
     let target = parse_srs(api, to_crs)?;
     let target_is_geog = unsafe {
@@ -970,7 +1087,7 @@ fn crs_transform(api: &Gdal, request: &Value) -> Result<Value, String> {
     // For CGCS2000 (EPSG:4490) <-> WGS84 (EPSG:4326), PROJ's EPSG database has no public grid/Helmert shift;
     // bridge through exact projection to/from their respective geographic CRS using the documented
     // geocentric CGCS2000 ≈ WGS84 equivalence (all projection math remains strictly non-ballpark).
-    let mut stages: Vec<CoordTransform<'_>> = Vec::with_capacity(2);
+    let mut stages: Vec<CoordTransform<'a>> = Vec::with_capacity(2);
     let mut approximate_datum = false;
     if let Some(direct) = new_exact_transform(api, source.handle, target.handle)? {
         stages.push(direct);
@@ -997,6 +1114,58 @@ fn crs_transform(api: &Gdal, request: &Value) -> Result<Value, String> {
         stages.push(stage2);
         approximate_datum = true;
     }
+    Ok((stages, target_is_geog, approximate_datum))
+}
+
+fn run_crs_stages(
+    api: &Gdal,
+    stages: &[Handle],
+    target_is_geog: bool,
+    xs: &mut [f64],
+    ys: &mut [f64],
+) -> Result<(), String> {
+    if xs.is_empty() {
+        return Ok(());
+    }
+    let count = c_int::try_from(xs.len()).map_err(|_| "CRS_COORDINATE_LIMIT: coordinate count overflow")?;
+    for &ct_handle in stages {
+        let ok = unsafe { (api.OCTTransform)(ct_handle, count, xs.as_mut_ptr(), ys.as_mut_ptr(), ptr::null_mut()) };
+        if ok == 0 {
+            clear_errors();
+            return Err("CRS_TRANSFORM_FAILED: coordinate transformation failed".into());
+        }
+        for (&x, &y) in xs.iter().zip(ys.iter()) {
+            if !x.is_finite() || !y.is_finite() {
+                return Err("CRS_TRANSFORM_FAILED: transformed coordinate is non-finite (NaN/Inf)".into());
+            }
+        }
+    }
+    if target_is_geog {
+        for (&x, &y) in xs.iter().zip(ys.iter()) {
+            if !(-180.0..=180.0).contains(&x) || !(-90.0..=90.0).contains(&y) {
+                return Err("CRS_TRANSFORM_FAILED: transformed geographic coordinate is out of bounds".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn crs_transform(api: &Gdal, request: &Value) -> Result<Value, String> {
+    let from_crs = request
+        .get("fromCrs")
+        .and_then(Value::as_str)
+        .ok_or("CRS_REQUEST_INVALID: missing 'fromCrs'")?;
+    let to_crs = request
+        .get("toCrs")
+        .and_then(Value::as_str)
+        .ok_or("CRS_REQUEST_INVALID: missing 'toCrs'")?;
+    let features = request
+        .get("features")
+        .and_then(Value::as_array)
+        .ok_or("CRS_REQUEST_INVALID: missing 'features' array")?;
+    if features.len() > 100_000 {
+        return Err("CRS_LIMIT_EXCEEDED: at most 100000 features per transform request".into());
+    }
 
     let mut xs = Vec::new();
     let mut ys = Vec::new();
@@ -1013,27 +1182,48 @@ fn crs_transform(api: &Gdal, request: &Value) -> Result<Value, String> {
         output_features.push(feature.clone());
     }
 
+    #[cfg(not(target_os = "emscripten"))]
+    let approximate_datum = {
+        let mut cache = api.crs_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = cache.iter().position(|e| e.key.0 == from_crs && e.key.1 == to_crs) {
+            if pos != 0 {
+                if let Some(entry) = cache.remove(pos) {
+                    cache.push_front(entry);
+                }
+            }
+        } else {
+            let (stages, target_is_geog, approximate_datum) = build_crs_transform_stages(api, from_crs, to_crs)?;
+            let raw_stages: Vec<Handle> = stages.into_iter().map(CoordTransform::into_raw).collect();
+            cache.push_front(CachedCrsTransform {
+                key: (from_crs.to_owned(), to_crs.to_owned()),
+                stages: raw_stages,
+                target_is_geog,
+                approximate_datum,
+            });
+            while cache.len() > CRS_TRANSFORM_CACHE_CAPACITY {
+                if let Some(evicted) = cache.pop_back() {
+                    for handle in evicted.stages {
+                        if !handle.is_null() {
+                            unsafe { (api.OCTDestroyCoordinateTransformation)(handle); }
+                        }
+                    }
+                }
+            }
+        }
+        let entry = cache.front().expect("cached CRS transform present");
+        run_crs_stages(api, &entry.stages, entry.target_is_geog, &mut xs, &mut ys)?;
+        entry.approximate_datum
+    };
+
+    #[cfg(target_os = "emscripten")]
+    let approximate_datum = {
+        let (stages, target_is_geog, approximate_datum) = build_crs_transform_stages(api, from_crs, to_crs)?;
+        let stage_handles: Vec<Handle> = stages.iter().map(|s| s.handle).collect();
+        run_crs_stages(api, &stage_handles, target_is_geog, &mut xs, &mut ys)?;
+        approximate_datum
+    };
+
     if !xs.is_empty() {
-        let count = c_int::try_from(xs.len()).map_err(|_| "CRS_COORDINATE_LIMIT: coordinate count overflow")?;
-        for ct in &stages {
-            let ok = unsafe { (api.OCTTransform)(ct.handle, count, xs.as_mut_ptr(), ys.as_mut_ptr(), ptr::null_mut()) };
-            if ok == 0 {
-                clear_errors();
-                return Err("CRS_TRANSFORM_FAILED: coordinate transformation failed".into());
-            }
-            for (&x, &y) in xs.iter().zip(ys.iter()) {
-                if !x.is_finite() || !y.is_finite() {
-                    return Err("CRS_TRANSFORM_FAILED: transformed coordinate is non-finite (NaN/Inf)".into());
-                }
-            }
-        }
-        if target_is_geog {
-            for (&x, &y) in xs.iter().zip(ys.iter()) {
-                if !(-180.0..=180.0).contains(&x) || !(-90.0..=90.0).contains(&y) {
-                    return Err("CRS_TRANSFORM_FAILED: transformed geographic coordinate is out of bounds".into());
-                }
-            }
-        }
         let mut cursor = 0usize;
         for feature in &mut output_features {
             if let Some(geom) = feature.get_mut("geometry") {
@@ -1118,32 +1308,6 @@ impl InferredFieldType {
 }
 
 #[cfg(not(target_os = "emscripten"))]
-fn format_wkt_position(pos: &Value, expect_z: bool, budget: &mut Budget) -> Result<String, String> {
-    let items = pos.as_array().ok_or("GPKG_GEOMETRY_INVALID: position must be an array")?;
-    if items.len() < 2 {
-        return Err("GPKG_COORDINATE_INVALID: position requires at least [x, y]".into());
-    }
-    if items.len() > 3 {
-        return Err("GPKG_GEOMETRY_UNSUPPORTED: M/ZM 4D coordinates are not supported".into());
-    }
-    let x = items[0].as_f64().ok_or("GPKG_COORDINATE_INVALID: invalid x coordinate")?;
-    let y = items[1].as_f64().ok_or("GPKG_COORDINATE_INVALID: invalid y coordinate")?;
-    if !x.is_finite() || !y.is_finite() {
-        return Err("GPKG_COORDINATE_INVALID: non-finite XY coordinate".into());
-    }
-    budget.add(1)?;
-    if expect_z {
-        let z = items.get(2).and_then(Value::as_f64).unwrap_or(0.0);
-        if !z.is_finite() {
-            return Err("GPKG_COORDINATE_INVALID: non-finite Z elevation".into());
-        }
-        Ok(format!("{x} {y} {z}"))
-    } else {
-        Ok(format!("{x} {y}"))
-    }
-}
-
-#[cfg(not(target_os = "emscripten"))]
 fn detect_geometry_has_z(coords: &Value) -> Result<bool, String> {
     let Some(items) = coords.as_array() else {
         return Err("GPKG_GEOMETRY_INVALID: coordinates must be an array".into());
@@ -1166,77 +1330,140 @@ fn detect_geometry_has_z(coords: &Value) -> Result<bool, String> {
 }
 
 #[cfg(not(target_os = "emscripten"))]
-fn geojson_to_wkt(geom: &Value, budget: &mut Budget) -> Result<(String, c_int), String> {
+fn write_wkb_header(out: &mut Vec<u8>, wkb_type: u32) {
+    out.push(1u8); // NDR little-endian
+    out.extend_from_slice(&wkb_type.to_le_bytes());
+}
+
+#[cfg(not(target_os = "emscripten"))]
+fn write_wkb_u32(out: &mut Vec<u8>, count: usize) -> Result<(), String> {
+    let n = u32::try_from(count).map_err(|_| "GPKG_GEOMETRY_INVALID: coordinate count overflow")?;
+    out.extend_from_slice(&n.to_le_bytes());
+    Ok(())
+}
+
+#[cfg(not(target_os = "emscripten"))]
+fn write_wkb_pos(pos: &Value, expect_z: bool, budget: &mut Budget, out: &mut Vec<u8>) -> Result<(), String> {
+    let items = pos.as_array().ok_or("GPKG_GEOMETRY_INVALID: position must be an array")?;
+    if items.len() < 2 {
+        return Err("GPKG_COORDINATE_INVALID: position requires at least [x, y]".into());
+    }
+    if items.len() > 3 {
+        return Err("GPKG_GEOMETRY_UNSUPPORTED: M/ZM 4D coordinates are not supported".into());
+    }
+    let x = items[0].as_f64().ok_or("GPKG_COORDINATE_INVALID: invalid x coordinate")?;
+    let y = items[1].as_f64().ok_or("GPKG_COORDINATE_INVALID: invalid y coordinate")?;
+    if !x.is_finite() || !y.is_finite() {
+        return Err("GPKG_COORDINATE_INVALID: non-finite XY coordinate".into());
+    }
+    budget.add(1)?;
+    out.extend_from_slice(&x.to_le_bytes());
+    out.extend_from_slice(&y.to_le_bytes());
+    if expect_z {
+        let z = items.get(2).and_then(Value::as_f64).unwrap_or(0.0);
+        if !z.is_finite() {
+            return Err("GPKG_COORDINATE_INVALID: non-finite Z elevation".into());
+        }
+        out.extend_from_slice(&z.to_le_bytes());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "emscripten"))]
+fn write_wkb_seq(seq: &Value, has_z: bool, budget: &mut Budget, out: &mut Vec<u8>) -> Result<(), String> {
+    let items = seq.as_array().ok_or("GPKG_GEOMETRY_INVALID: expected coordinate sequence")?;
+    if items.is_empty() {
+        return Err("GPKG_GEOMETRY_UNSUPPORTED: empty geometry coordinates".into());
+    }
+    write_wkb_u32(out, items.len())?;
+    for p in items {
+        write_wkb_pos(p, has_z, budget, out)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "emscripten"))]
+fn write_wkb_rings(rings: &Value, has_z: bool, budget: &mut Budget, out: &mut Vec<u8>) -> Result<(), String> {
+    let items = rings.as_array().ok_or("GPKG_GEOMETRY_INVALID: expected polygon rings")?;
+    if items.is_empty() {
+        return Err("GPKG_GEOMETRY_UNSUPPORTED: empty polygon".into());
+    }
+    write_wkb_u32(out, items.len())?;
+    for ring in items {
+        let pts = ring.as_array().ok_or("GPKG_GEOMETRY_INVALID: ring must be array")?;
+        if pts.len() < 4 {
+            return Err("GPKG_GEOMETRY_INVALID: polygon ring has fewer than four positions".into());
+        }
+        write_wkb_seq(ring, has_z, budget, out)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "emscripten"))]
+fn geojson_to_wkb(geom: &Value, budget: &mut Budget) -> Result<(Vec<u8>, c_int), String> {
     let gtype = geom.get("type").and_then(Value::as_str).ok_or("GPKG_GEOMETRY_INVALID: missing geometry type")?;
     let coords = geom.get("coordinates").ok_or("GPKG_GEOMETRY_INVALID: missing coordinates")?;
     let has_z = detect_geometry_has_z(coords)?;
-    let z_tag = if has_z { " Z" } else { "" };
-    let z_off = if has_z { 1000 } else { 0 };
-    let format_seq = |seq: &Value, budget: &mut Budget| -> Result<String, String> {
-        let items = seq.as_array().ok_or("GPKG_GEOMETRY_INVALID: expected coordinate sequence")?;
-        if items.is_empty() {
-            return Err("GPKG_GEOMETRY_UNSUPPORTED: empty geometry coordinates".into());
+    let z_off: u32 = if has_z { 1000 } else { 0 };
+    let mut out = Vec::with_capacity(64);
+    let base_code: u32 = match gtype {
+        "Point" => {
+            write_wkb_header(&mut out, 1 + z_off);
+            write_wkb_pos(coords, has_z, budget, &mut out)?;
+            1
         }
-        let mut parts = Vec::with_capacity(items.len());
-        for p in items {
-            parts.push(format_wkt_position(p, has_z, budget)?);
+        "LineString" => {
+            write_wkb_header(&mut out, 2 + z_off);
+            write_wkb_seq(coords, has_z, budget, &mut out)?;
+            2
         }
-        Ok(parts.join(", "))
-    };
-    let format_rings = |rings: &Value, budget: &mut Budget| -> Result<String, String> {
-        let items = rings.as_array().ok_or("GPKG_GEOMETRY_INVALID: expected polygon rings")?;
-        if items.is_empty() {
-            return Err("GPKG_GEOMETRY_UNSUPPORTED: empty polygon".into());
+        "Polygon" => {
+            write_wkb_header(&mut out, 3 + z_off);
+            write_wkb_rings(coords, has_z, budget, &mut out)?;
+            3
         }
-        let mut out = Vec::with_capacity(items.len());
-        for ring in items {
-            let pts = ring.as_array().ok_or("GPKG_GEOMETRY_INVALID: ring must be array")?;
-            if pts.len() < 4 {
-                return Err("GPKG_GEOMETRY_INVALID: polygon ring has fewer than four positions".into());
-            }
-            out.push(format!("({})", format_seq(ring, budget)?));
-        }
-        Ok(out.join(", "))
-    };
-    match gtype {
-        "Point" => Ok((format!("POINT{z_tag} ({})", format_wkt_position(coords, has_z, budget)?), 1 + z_off)),
-        "LineString" => Ok((format!("LINESTRING{z_tag} ({})", format_seq(coords, budget)?), 2 + z_off)),
-        "Polygon" => Ok((format!("POLYGON{z_tag} ({})", format_rings(coords, budget)?), 3 + z_off)),
         "MultiPoint" => {
             let items = coords.as_array().ok_or("GPKG_GEOMETRY_INVALID: MultiPoint coordinates must be array")?;
             if items.is_empty() {
                 return Err("GPKG_GEOMETRY_UNSUPPORTED: empty MultiPoint".into());
             }
-            let mut parts = Vec::with_capacity(items.len());
+            write_wkb_header(&mut out, 4 + z_off);
+            write_wkb_u32(&mut out, items.len())?;
             for p in items {
-                parts.push(format!("({})", format_wkt_position(p, has_z, budget)?));
+                write_wkb_header(&mut out, 1 + z_off);
+                write_wkb_pos(p, has_z, budget, &mut out)?;
             }
-            Ok((format!("MULTIPOINT{z_tag} ({})", parts.join(", ")), 4 + z_off))
+            4
         }
         "MultiLineString" => {
             let items = coords.as_array().ok_or("GPKG_GEOMETRY_INVALID: MultiLineString coordinates must be array")?;
             if items.is_empty() {
                 return Err("GPKG_GEOMETRY_UNSUPPORTED: empty MultiLineString".into());
             }
-            let mut parts = Vec::with_capacity(items.len());
+            write_wkb_header(&mut out, 5 + z_off);
+            write_wkb_u32(&mut out, items.len())?;
             for line in items {
-                parts.push(format!("({})", format_seq(line, budget)?));
+                write_wkb_header(&mut out, 2 + z_off);
+                write_wkb_seq(line, has_z, budget, &mut out)?;
             }
-            Ok((format!("MULTILINESTRING{z_tag} ({})", parts.join(", ")), 5 + z_off))
+            5
         }
         "MultiPolygon" => {
             let items = coords.as_array().ok_or("GPKG_GEOMETRY_INVALID: MultiPolygon coordinates must be array")?;
             if items.is_empty() {
                 return Err("GPKG_GEOMETRY_UNSUPPORTED: empty MultiPolygon".into());
             }
-            let mut parts = Vec::with_capacity(items.len());
+            write_wkb_header(&mut out, 6 + z_off);
+            write_wkb_u32(&mut out, items.len())?;
             for poly in items {
-                parts.push(format!("({})", format_rings(poly, budget)?));
+                write_wkb_header(&mut out, 3 + z_off);
+                write_wkb_rings(poly, has_z, budget, &mut out)?;
             }
-            Ok((format!("MULTIPOLYGON{z_tag} ({})", parts.join(", ")), 6 + z_off))
+            6
         }
-        _ => Err(format!("GPKG_GEOMETRY_UNSUPPORTED: unsupported geometry type '{gtype}'")),
-    }
+        _ => return Err(format!("GPKG_GEOMETRY_UNSUPPORTED: unsupported geometry type '{gtype}'")),
+    };
+    Ok((out, (base_code + z_off) as c_int))
 }
 
 #[cfg(not(target_os = "emscripten"))]
@@ -1364,8 +1591,8 @@ fn gpkg_write(api: &Gdal, request: &Value) -> Result<Value, String> {
         }
     }
 
-    // Pre-validate geometries (converting to WKT & checking coordinate budgets) and infer layer schema
-    let mut prepared_geoms: Vec<Option<String>> = Vec::with_capacity(features.len());
+    // Pre-validate geometries (encoding to ISO WKB & checking coordinate budgets) and infer layer schema
+    let mut prepared_geoms: Vec<Option<Vec<u8>>> = Vec::with_capacity(features.len());
     let mut declared_geom_type: Option<c_int> = None;
     let mut mixed_geom = false;
     let mut field_order: Vec<String> = Vec::new();
@@ -1381,13 +1608,13 @@ fn gpkg_write(api: &Gdal, request: &Value) -> Result<Value, String> {
         if geom.is_null() {
             prepared_geoms.push(None);
         } else {
-            let (wkt, wkb_code) = geojson_to_wkt(geom, &mut budget)?;
+            let (wkb, wkb_code) = geojson_to_wkb(geom, &mut budget)?;
             match declared_geom_type {
                 None => declared_geom_type = Some(wkb_code),
                 Some(prev) if prev != wkb_code => mixed_geom = true,
                 _ => {}
             }
-            prepared_geoms.push(Some(wkt));
+            prepared_geoms.push(Some(wkb));
         }
         if let Some(props) = feature.get("properties").and_then(Value::as_object) {
             for (k, v) in props {
@@ -1476,16 +1703,23 @@ fn gpkg_write(api: &Gdal, request: &Value) -> Result<Value, String> {
                 return Err("GPKG_FEATURE_CREATE_FAILED: cannot allocate OGR feature".into());
             }
             let feat = Feature { api, handle: feat_handle };
-            if let Some(ref wkt) = prepared_geoms[idx] {
-                let wkt_c = cstring(wkt)?;
-                let mut wkt_ptr = wkt_c.as_ptr() as *mut c_char;
+            if let Some(ref wkb) = prepared_geoms[idx] {
+                let len = c_int::try_from(wkb.len())
+                    .map_err(|_| "GPKG_GEOMETRY_INVALID: WKB buffer exceeds size limit")?;
                 let mut geom_handle: Handle = ptr::null_mut();
-                let err = unsafe { (gpkg.OGR_G_CreateFromWkt)(&mut wkt_ptr, ptr::null_mut(), &mut geom_handle) };
+                let err = unsafe {
+                    (gpkg.OGR_G_CreateFromWkb)(
+                        wkb.as_ptr().cast(),
+                        ptr::null_mut(),
+                        &mut geom_handle,
+                        len,
+                    )
+                };
                 if err != 0 || geom_handle.is_null() {
                     if !geom_handle.is_null() {
                         unsafe { (gpkg.OGR_G_DestroyGeometry)(geom_handle); }
                     }
-                    return check_errors().and(Err("GPKG_GEOMETRY_INVALID: GDAL could not parse geometry WKT".into()));
+                    return check_errors().and(Err("GPKG_GEOMETRY_INVALID: GDAL could not parse geometry WKB".into()));
                 }
                 let set_err = unsafe { (gpkg.OGR_F_SetGeometryDirectly)(feat.handle, geom_handle) };
                 if set_err != 0 {
@@ -1786,5 +2020,31 @@ mod tests {
         assert!(dataset_path(&path).is_err());
         archive(&path, &["README.txt", "source.gdb/a.gdbtable"]);
         assert!(dataset_path(&path).is_err());
+    }
+    #[cfg(not(target_os = "emscripten"))]
+    #[test]
+    fn geojson_to_wkb_encodes_2d_and_3d_iso_wkb_headers_and_coords() {
+        let mut budget = Budget { coordinates: 0, feature_coordinates: 0 };
+        let (pt, code) = geojson_to_wkb(&json!({"type":"Point","coordinates":[114.5, 30.25]}), &mut budget).unwrap();
+        assert_eq!(code, 1);
+        assert_eq!(pt.len(), 1 + 4 + 16);
+        assert_eq!(pt[0], 1);
+        assert_eq!(u32::from_le_bytes(pt[1..5].try_into().unwrap()), 1);
+        assert_eq!(f64::from_le_bytes(pt[5..13].try_into().unwrap()), 114.5);
+        assert_eq!(f64::from_le_bytes(pt[13..21].try_into().unwrap()), 30.25);
+
+        let (pt3, code3) = geojson_to_wkb(&json!({"type":"Point","coordinates":[114.5, 30.25, 12.0]}), &mut budget).unwrap();
+        assert_eq!(code3, 1001);
+        assert_eq!(pt3.len(), 1 + 4 + 24);
+        assert_eq!(u32::from_le_bytes(pt3[1..5].try_into().unwrap()), 1001);
+        assert_eq!(f64::from_le_bytes(pt3[21..29].try_into().unwrap()), 12.0);
+
+        let (poly, pcode) = geojson_to_wkb(&json!({"type":"Polygon","coordinates":[[[0.0,0.0],[1.0,0.0],[1.0,1.0],[0.0,0.0]]]}), &mut budget).unwrap();
+        assert_eq!(pcode, 3);
+        assert_eq!(poly.len(), 1 + 4 + 4 + 4 + 4 * 16);
+
+        let (mp, mpcode) = geojson_to_wkb(&json!({"type":"MultiPoint","coordinates":[[1.0,2.0,3.0],[4.0,5.0,6.0]]}), &mut budget).unwrap();
+        assert_eq!(mpcode, 1004);
+        assert_eq!(mp.len(), 1 + 4 + 4 + 2 * (1 + 4 + 24));
     }
 }

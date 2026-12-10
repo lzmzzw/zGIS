@@ -106,7 +106,7 @@ async fn export_shapefile(
                 .to_string_lossy()
                 .into(),
             path: path.to_string_lossy().into(),
-            source_hash: hash_text(&fingerprint(&path)?),
+            source_hash: hash_text(&Sha256::digest(&bytes)),
         }))
     })
     .await
@@ -177,9 +177,17 @@ fn write_shapefile_group(directory: &Path, stem: &str, components: &[(&str, Vec<
 }
 
 const MAX_FILE: u64 = 256 * 1024 * 1024;
+const STAGED_READ_TTL: Duration = Duration::from_secs(60);
+
+struct StagedRead {
+    bytes: Vec<u8>,
+    created: std::time::Instant,
+}
+
 #[derive(Default)]
 pub struct Backend {
     files: Arc<Mutex<HashMap<String, FileHandle>>>,
+    staged_reads: Arc<Mutex<HashMap<String, StagedRead>>>,
     pub(crate) databases: ConnectionRegistry<Client>,
 }
 // 目录锁只保护注册表；同一连接顺序执行，独立连接互不阻塞。
@@ -425,10 +433,86 @@ struct OpenFile {
     source_path: String,
     source_hash: String,
 }
+fn read_file_and_hash(path: &Path) -> Result<(Vec<u8>, Vec<u8>), String> {
+    use std::io::Read;
+    let size = fs::metadata(path).map_err(io_error)?.len();
+    if size > MAX_FILE {
+        return Err("文件超过 256 MiB".into());
+    }
+    let mut file = fs::File::open(path).map_err(io_error)?.take(MAX_FILE + 1);
+    let mut bytes = Vec::with_capacity(size as usize);
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).map_err(io_error)?;
+        if read == 0 {
+            break;
+        }
+        if bytes.len() as u64 + read as u64 > MAX_FILE {
+            return Err("文件超过 256 MiB".into());
+        }
+        hash.update(&buffer[..read]);
+        bytes.extend_from_slice(&buffer[..read]);
+    }
+    if bytes.len() as u64 != size {
+        return Err("读取时文件发生变化，请重试".into());
+    }
+    Ok((bytes, hash.finalize().to_vec()))
+}
+
+fn store_staged_reads(
+    cache: &Mutex<HashMap<String, StagedRead>>,
+    entries: Vec<(String, Vec<u8>)>,
+) {
+    if entries.is_empty() {
+        return;
+    }
+    let Ok(mut map) = cache.lock() else {
+        return;
+    };
+    let now = std::time::Instant::now();
+    map.retain(|_, item| now.saturating_duration_since(item.created) <= STAGED_READ_TTL);
+    let incoming: usize = entries.iter().map(|(_, b)| b.len()).sum();
+    let max_bytes = MAX_FILE as usize;
+    if incoming > max_bytes {
+        map.clear();
+        return;
+    }
+    let mut total: usize = map.values().map(|v| v.bytes.len()).sum();
+    while total.saturating_add(incoming) > max_bytes {
+        let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, v)| v.created)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        if let Some(removed) = map.remove(&oldest_key) {
+            total = total.saturating_sub(removed.bytes.len());
+        }
+    }
+    for (id, bytes) in entries {
+        map.insert(id, StagedRead { bytes, created: now });
+    }
+}
+
+fn take_staged_read(
+    cache: &Mutex<HashMap<String, StagedRead>>,
+    source_id: &str,
+) -> Option<Vec<u8>> {
+    let Ok(mut map) = cache.lock() else {
+        return None;
+    };
+    let now = std::time::Instant::now();
+    map.retain(|_, item| now.saturating_duration_since(item.created) <= STAGED_READ_TTL);
+    map.remove(source_id).map(|item| item.bytes)
+}
+
 #[tauri::command]
 async fn open_files(state: State<'_, Backend>) -> Result<Vec<OpenFile>, String> {
     let files = state.files.clone();
-    tauri::async_runtime::spawn_blocking(move || open_files_blocking(&files))
+    let staged_reads = state.staged_reads.clone();
+    tauri::async_runtime::spawn_blocking(move || open_files_blocking(&files, &staged_reads))
         .await
         .map_err(io_error)?
 }
@@ -436,20 +520,23 @@ async fn open_files(state: State<'_, Backend>) -> Result<Vec<OpenFile>, String> 
 async fn read_open_file(state: State<'_, Backend>, source_id: String) -> Result<tauri::ipc::Response, String> {
     let handle = state.files.lock().map_err(io_error)?.get(&source_id).cloned()
         .ok_or("文件来源已失效，请重新打开")?;
+    if let Some(bytes) = take_staged_read(&state.staged_reads, &source_id) {
+        return Ok(tauri::ipc::Response::new(bytes));
+    }
     tauri::async_runtime::spawn_blocking(move || read_open_file_bytes(&handle).map(tauri::ipc::Response::new))
         .await.map_err(io_error)?
 }
 fn read_open_file_bytes(handle: &FileHandle) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-    let size = fs::metadata(&handle.path).map_err(io_error)?.len();
-    if size > MAX_FILE { return Err("文件超过 256 MiB".into()); }
-    let mut bytes = Vec::with_capacity(size as usize);
-    fs::File::open(&handle.path).map_err(io_error)?.take(MAX_FILE + 1)
-        .read_to_end(&mut bytes).map_err(io_error)?;
-    if bytes.len() as u64 != size { return Err("读取时文件发生变化，请重试".into()); }
-    let hash = if handle.path.extension().is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("shp")) {
+    let is_shp = handle
+        .path
+        .extension()
+        .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("shp"));
+    let (bytes, file_hash) = read_file_and_hash(&handle.path)?;
+    let hash = if is_shp {
         fingerprint(&handle.path)?
-    } else { Sha256::digest(&bytes).to_vec() };
+    } else {
+        file_hash
+    };
     if hash != handle.hash { return Err("读取时文件发生变化，请重试".into()); }
     Ok(bytes)
 }
@@ -483,6 +570,7 @@ fn shapefile_group(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
 }
 fn open_files_blocking(
     files: &Mutex<HashMap<String, FileHandle>>,
+    staged_reads: &Mutex<HashMap<String, StagedRead>>,
 ) -> Result<Vec<OpenFile>, String> {
     let paths = rfd::FileDialog::new()
         .set_title(locale::text("打开空间文件", "Open spatial files"))
@@ -494,12 +582,20 @@ fn open_files_blocking(
         )
         .pick_files()
         .unwrap_or_default();
-    read_selected_files(paths, files)
+    read_selected_files_with_cache(paths, files, Some(staged_reads))
 }
 // Paths come only from a native dialog or the window's OS drag/drop callback.
+#[cfg(test)]
 fn read_selected_files(
     paths: Vec<PathBuf>,
     files: &Mutex<HashMap<String, FileHandle>>,
+) -> Result<Vec<OpenFile>, String> {
+    read_selected_files_with_cache(paths, files, None)
+}
+fn read_selected_files_with_cache(
+    paths: Vec<PathBuf>,
+    files: &Mutex<HashMap<String, FileHandle>>,
+    staged_reads: Option<&Mutex<HashMap<String, StagedRead>>>,
 ) -> Result<Vec<OpenFile>, String> {
     if paths.len() > 100 { return Err("每次最多导入 100 个文件".into()); }
     let mut unique = Vec::new();
@@ -516,6 +612,7 @@ fn read_selected_files(
     }
     let mut out = Vec::new();
     let mut pending = Vec::new();
+    let mut cached_bytes = Vec::new();
     let mut total = 0u64;
     for path in shapefile_group(unique)? {
         let size = fs::metadata(&path).map_err(io_error)?.len();
@@ -523,12 +620,29 @@ fn read_selected_files(
         if size > MAX_FILE || total > MAX_FILE {
             return Err("单次导入文件总大小不能超过 256 MiB".into());
         }
-        let hash = fingerprint(&path)?;
+        let is_shp = path
+            .extension()
+            .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("shp"));
+        let (hash, staged) = if staged_reads.is_some() {
+            // Single-pass read + SHA-256: reuse bytes on the immediate `read_open_file` IPC call.
+            let (bytes, file_hash) = read_file_and_hash(&path)?;
+            let hash = if is_shp {
+                shapefile_save::group_fingerprint(&path)?
+            } else {
+                file_hash
+            };
+            (hash, Some(bytes))
+        } else {
+            (fingerprint(&path)?, None)
+        };
         if fs::metadata(&path).map_err(io_error)?.len() != size {
             return Err("读取时文件发生变化，请重试".into());
         }
         let id = uuid::Uuid::new_v4().to_string();
         let source_hash = hash_text(&hash);
+        if let Some(bytes) = staged {
+            cached_bytes.push((id.clone(), bytes));
+        }
         pending.push((id.clone(), FileHandle { path: path.clone(), hash }));
         out.push(OpenFile {
             name: path.file_name().unwrap_or_default().to_string_lossy().into(),
@@ -539,6 +653,9 @@ fn read_selected_files(
         });
     }
     files.lock().map_err(io_error)?.extend(pending);
+    if let Some(cache) = staged_reads {
+        store_staged_reads(cache, cached_bytes);
+    }
     Ok(out)
 }
 #[derive(Clone, Serialize)]
@@ -548,10 +665,15 @@ struct DroppedFiles {
     error: Option<String>,
 }
 fn handle_drop(window: &tauri::Window, paths: Vec<PathBuf>) {
-    let handles = window.state::<Backend>().files.clone();
+    let backend = window.state::<Backend>();
+    let handles = backend.files.clone();
+    let staged_reads = backend.staged_reads.clone();
     let window = window.clone();
     tauri::async_runtime::spawn(async move {
-        let result = tauri::async_runtime::spawn_blocking(move || read_selected_files(paths, &handles)).await;
+        let result = tauri::async_runtime::spawn_blocking(move || {
+            read_selected_files_with_cache(paths, &handles, Some(&staged_reads))
+        })
+        .await;
         let payload = match result {
             Ok(Ok(files)) => DroppedFiles { files, error: None },
             Ok(Err(error)) => DroppedFiles { files: vec![], error: Some(error) },
@@ -603,10 +725,14 @@ fn rename_source_file_blocking(files: &Mutex<HashMap<String, FileHandle>>, sourc
         let suffix = if is_shp { name[source_stem.len()..].to_string() } else { format!(".{}", path.extension().unwrap_or_default().to_string_lossy()) };
         (path.clone(), parent.join(format!("{stem}{suffix}")))
     }).collect();
-    for (old, _) in &pairs {
+    let mut primary_hash: Option<Vec<u8>> = None;
+    for (idx, (old, _)) in pairs.iter().enumerate() {
         let hash = fingerprint(old)?;
         if handles.values().any(|handle| handle.path == *old && handle.hash != hash) {
             return Err("源文件已被外部修改，请重新打开后重命名".into());
+        }
+        if idx == 0 {
+            primary_hash = Some(hash);
         }
     }
     rename_file_group(&pairs, move_file_new)?;
@@ -617,7 +743,11 @@ fn rename_source_file_blocking(files: &Mutex<HashMap<String, FileHandle>>, sourc
         }
     }
     let target = &pairs[0].1;
-    Ok(SavedFile { source_id: source_id.into(), name: target.file_name().unwrap_or_default().to_string_lossy().into_owned(), path: target.to_string_lossy().into_owned(), source_hash: hash_text(&fingerprint(target)?) })
+    let source_hash = match primary_hash {
+        Some(h) => hash_text(&h),
+        None => hash_text(&fingerprint(target)?),
+    };
+    Ok(SavedFile { source_id: source_id.into(), name: target.file_name().unwrap_or_default().to_string_lossy().into_owned(), path: target.to_string_lossy().into_owned(), source_hash })
 }
 
 fn move_file_new(source: &Path, target: &Path) -> Result<(), String> {
@@ -1337,6 +1467,24 @@ mod tests {
         assert_eq!(opened[0].size, 2);
         assert!(serde_json::to_value(&opened[0]).unwrap().get("bytes").is_none());
         assert_eq!(read_open_file_bytes(&registered[&opened[0].source_id]).unwrap(), b"{}");
+    }
+    #[test]
+    fn staged_open_reads_and_hashes_once_and_consumes_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("staged.geojson");
+        let payload = br#"{"type":"FeatureCollection","features":[]}"#;
+        fs::write(&path, payload).unwrap();
+        let handles = Mutex::new(HashMap::new());
+        let staged = Mutex::new(HashMap::new());
+        let opened = read_selected_files_with_cache(vec![path], &handles, Some(&staged)).unwrap();
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].source_hash, hash_text(&Sha256::digest(payload)));
+        assert_eq!(
+            take_staged_read(&staged, &opened[0].source_id).as_deref(),
+            Some(payload.as_slice())
+        );
+        // One-shot consumption frees cached bytes immediately.
+        assert!(take_staged_read(&staged, &opened[0].source_id).is_none());
     }
     #[test]
     fn binary_read_rejects_changed_and_oversized_source() {

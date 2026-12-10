@@ -8,6 +8,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    borrow::Borrow,
     collections::{HashMap, HashSet},
     ffi::OsStr,
     fs,
@@ -632,11 +633,11 @@ fn geometry_to_wkt(geometry: &Value) -> Result<String, String> {
     }
 }
 
-fn collect_property_columns(features: &[&Value]) -> Vec<String> {
+fn collect_property_columns(features: &[impl Borrow<Value>]) -> Vec<String> {
     let mut columns = Vec::new();
     let mut seen = HashSet::new();
     for feature in features {
-        if let Some(obj) = feature.get("properties").and_then(Value::as_object) {
+        if let Some(obj) = feature.borrow().get("properties").and_then(Value::as_object) {
             for key in obj.keys() {
                 if seen.insert(key.clone()) {
                     columns.push(key.clone());
@@ -670,6 +671,128 @@ fn pick_extra_column(existing: &[String], preferred: &str, fallback: &str) -> St
     candidate
 }
 
+pub(crate) fn serialize_features_csv_wkt(features: &[impl Borrow<Value>]) -> Result<Vec<u8>, String> {
+    let prop_cols = collect_property_columns(features);
+    let wkt_col = pick_extra_column(&prop_cols, "wkt", "_wkt");
+    let mut writer = csv::Writer::from_writer(Vec::new());
+    let mut headers = prop_cols.clone();
+    headers.push(wkt_col);
+    writer
+        .write_record(&headers)
+        .map_err(|e| format!("写入 CSV 表头失败：{e}"))?;
+
+    for feature in features {
+        crate::analysis_runtime::checkpoint()?;
+        let feat = feature.borrow();
+        let props = feat.get("properties").and_then(Value::as_object);
+        let mut row = Vec::with_capacity(headers.len());
+        for col in &prop_cols {
+            row.push(format_csv_property(props.and_then(|m| m.get(col))));
+        }
+        let geom = feat.get("geometry").unwrap_or(&Value::Null);
+        row.push(geometry_to_wkt(geom)?);
+        writer
+            .write_record(&row)
+            .map_err(|e| format!("写入 CSV 数据行失败：{e}"))?;
+    }
+    writer
+        .into_inner()
+        .map_err(|e| format!("完成 CSV 缓冲失败：{e}"))
+}
+
+pub(crate) fn serialize_features_csv_xy(features: &[impl Borrow<Value>]) -> Result<Vec<u8>, String> {
+    let prop_cols = collect_property_columns(features);
+    let mut has_z = false;
+    let mut coords_list: Vec<Option<(f64, f64, Option<f64>)>> =
+        Vec::with_capacity(features.len());
+
+    for feature in features {
+        crate::analysis_runtime::checkpoint()?;
+        let geom = feature.borrow().get("geometry").unwrap_or(&Value::Null);
+        if geom.is_null() {
+            coords_list.push(None);
+            continue;
+        }
+        if geom.get("type").and_then(Value::as_str) != Some("Point") {
+            return Err(
+                "csv_xy 格式仅支持 Point 点要素或空几何，其他几何类型请改用 csv_wkt".into(),
+            );
+        }
+        let coords = geom
+            .get("coordinates")
+            .and_then(Value::as_array)
+            .ok_or("Point 几何缺少有效 coordinates")?;
+        if ![2, 3].contains(&coords.len()) {
+            return Err("仅支持二维或三维 XYZ 点坐标".into());
+        }
+        let x = coords[0]
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .ok_or("无效 X 坐标")?;
+        let y = coords[1]
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .ok_or("无效 Y 坐标")?;
+        let z = if coords.len() == 3 {
+            has_z = true;
+            Some(
+                coords[2]
+                    .as_f64()
+                    .filter(|v| v.is_finite())
+                    .ok_or("无效 Z 坐标")?,
+            )
+        } else {
+            None
+        };
+        coords_list.push(Some((x, y, z)));
+    }
+
+    let x_col = pick_extra_column(&prop_cols, "x", "_geom_x");
+    let y_col = pick_extra_column(&prop_cols, "y", "_geom_y");
+    let z_col = has_z.then(|| pick_extra_column(&prop_cols, "z", "_geom_z"));
+
+    let mut writer = csv::Writer::from_writer(Vec::new());
+    let mut headers = prop_cols.clone();
+    headers.push(x_col);
+    headers.push(y_col);
+    if let Some(zc) = &z_col {
+        headers.push(zc.clone());
+    }
+    writer
+        .write_record(&headers)
+        .map_err(|e| format!("写入 CSV 表头失败：{e}"))?;
+
+    for (feature, coord) in features.iter().zip(coords_list) {
+        let props = feature.borrow().get("properties").and_then(Value::as_object);
+        let mut row = Vec::with_capacity(headers.len());
+        for col in &prop_cols {
+            row.push(format_csv_property(props.and_then(|m| m.get(col))));
+        }
+        match coord {
+            Some((x, y, z)) => {
+                row.push(x.to_string());
+                row.push(y.to_string());
+                if z_col.is_some() {
+                    row.push(z.map(|v| v.to_string()).unwrap_or_default());
+                }
+            }
+            None => {
+                row.push(String::new());
+                row.push(String::new());
+                if z_col.is_some() {
+                    row.push(String::new());
+                }
+            }
+        }
+        writer
+            .write_record(&row)
+            .map_err(|e| format!("写入 CSV 数据行失败：{e}"))?;
+    }
+    writer
+        .into_inner()
+        .map_err(|e| format!("完成 CSV 缓冲失败：{e}"))
+}
+
 fn serialize_group_bytes(
     features: &[&Value],
     stem: &str,
@@ -684,130 +807,56 @@ fn serialize_group_bytes(
             });
             serde_json::to_vec(&fc).map_err(|e| format!("GeoJSON 序列化失败：{e}"))
         }
-        SplitExportFormat::CsvWkt => {
-            let prop_cols = collect_property_columns(features);
-            let wkt_col = pick_extra_column(&prop_cols, "wkt", "_wkt");
-            let mut writer = csv::Writer::from_writer(Vec::new());
-            let mut headers = prop_cols.clone();
-            headers.push(wkt_col);
-            writer
-                .write_record(&headers)
-                .map_err(|e| format!("写入 CSV 表头失败：{e}"))?;
-
-            for feature in features {
-                crate::analysis_runtime::checkpoint()?;
-                let props = feature.get("properties").and_then(Value::as_object);
-                let mut row = Vec::with_capacity(headers.len());
-                for col in &prop_cols {
-                    row.push(format_csv_property(props.and_then(|m| m.get(col))));
-                }
-                let geom = feature.get("geometry").unwrap_or(&Value::Null);
-                row.push(geometry_to_wkt(geom)?);
-                writer
-                    .write_record(&row)
-                    .map_err(|e| format!("写入 CSV 数据行失败：{e}"))?;
-            }
-            writer
-                .into_inner()
-                .map_err(|e| format!("完成 CSV 缓冲失败：{e}"))
-        }
-        SplitExportFormat::CsvXy => {
-            let prop_cols = collect_property_columns(features);
-            let mut has_z = false;
-            let mut coords_list: Vec<Option<(f64, f64, Option<f64>)>> =
-                Vec::with_capacity(features.len());
-
-            for feature in features {
-                crate::analysis_runtime::checkpoint()?;
-                let geom = feature.get("geometry").unwrap_or(&Value::Null);
-                if geom.is_null() {
-                    coords_list.push(None);
-                    continue;
-                }
-                if geom.get("type").and_then(Value::as_str) != Some("Point") {
-                    return Err(
-                        "csv_xy 格式仅支持 Point 点要素或空几何，其他几何类型请改用 csv_wkt".into(),
-                    );
-                }
-                let coords = geom
-                    .get("coordinates")
-                    .and_then(Value::as_array)
-                    .ok_or("Point 几何缺少有效 coordinates")?;
-                if ![2, 3].contains(&coords.len()) {
-                    return Err("仅支持二维或三维 XYZ 点坐标".into());
-                }
-                let x = coords[0]
-                    .as_f64()
-                    .filter(|v| v.is_finite())
-                    .ok_or("无效 X 坐标")?;
-                let y = coords[1]
-                    .as_f64()
-                    .filter(|v| v.is_finite())
-                    .ok_or("无效 Y 坐标")?;
-                let z = if coords.len() == 3 {
-                    has_z = true;
-                    Some(
-                        coords[2]
-                            .as_f64()
-                            .filter(|v| v.is_finite())
-                            .ok_or("无效 Z 坐标")?,
-                    )
-                } else {
-                    None
-                };
-                coords_list.push(Some((x, y, z)));
-            }
-
-            let x_col = pick_extra_column(&prop_cols, "x", "_geom_x");
-            let y_col = pick_extra_column(&prop_cols, "y", "_geom_y");
-            let z_col = has_z.then(|| pick_extra_column(&prop_cols, "z", "_geom_z"));
-
-            let mut writer = csv::Writer::from_writer(Vec::new());
-            let mut headers = prop_cols.clone();
-            headers.push(x_col);
-            headers.push(y_col);
-            if let Some(zc) = &z_col {
-                headers.push(zc.clone());
-            }
-            writer
-                .write_record(&headers)
-                .map_err(|e| format!("写入 CSV 表头失败：{e}"))?;
-
-            for (feature, coord) in features.iter().zip(coords_list) {
-                let props = feature.get("properties").and_then(Value::as_object);
-                let mut row = Vec::with_capacity(headers.len());
-                for col in &prop_cols {
-                    row.push(format_csv_property(props.and_then(|m| m.get(col))));
-                }
-                match coord {
-                    Some((x, y, z)) => {
-                        row.push(x.to_string());
-                        row.push(y.to_string());
-                        if z_col.is_some() {
-                            row.push(z.map(|v| v.to_string()).unwrap_or_default());
-                        }
-                    }
-                    None => {
-                        row.push(String::new());
-                        row.push(String::new());
-                        if z_col.is_some() {
-                            row.push(String::new());
-                        }
-                    }
-                }
-                writer
-                    .write_record(&row)
-                    .map_err(|e| format!("写入 CSV 数据行失败：{e}"))?;
-            }
-            writer
-                .into_inner()
-                .map_err(|e| format!("完成 CSV 缓冲失败：{e}"))
-        }
+        SplitExportFormat::CsvWkt => serialize_features_csv_wkt(features),
+        SplitExportFormat::CsvXy => serialize_features_csv_xy(features),
         SplitExportFormat::ShpZip => {
             let owned: Vec<Value> = features.iter().map(|f| (*f).clone()).collect();
             spatial_core::export::build_zip_crs(&owned, stem, crs)
         }
     }
+}
+
+fn write_atomic_with_temp(
+    temp_path: &Path,
+    target: &Path,
+    bytes: &[u8],
+    allow_overwrite: bool,
+) -> Result<(), String> {
+    let write_res = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(temp_path)
+            .map_err(|e| format!("创建临时文件失败：{e}"))?;
+        file.write_all(bytes)
+            .map_err(|e| format!("写入临时文件失败：{e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("同步临时文件落盘失败：{e}"))?;
+        drop(file);
+
+        if allow_overwrite {
+            crate::replace_file(temp_path, target)?;
+        } else {
+            crate::publish_new(temp_path, target)?;
+            #[cfg(not(windows))]
+            let _ = fs::remove_file(temp_path);
+        }
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(temp_path);
+    }
+    write_res
+}
+
+pub(crate) fn atomic_export_bytes(
+    target: &Path,
+    bytes: &[u8],
+    allow_overwrite: bool,
+) -> Result<(), String> {
+    let temp_path = target.with_file_name(format!(".zgis-export-{}.tmp", uuid::Uuid::new_v4()));
+    write_atomic_with_temp(&temp_path, target, bytes, allow_overwrite)
 }
 
 fn write_atomic_split_file(
@@ -818,32 +867,7 @@ fn write_atomic_split_file(
 ) -> Result<(), String> {
     let temp_name = format!(".zgis-split-{}.tmp", uuid::Uuid::new_v4());
     let temp_path = safe_output_path(output_dir, &temp_name)?;
-    let write_res = (|| {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)
-            .map_err(|e| format!("创建临时文件失败：{e}"))?;
-        file.write_all(bytes)
-            .map_err(|e| format!("写入临时文件失败：{e}"))?;
-        file.sync_all()
-            .map_err(|e| format!("同步临时文件落盘失败：{e}"))?;
-        drop(file);
-
-        if allow_overwrite {
-            crate::replace_file(&temp_path, target)?;
-        } else {
-            crate::publish_new(&temp_path, target)?;
-            #[cfg(not(windows))]
-            let _ = fs::remove_file(&temp_path);
-        }
-        Ok(())
-    })();
-
-    if write_res.is_err() {
-        let _ = fs::remove_file(&temp_path);
-    }
-    write_res
+    write_atomic_with_temp(&temp_path, target, bytes, allow_overwrite)
 }
 
 /// L0 预检计划：零磁盘写入，返回分组清单、拟写路径与已存在冲突文件列表。

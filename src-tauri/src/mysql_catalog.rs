@@ -1,89 +1,41 @@
-use super::{atomic_write, Change, Column, ConnectionConfig, Layer, SchemaChange};
+use super::{
+    postgis::build_order_by,
+    postgis_catalog::{
+        finalize_preview, finish_timed, load_sources, save_sources, validate_sources,
+        DatabaseSource, DatabaseTable, GeometryColumn,
+    },
+    Change, Column, ConnectionConfig, ConnectionRegistry, Layer, SchemaChange,
+};
+pub use super::postgis_catalog::{Catalog, Preview};
 use mysql_async::{prelude::Queryable, Conn, OptsBuilder, Row, SslOpts, TxOpts};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashSet},
     time::Duration,
 };
-use tauri::{Manager, State};
-use super::ConnectionRegistry;
+use tauri::State;
+
+const MYSQL_SOURCES_FILE: &str = "mysql-sources.json";
+const MAX_ATTRIBUTE_BYTES: usize = 64 * 1024;
+const MAX_LOAD_ROWS: u32 = 100_000;
+
+pub type MysqlSource = DatabaseSource;
 
 #[derive(Default)]
 pub struct MysqlBackend {
     clients: ConnectionRegistry<Conn>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct MysqlSource {
-    id: String,
-    name: String,
-    host: String,
-    port: u16,
-    database: String,
-    user: String,
-    ssl_mode: String,
-}
-fn validate_sources(sources: &[MysqlSource]) -> Result<(), String> {
-    if sources.len() > 64 {
-        return Err("数据源数量超过上限（64）".into());
-    }
-    let mut ids = HashSet::new();
-    for source in sources {
-        for value in [
-            &source.id,
-            &source.name,
-            &source.host,
-            &source.database,
-            &source.user,
-        ] {
-            if value.trim().is_empty() || value.len() > 512 || value.chars().any(char::is_control) {
-                return Err("数据源包含空字段、过长字段或控制字符".into());
-            }
-        }
-        if source.port == 0 || !["disable", "prefer", "require"].contains(&source.ssl_mode.as_str())
-        {
-            return Err("数据源端口或 SSL 模式无效".into());
-        }
-        if !ids.insert(&source.id) {
-            return Err("数据源 ID 重复".into());
-        }
-    }
-    Ok(())
-}
 #[tauri::command]
 pub fn save_mysql_sources(app: tauri::AppHandle, sources: Vec<MysqlSource>) -> Result<(), String> {
-    validate_sources(&sources)?;
-    let dir = app
-        .path()
-        .app_local_data_dir()
-        .map_err(|_| "配置目录不可用")?;
-    std::fs::create_dir_all(&dir).map_err(|_| "配置目录不可写")?;
-    atomic_write(
-        &dir.join("mysql-sources.json"),
-        &serde_json::to_vec(&sources).map_err(|_| "数据源配置无效")?,
-    )
+    save_sources(&app, MYSQL_SOURCES_FILE, &sources)
 }
+
 #[tauri::command]
 pub fn load_mysql_sources(app: tauri::AppHandle) -> Result<Vec<MysqlSource>, String> {
-    let path = app
-        .path()
-        .app_local_data_dir()
-        .map_err(|_| "配置目录不可用")?
-        .join("mysql-sources.json");
-    if !path.exists() {
-        return Ok(vec![]);
-    }
-    if std::fs::metadata(&path).map_err(|_| "配置不可读")?.len() > 256 * 1024 {
-        return Err("数据源配置过大".into());
-    }
-    let sources: Vec<MysqlSource> =
-        serde_json::from_slice(&std::fs::read(path).map_err(|_| "配置不可读")?)
-            .map_err(|_| "数据源配置无效")?;
-    validate_sources(&sources)?;
-    Ok(sources)
+    load_sources(&app, MYSQL_SOURCES_FILE)
 }
+
 #[tauri::command]
 pub async fn connect_mysql_database(
     state: State<'_, MysqlBackend>,
@@ -121,6 +73,7 @@ pub async fn connect_mysql_database(
     state.clients.insert(id.clone(), connection).await?;
     Ok(id)
 }
+
 #[tauri::command]
 pub async fn disconnect_mysql_database(
     state: State<'_, MysqlBackend>,
@@ -135,70 +88,94 @@ pub async fn disconnect_mysql_database(
     }
     Ok(())
 }
-#[derive(Serialize, PartialEq, Eq)]
-struct GeometryColumn {
-    name: String,
-    srid: i32,
-    #[serde(rename = "type")]
-    kind: String,
-}
-#[derive(Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-struct DatabaseTable {
-    schema: String,
-    table: String,
-    columns: Vec<Column>,
-    key_columns: Vec<String>,
-    geometry_columns: Vec<GeometryColumn>,
-}
-#[derive(Serialize)]
-pub struct Catalog {
-    schemas: Vec<String>,
-    tables: Vec<DatabaseTable>,
-}
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Preview {
-    columns: Vec<Column>,
-    rows: Vec<Vec<Option<String>>>,
-    truncated: bool,
-}
 
 fn text(row: &Row, index: usize) -> Result<String, String> {
     row.get_opt::<String, _>(index)
         .ok_or("目录字段缺失")?
         .map_err(|_| "目录字段转换失败".into())
 }
+
+fn opt_text(row: &Row, index: usize, missing: &str, conv: &str) -> Result<Option<String>, String> {
+    row.get_opt::<Option<String>, _>(index)
+        .ok_or_else(|| missing.to_string())?
+        .map_err(|_| conv.to_string())
+}
+
 fn ident(value: &str) -> Result<String, String> {
     if value.is_empty() || value.len() > 512 || value.chars().any(char::is_control) {
         return Err("表或字段名称无效".into());
     }
     Ok(format!("`{}`", value.replace('`', "``")))
 }
-fn geometry_type(kind: &str) -> bool {
-    [
-        "geometry",
-        "point",
-        "linestring",
-        "polygon",
-        "multipoint",
-        "multilinestring",
-        "multipolygon",
-        "geometrycollection",
-    ]
-    .contains(&kind)
+
+fn table_ident(table: &DatabaseTable) -> Result<String, String> {
+    Ok(format!("{}.{}", ident(&table.schema)?, ident(&table.table)?))
 }
+
+fn is_geometry_col(table: &DatabaseTable, name: &str) -> bool {
+    table.geometry_columns.iter().any(|g| g.name == name)
+}
+
+fn geometry_srid(table: &DatabaseTable, name: &str) -> i32 {
+    table
+        .geometry_columns
+        .iter()
+        .find(|g| g.name == name)
+        .map(|g| g.srid)
+        .unwrap_or(0)
+}
+
+fn is_binary_type(kind: &str) -> bool {
+    kind.contains("blob")
+        || kind.starts_with("binary")
+        || kind.starts_with("varbinary")
+        || kind.starts_with("bit")
+}
+
+fn geometry_type(kind: &str) -> bool {
+    matches!(
+        kind,
+        "geometry"
+            | "point"
+            | "linestring"
+            | "polygon"
+            | "multipoint"
+            | "multilinestring"
+            | "multipolygon"
+            | "geometrycollection"
+    )
+}
+
 fn catalog_query(base: &str, target: bool, order: &str) -> String {
-    let filter = if target { " AND TABLE_SCHEMA=? AND TABLE_NAME=?" } else { "" };
+    let filter = if target {
+        " AND TABLE_SCHEMA=? AND TABLE_NAME=?"
+    } else {
+        ""
+    };
     format!("{base}{filter}{order} LIMIT 100001")
 }
-async fn catalog<Q: Queryable>(conn: &mut Q) -> Result<Catalog, String> {
-    catalog_for_table(conn, None).await
-}
-async fn catalog_for_table<Q: Queryable>(conn: &mut Q, target: Option<(&str, &str)>) -> Result<Catalog, String> {
-    let params = target.map(|(schema, table)| vec![mysql_async::Value::from(schema), mysql_async::Value::from(table)]).unwrap_or_default();
-    let sql = catalog_query("SELECT TABLE_SCHEMA,TABLE_NAME,COLUMN_NAME,COLUMN_TYPE,IS_NULLABLE,EXTRA,COLUMN_DEFAULT IS NOT NULL,DATA_TYPE,COLUMN_KEY FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE()", target.is_some(), " ORDER BY TABLE_NAME,ORDINAL_POSITION");
-    let rows: Vec<Row> = conn.exec(sql, params.clone()).await.map_err(|_| "读取 Mysql 表目录失败")?;
+
+async fn catalog_for_table<Q: Queryable>(
+    conn: &mut Q,
+    target: Option<(&str, &str)>,
+) -> Result<Catalog, String> {
+    let params = target
+        .map(|(schema, table)| {
+            vec![
+                mysql_async::Value::from(schema),
+                mysql_async::Value::from(table),
+            ]
+        })
+        .unwrap_or_default();
+    let sql = catalog_query(
+        "SELECT TABLE_SCHEMA,TABLE_NAME,COLUMN_NAME,COLUMN_TYPE,IS_NULLABLE,EXTRA,COLUMN_DEFAULT IS NOT NULL,DATA_TYPE,COLUMN_KEY FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE()",
+        target.is_some(),
+        " ORDER BY TABLE_NAME,ORDINAL_POSITION",
+    );
+    let rows: Vec<Row> = conn
+        .exec(sql, params.clone())
+        .await
+        .map_err(|_| "读取 Mysql 表目录失败")?;
     if rows.len() > 100000 {
         return Err("表目录过大，请限制可访问的表".into());
     }
@@ -221,7 +198,7 @@ async fn catalog_for_table<Q: Queryable>(conn: &mut Q, target: Option<(&str, &st
             t.geometry_columns.push(GeometryColumn {
                 name: name.clone(),
                 srid: 0,
-                kind: kind.clone(),
+                kind,
             });
         }
         if text(&row, 8)? == "PRI" {
@@ -239,16 +216,16 @@ async fn catalog_for_table<Q: Queryable>(conn: &mut Q, target: Option<(&str, &st
         });
     }
     // MySQL 8 提供声明的 SRID；5.7 无此目录，保留未知 SRID，加载时逐条核验。
-    let sql = catalog_query("SELECT TABLE_SCHEMA,TABLE_NAME,COLUMN_NAME,SRS_ID FROM information_schema.ST_GEOMETRY_COLUMNS WHERE TABLE_SCHEMA=DATABASE()", target.is_some(), "");
-    let geometries: Result<Vec<Row>, _> = conn.exec(sql, params).await;
-    if let Ok(rows) = geometries {
+    let sql = catalog_query(
+        "SELECT TABLE_SCHEMA,TABLE_NAME,COLUMN_NAME,SRS_ID FROM information_schema.ST_GEOMETRY_COLUMNS WHERE TABLE_SCHEMA=DATABASE()",
+        target.is_some(),
+        "",
+    );
+    if let Ok(rows) = conn.exec::<Row, _, _>(sql, params).await {
         for row in rows {
             if let Some(t) = tables.get_mut(&(text(&row, 0)?, text(&row, 1)?)) {
-                if let Some(g) = t
-                    .geometry_columns
-                    .iter_mut()
-                    .find(|g| g.name == row.get::<String, _>(2).unwrap_or_default())
-                {
+                let col_name = row.get::<String, _>(2).unwrap_or_default();
+                if let Some(g) = t.geometry_columns.iter_mut().find(|g| g.name == col_name) {
                     g.srid = row.get::<Option<i32>, _>(3).flatten().unwrap_or(0);
                 }
             }
@@ -259,49 +236,70 @@ async fn catalog_for_table<Q: Queryable>(conn: &mut Q, target: Option<(&str, &st
         tables: tables.into_values().collect(),
     })
 }
+
 #[tauri::command]
 pub async fn discover_mysql_tables(
     state: State<'_, MysqlBackend>,
     connection_id: String,
 ) -> Result<Catalog, String> {
     let mut connection = state.clients.acquire(&connection_id).await?;
-    let conn = connection.as_mut().ok_or("连接已失效")?;
-    match tokio::time::timeout(Duration::from_secs(15), catalog(conn)).await {
-        Ok(result) => result,
-        Err(_) => {
-            connection.take();
-            state.clients.remove(&connection_id).await;
-            Err("读取目录超时，连接已断开".into())
-        }
-    }
+    let result = {
+        let conn = connection.as_mut().ok_or("连接已失效")?;
+        tokio::time::timeout(Duration::from_secs(15), catalog_for_table(conn, None)).await
+    };
+    finish_timed(
+        &state.clients,
+        &connection_id,
+        connection,
+        result,
+        "读取目录超时，连接已断开",
+    )
+    .await
 }
+
 fn preview_expressions(table: &DatabaseTable) -> Result<Vec<String>, String> {
     if table.columns.len() > 128 {
         return Err("表字段超过 128 列，暂不支持预览".into());
     }
-    table.columns.iter().map(|c| {
-        let col=ident(&c.name)?;
-        let kind=c.data_type.to_ascii_lowercase();
-        if table.geometry_columns.iter().any(|g|g.name==c.name) { return Ok(format!("CASE WHEN {col} IS NULL THEN NULL ELSE '[几何字段]' END")); }
-        if kind=="json" { return Ok(format!("CASE WHEN {col} IS NULL THEN NULL ELSE '[复杂字段，未读取]' END")); }
-        if kind.contains("blob")||kind.starts_with("binary")||kind.starts_with("varbinary")||kind.starts_with("bit") { return Ok(format!("CASE WHEN {col} IS NULL THEN NULL ELSE '[二进制字段，未读取]' END")); }
-        Ok(format!("CASE WHEN {col} IS NULL THEN NULL WHEN OCTET_LENGTH({col})>4096 THEN '[大字段，未读取]' ELSE LEFT(CAST({col} AS CHAR),1024) END"))
-    }).collect()
+    table
+        .columns
+        .iter()
+        .map(|c| {
+            let col = ident(&c.name)?;
+            let kind = c.data_type.to_ascii_lowercase();
+            if is_geometry_col(table, &c.name) {
+                return Ok(format!(
+                    "CASE WHEN {col} IS NULL THEN NULL ELSE '[几何字段]' END"
+                ));
+            }
+            if kind == "json" {
+                return Ok(format!(
+                    "CASE WHEN {col} IS NULL THEN NULL ELSE '[复杂字段，未读取]' END"
+                ));
+            }
+            if is_binary_type(&kind) {
+                return Ok(format!(
+                    "CASE WHEN {col} IS NULL THEN NULL ELSE '[二进制字段，未读取]' END"
+                ));
+            }
+            Ok(format!(
+                "CASE WHEN {col} IS NULL THEN NULL WHEN OCTET_LENGTH({col})>4096 THEN '[大字段，未读取]' ELSE LEFT(CAST({col} AS CHAR),1024) END"
+            ))
+        })
+        .collect()
 }
+
 fn preview_sql(table: &DatabaseTable, limit: u32) -> Result<String, String> {
     if ![10, 20].contains(&limit) {
         return Err("预览条数仅支持 10 或 20".into());
     }
     Ok(format!(
-        "SELECT {} FROM {}.{} LIMIT {}",
+        "SELECT {} FROM {} LIMIT {}",
         preview_expressions(table)?.join(","),
-        ident(&table.schema)?,
-        ident(&table.table)?,
+        table_ident(table)?,
         limit + 1
     ))
 }
-const MAX_ATTRIBUTE_BYTES: usize = 64 * 1024;
-const MAX_LOAD_ROWS: u32 = 100_000;
 
 fn validate_load_limit(limit: u32) -> Result<(), String> {
     if limit == 0 || limit > MAX_LOAD_ROWS {
@@ -324,16 +322,11 @@ fn load_expressions(table: &DatabaseTable) -> Result<Vec<String>, String> {
     }
     let mut expressions = Vec::with_capacity(table.columns.len() * 2);
     for column in &table.columns {
-        if table.geometry_columns.iter().any(|g| g.name == column.name) {
+        if is_geometry_col(table, &column.name) {
             expressions.extend(["NULL".to_string(), "0".to_string()]);
             continue;
         }
-        let kind = column.data_type.to_ascii_lowercase();
-        if kind.contains("blob")
-            || kind.starts_with("binary")
-            || kind.starts_with("varbinary")
-            || kind.starts_with("bit")
-        {
+        if is_binary_type(&column.data_type.to_ascii_lowercase()) {
             return Err(format!(
                 "字段“{}”为二进制类型，无法无损加载到 GeoJSON；请先转换该字段",
                 column.name
@@ -386,67 +379,28 @@ fn validate_geometry_srid(actual: i32, requested: Option<i32>) -> Result<(), Str
 type RecordValues = BTreeMap<String, Option<String>>;
 fn scalar_column(column: &Column) -> bool {
     let kind = column.data_type.to_ascii_lowercase();
-    let base = kind.split(['(', ' ']).next().unwrap_or("");
-    [
-        "tinyint",
-        "smallint",
-        "mediumint",
-        "int",
-        "integer",
-        "bigint",
-        "decimal",
-        "numeric",
-        "float",
-        "double",
-        "real",
-        "date",
-        "datetime",
-        "timestamp",
-        "time",
-        "year",
-        "char",
-        "varchar",
-        "tinytext",
-        "text",
-        "mediumtext",
-        "longtext",
-        "enum",
-        "set",
-        "json",
-    ]
-    .contains(&base)
+    matches!(
+        kind.split(['(', ' ']).next().unwrap_or(""),
+        "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint" | "decimal" | "numeric"
+            | "float" | "double" | "real" | "date" | "datetime" | "timestamp" | "time" | "year"
+            | "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum"
+            | "set" | "json"
+    )
 }
 fn record_columns(table: &DatabaseTable) -> Result<Vec<&Column>, String> {
     if table.columns.len() > 128 {
         return Err("表字段超过 128 列，暂不支持记录编辑".into());
     }
     if table.key_columns.is_empty()
-        || table.key_columns.iter().any(|key| {
-            !table
-                .columns
-                .iter()
-                .any(|c| c.name == *key && scalar_column(c))
-        })
+        || table.key_columns.iter().any(|key| !table.columns.iter().any(|c| c.name == *key && scalar_column(c)))
     {
         return Err("记录编辑需要可读取的标量主键".into());
     }
     Ok(table.columns.iter().filter(|c| scalar_column(c)).collect())
 }
-#[cfg(test)]
-fn editable_columns(table: &DatabaseTable) -> Vec<String> {
-    table
-        .columns
-        .iter()
-        .filter(|c| scalar_column(c) && !c.generated && !table.key_columns.contains(&c.name))
-        .map(|c| c.name.clone())
-        .collect()
-}
 fn checked_values(values: &RecordValues) -> Result<(), String> {
     if values.len() > 128
-        || values
-            .values()
-            .flatten()
-            .any(|value| value.len() > MAX_ATTRIBUTE_BYTES)
+        || values.values().flatten().any(|v| v.len() > MAX_ATTRIBUTE_BYTES)
         || super::bounded_json_size(values, 1024 * 1024).is_err()
     {
         return Err("记录字段超过 64 KiB 或记录超过 1 MiB".into());
@@ -457,137 +411,42 @@ fn validate_key(table: &DatabaseTable, key: &RecordValues) -> Result<(), String>
     record_columns(table)?;
     checked_values(key)?;
     if key.len() != table.key_columns.len()
-        || table
-            .key_columns
-            .iter()
-            .any(|name| key.get(name).is_none_or(Option::is_none))
+        || table.key_columns.iter().any(|name| key.get(name).is_none_or(Option::is_none))
     {
         return Err("主键必须完整且不能为 NULL".into());
     }
     Ok(())
 }
-async fn is_transactional<Q: Queryable>(
-    client: &mut Q,
-    table: &DatabaseTable,
-) -> Result<bool, String> {
+async fn is_transactional<Q: Queryable>(client: &mut Q, table: &DatabaseTable) -> Result<bool, String> {
     let engine: Option<String> = client
-        .exec_first(
-            "SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=?",
-            (&table.schema, &table.table),
-        )
+        .exec_first("SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=?", (&table.schema, &table.table))
         .await
         .map_err(|_| "读取表事务能力失败")?;
     Ok(engine.as_deref() == Some("InnoDB"))
 }
-#[cfg(test)]
-fn record_sql(table: &DatabaseTable, locked: bool) -> Result<String, String> {
-    let expressions=record_columns(table)?.iter().flat_map(|c| {
-        let column=ident(&c.name);
-        match column { Ok(col)=>vec![Ok(format!("CASE WHEN OCTET_LENGTH({col})>{MAX_ATTRIBUTE_BYTES} THEN NULL ELSE CAST({col} AS CHAR CHARACTER SET utf8mb4) END")),Ok(format!("COALESCE(OCTET_LENGTH({col})>{MAX_ATTRIBUTE_BYTES},0)"))],Err(error)=>vec![Err(error)] }
-    }).collect::<Result<Vec<_>,String>>()?;
-    let predicate = table
-        .key_columns
-        .iter()
-        .map(|k| ident(k).map(|name| format!("{name} = ?")))
-        .collect::<Result<Vec<_>, _>>()?
-        .join(" AND ");
-    Ok(format!(
-        "SELECT {} FROM {}.{} WHERE {} LIMIT 2{}",
-        expressions.join(","),
-        ident(&table.schema)?,
-        ident(&table.table)?,
-        predicate,
-        if locked { " FOR UPDATE" } else { "" }
-    ))
-}
-#[cfg(test)]
-fn validate_update(
-    table: &DatabaseTable,
-    baseline: &RecordValues,
-    changes: &RecordValues,
-) -> Result<RecordValues, String> {
-    checked_values(baseline)?;
-    checked_values(changes)?;
-    let columns = record_columns(table)?;
-    if baseline.len() != columns.len() || columns.iter().any(|c| !baseline.contains_key(&c.name)) {
-        return Err("原始记录基线不完整，请重新读取记录".into());
-    }
-    let editable = editable_columns(table);
-    if changes.is_empty()
-        || changes.iter().any(|(name, value)| {
-            !editable.contains(name)
-                || (value.is_none() && table.columns.iter().any(|c| c.name == *name && !c.nullable))
-        })
-    {
-        return Err("只能修改可编辑字段，非空字段不能设为 NULL".into());
-    }
-    for (name, value) in changes {
-        if table
-            .columns
-            .iter()
-            .any(|c| c.name == *name && c.data_type.eq_ignore_ascii_case("json"))
-        {
-            if let Some(value) = value {
-                serde_json::from_str::<Value>(value)
-                    .map_err(|_| format!("字段“{name}”不是有效 JSON"))?;
-            }
-        }
-    }
-    let key = table
-        .key_columns
-        .iter()
-        .map(|name| (name.clone(), baseline[name].clone()))
-        .collect();
-    validate_key(table, &key)?;
-    Ok(key)
-}
-#[cfg(test)]
-fn update_sql(table: &DatabaseTable, changes: &RecordValues) -> Result<String, String> {
-    let sets = changes
-        .keys()
-        .map(|name| ident(name).map(|name| format!("{name} = ?")))
-        .collect::<Result<Vec<_>, _>>()?
-        .join(",");
-    let predicate = table
-        .key_columns
-        .iter()
-        .map(|name| ident(name).map(|name| format!("{name} = ?")))
-        .collect::<Result<Vec<_>, _>>()?
-        .join(" AND ");
-    Ok(format!(
-        "UPDATE {}.{} SET {sets} WHERE {predicate} LIMIT 1",
-        ident(&table.schema)?,
-        ident(&table.table)?
-    ))
-}
 fn snapshot_expressions(table: &DatabaseTable) -> Result<Vec<String>, String> {
-    let mut result = vec![];
     if table.columns.len() > 128 {
         return Err("表字段超过 128 列".into());
     }
+    let mut result = Vec::with_capacity(table.columns.len() * 2);
     for c in &table.columns {
         let name = ident(&c.name)?;
-        let geometric = table.geometry_columns.iter().any(|g| g.name == c.name);
+        let geometric = is_geometry_col(table, &c.name);
         if !geometric && !scalar_column(c) {
             return Err(format!("字段“{}”不支持无损编辑", c.name));
         }
-        let cap = if geometric {
-            1024 * 1024
-        } else {
-            MAX_ATTRIBUTE_BYTES
-        };
+        let cap = if geometric { 1024 * 1024 } else { MAX_ATTRIBUTE_BYTES };
         let value = if geometric {
             format!("HEX({name})")
         } else {
             format!("CAST({name} AS CHAR CHARACTER SET utf8mb4)")
         };
-        result.push(format!(
-            "CASE WHEN OCTET_LENGTH({name})>{cap} THEN NULL ELSE {value} END"
-        ));
+        result.push(format!("CASE WHEN OCTET_LENGTH({name})>{cap} THEN NULL ELSE {value} END"));
         result.push(format!("COALESCE(OCTET_LENGTH({name})>{cap},0)"));
     }
     Ok(result)
 }
+
 fn snapshot_values(
     table: &DatabaseTable,
     row: &Row,
@@ -603,17 +462,17 @@ fn snapshot_values(
         {
             return Err(format!("字段“{}”超过读取体积限制", col.name));
         }
-        let value = row
-            .get_opt::<Option<String>, _>(offset + i * 2)
-            .ok_or("字段缺失")?
-            .map_err(|_| "字段转换失败")?;
-        values.insert(col.name.clone(), value);
+        values.insert(
+            col.name.clone(),
+            opt_text(row, offset + i * 2, "字段缺失", "字段转换失败")?,
+        );
     }
     if super::bounded_json_size(&values, 16 * 1024 * 1024).is_err() {
         return Err("记录基线超过16 MiB".into());
     }
     Ok(values)
 }
+
 fn values_from_json(value: &Value) -> Result<RecordValues, String> {
     let object = value.as_object().ok_or("主键和基线必须为对象")?;
     object
@@ -633,18 +492,17 @@ fn values_from_json(value: &Value) -> Result<RecordValues, String> {
         })
         .collect()
 }
+
 fn baseline_complete(table: &DatabaseTable, baseline: &RecordValues) -> Result<(), String> {
     if baseline.len() != table.columns.len()
-        || table
-            .columns
-            .iter()
-            .any(|c| !baseline.contains_key(&c.name))
+        || table.columns.iter().any(|c| !baseline.contains_key(&c.name))
         || super::bounded_json_size(baseline, 16 * 1024 * 1024).is_err()
     {
         return Err("原始基线不完整或过大，请重新读取图层".into());
     }
     Ok(())
 }
+
 fn geometry_expression(table: &DatabaseTable, layer: &Layer) -> Result<String, String> {
     let column = table
         .columns
@@ -652,32 +510,20 @@ fn geometry_expression(table: &DatabaseTable, layer: &Layer) -> Result<String, S
         .find(|c| c.name == layer.geometry_column)
         .ok_or("几何字段不存在")?;
     let quoted = ident(&column.name)?;
+    let base_type = column
+        .data_type
+        .to_ascii_lowercase()
+        .split('(')
+        .next()
+        .unwrap_or("")
+        .to_string();
     match layer.geometry_kind.as_str() {
-        "geometry"
-            if table
-                .geometry_columns
-                .iter()
-                .any(|c| c.name == layer.geometry_column) =>
-        {
-            Ok(quoted)
-        }
+        "geometry" if is_geometry_col(table, &layer.geometry_column) => Ok(quoted),
         "wkt"
             if scalar_column(column)
-                && [
-                    "char",
-                    "varchar",
-                    "tinytext",
-                    "text",
-                    "mediumtext",
-                    "longtext",
-                ]
-                .contains(
-                    &column
-                        .data_type
-                        .to_ascii_lowercase()
-                        .split('(')
-                        .next()
-                        .unwrap_or(""),
+                && matches!(
+                    base_type.as_str(),
+                    "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext"
                 )
                 && layer.srid == 4326 =>
         {
@@ -686,42 +532,65 @@ fn geometry_expression(table: &DatabaseTable, layer: &Layer) -> Result<String, S
         _ => Err("只支持 geometry 或 WGS84 文本 WKT 字段".into()),
     }
 }
+
+fn doubled_key_params(table: &DatabaseTable, key: &RecordValues) -> Vec<mysql_async::Value> {
+    table
+        .key_columns
+        .iter()
+        .flat_map(|name| {
+            [
+                mysql_async::Value::from(key[name].clone()),
+                mysql_async::Value::from(key[name].clone()),
+            ]
+        })
+        .collect()
+}
+
 async fn locked_snapshot<Q: Queryable>(
     client: &mut Q,
     table: &DatabaseTable,
     key: &RecordValues,
 ) -> Result<RecordValues, String> {
     validate_key(table, key)?;
-    let predicate = precise_key_predicate(table)?;
     let sql = format!(
-        "SELECT {} FROM {}.{} WHERE {predicate} LIMIT 2 FOR UPDATE",
+        "SELECT {} FROM {} WHERE {} LIMIT 2 FOR UPDATE",
         snapshot_expressions(table)?.join(","),
-        ident(&table.schema)?,
-        ident(&table.table)?
+        table_ident(table)?,
+        precise_key_predicate(table)?
     );
     let rows: Vec<Row> = client
-        .exec(
-            sql,
-            table
-                .key_columns
-                .iter()
-                .flat_map(|name| [key[name].clone(), key[name].clone()])
-                .collect::<Vec<_>>(),
-        )
+        .exec(sql, doubled_key_params(table, key))
         .await
         .map_err(|_| "锁定记录失败，请检查权限")?;
     if rows.len() != 1 {
         return Err("记录已被其他操作删除或主键不唯一，提交已回滚".into());
     }
     let current = snapshot_values(table, &rows[0], 0)?;
-    if table
-        .key_columns
-        .iter()
-        .any(|name| current.get(name) != key.get(name))
-    {
+    if table.key_columns.iter().any(|name| current.get(name) != key.get(name)) {
         return Err("记录主键不完整或已变化".into());
     }
     Ok(current)
+}
+
+async fn verify_locked_baseline<Q: Queryable>(
+    client: &mut Q,
+    table: &DatabaseTable,
+    db_key: &Value,
+    baseline_val: &Value,
+    schema_changes: Option<&[SchemaChange]>,
+    conflict_msg: &str,
+) -> Result<(RecordValues, RecordValues), String> {
+    let key = values_from_json(db_key)?;
+    let raw = values_from_json(baseline_val)?;
+    let expected = match schema_changes {
+        Some(changes) => remap_baseline(&raw, changes),
+        None => raw,
+    };
+    baseline_complete(table, &expected)?;
+    if locked_snapshot(client, table, &key).await? != expected {
+        return Err(conflict_msg.into());
+    }
+    Ok((key, expected))
 }
 fn validate_mysql_geometry(geometry: &Option<Value>) -> Result<(), String> {
     super::validate_geometry(geometry)?;
@@ -736,11 +605,7 @@ fn validate_mysql_geometry(geometry: &Option<Value>) -> Result<(), String> {
             None => false,
         }
     }
-    if geometry
-        .as_ref()
-        .filter(|g| !g.is_null())
-        .is_some_and(|g| !g.get("coordinates").is_some_and(xy))
-    {
+    if geometry.as_ref().filter(|g| !g.is_null()).is_some_and(|g| !g.get("coordinates").is_some_and(xy)) {
         return Err("Mysql 仅支持 WGS84 二维坐标，XYZ 或超范围坐标不可写入".into());
     }
     Ok(())
@@ -766,8 +631,7 @@ fn property_text(column: &Column, value: &Value) -> Result<Option<String>, Strin
     } else if column.data_type.eq_ignore_ascii_case("json") {
         Some(match value.as_str() {
             Some(s) => {
-                serde_json::from_str::<Value>(s)
-                    .map_err(|_| format!("字段“{}”需要有效 JSON", column.name))?;
+                serde_json::from_str::<Value>(s).map_err(|_| format!("字段“{}”需要有效 JSON", column.name))?;
                 s.to_string()
             }
             None => value.to_string(),
@@ -798,11 +662,7 @@ fn changed_properties(
         if name == &layer.geometry_column {
             return Err("几何/WKT字段必须通过几何编辑写回".into());
         }
-        let col = table
-            .columns
-            .iter()
-            .find(|c| c.name == *name)
-            .ok_or("属性字段不属于来源表")?;
+        let col = table.columns.iter().find(|c| c.name == *name).ok_or("属性字段不属于来源表")?;
         if !scalar_column(col) {
             return Err("不支持直接编辑几何、二进制或自定义属性字段".into());
         }
@@ -811,9 +671,7 @@ fn changed_properties(
             continue;
         }
         if col.generated {
-            if change.kind == "insert" {
-                continue;
-            }
+            if change.kind == "insert" { continue; }
             return Err("不能修改自动生成字段".into());
         }
         if change.kind == "update" && table.key_columns.contains(name) {
@@ -829,12 +687,7 @@ fn changed_properties(
     }
     Ok(changed)
 }
-fn insert_required(
-    table: &DatabaseTable,
-    layer: &Layer,
-    properties: &RecordValues,
-    geometry: &Option<Value>,
-) -> Result<(), String> {
+fn insert_required(table: &DatabaseTable, layer: &Layer, properties: &RecordValues, geometry: &Option<Value>) -> Result<(), String> {
     for col in &table.columns {
         if col.generated || col.has_default || col.nullable {
             continue;
@@ -850,15 +703,10 @@ fn insert_required(
     Ok(())
 }
 fn precise_key_predicate(table: &DatabaseTable) -> Result<String, String> {
-    table.key_columns.iter().map(|key|ident(key).map(|name|format!("({name} = ? AND CAST(CAST({name} AS CHAR CHARACTER SET utf8mb4) AS BINARY) = CAST(? AS BINARY))"))).collect::<Result<Vec<_>,_>>().map(|parts|parts.join(" AND "))
+    table.key_columns.iter().map(|key| ident(key).map(|name| format!("({name} = ? AND CAST(CAST({name} AS CHAR CHARACTER SET utf8mb4) AS BINARY) = CAST(? AS BINARY))"))).collect::<Result<Vec<_>, _>>().map(|parts| parts.join(" AND "))
 }
-fn commit_sql(
-    table: &DatabaseTable,
-    kind: &str,
-    columns: &[String],
-    expressions: &[String],
-) -> Result<String, String> {
-    let target = format!("{}.{}", ident(&table.schema)?, ident(&table.table)?);
+fn commit_sql(table: &DatabaseTable, kind: &str, columns: &[String], expressions: &[String]) -> Result<String, String> {
+    let target = table_ident(table)?;
     let predicate = precise_key_predicate(table)?;
     if kind != "insert" && table.key_columns.is_empty() {
         return Err("没有稳定主键，仅支持只读".into());
@@ -867,37 +715,20 @@ fn commit_sql(
         return Err("写入字段表达式无效".into());
     }
     match kind {
-        "insert" => Ok(format!(
-            "INSERT INTO {target} ({}) VALUES ({})",
-            columns.join(","),
-            expressions.join(",")
-        )),
+        "insert" => Ok(format!("INSERT INTO {target} ({}) VALUES ({})", columns.join(","), expressions.join(","))),
         "update" => Ok(format!(
             "UPDATE {target} SET {} WHERE {predicate} LIMIT 1",
-            columns
-                .iter()
-                .zip(expressions)
-                .map(|(column, expr)| format!("{column}={expr}"))
-                .collect::<Vec<_>>()
-                .join(",")
+            columns.iter().zip(expressions).map(|(c, e)| format!("{c}={e}")).collect::<Vec<_>>().join(",")
         )),
         "delete" => Ok(format!("DELETE FROM {target} WHERE {predicate} LIMIT 1")),
         _ => Err("未知变更类型".into()),
     }
 }
-fn schema_plan(
-    table: &DatabaseTable,
-    layer: &Layer,
-    changes: &[SchemaChange],
-) -> Result<(DatabaseTable, String), String> {
+fn schema_plan(table: &DatabaseTable, layer: &Layer, changes: &[SchemaChange]) -> Result<(DatabaseTable, String), String> {
     if changes.len() > 64 {
         return Err("单次最多64个字段变更".into());
     }
-    let mut projected = table
-        .columns
-        .iter()
-        .map(|c| (c.clone(), Some(c.name.clone())))
-        .collect::<Vec<_>>();
+    let mut projected: Vec<_> = table.columns.iter().map(|c| (c.clone(), Some(c.name.clone()))).collect();
     for change in changes {
         if change.name.chars().count() > 64 {
             return Err("字段名称超过64字符".into());
@@ -905,34 +736,15 @@ fn schema_plan(
         ident(&change.name)?;
         match change.kind.as_str() {
             "add" => {
-                if projected
-                    .iter()
-                    .any(|(c, _)| c.name.eq_ignore_ascii_case(&change.name))
-                {
+                if projected.iter().any(|(c, _)| c.name.eq_ignore_ascii_case(&change.name)) {
                     return Err("新增字段名称已存在".into());
                 }
-                projected.push((
-                    Column {
-                        name: change.name.clone(),
-                        data_type: "varchar(255)".into(),
-                        nullable: true,
-                        generated: false,
-                        has_default: false,
-                    },
-                    None,
-                ));
+                projected.push((Column { name: change.name.clone(), data_type: "varchar(255)".into(), nullable: true, generated: false, has_default: false }, None));
             }
             "rename" | "delete" => {
-                let index = projected
-                    .iter()
-                    .position(|(c, _)| c.name == change.name)
-                    .ok_or("字段已不存在")?;
+                let index = projected.iter().position(|(c, _)| c.name == change.name).ok_or("字段已不存在")?;
                 if let Some(original) = &projected[index].1 {
-                    if projected[index].0.generated
-                        || table.key_columns.contains(original)
-                        || table.geometry_columns.iter().any(|g| g.name == *original)
-                        || original == &layer.geometry_column
-                    {
+                    if projected[index].0.generated || table.key_columns.contains(original) || is_geometry_col(table, original) || original == &layer.geometry_column {
                         return Err("不能删除/重命名主键、几何/WKT或生成字段".into());
                     }
                 }
@@ -941,12 +753,7 @@ fn schema_plan(
                 } else {
                     let new = change.new_name.as_deref().ok_or("新字段名称缺失")?;
                     ident(new)?;
-                    if new.chars().count() > 64
-                        || projected
-                            .iter()
-                            .enumerate()
-                            .any(|(i, (c, _))| i != index && c.name.eq_ignore_ascii_case(new))
-                    {
+                    if new.chars().count() > 64 || projected.iter().enumerate().any(|(i, (c, _))| i != index && c.name.eq_ignore_ascii_case(new)) {
                         return Err("新字段名称已存在或超过64字符".into());
                     }
                     projected[index].0.name = new.into();
@@ -959,31 +766,21 @@ fn schema_plan(
         }
     }
     let mut clauses = vec![];
-    for original in &table.columns {
-        if !projected
-            .iter()
-            .any(|(_, source)| source.as_ref() == Some(&original.name))
-        {
-            clauses.push(format!("DROP COLUMN {}", ident(&original.name)?));
+    for orig in &table.columns {
+        if !projected.iter().any(|(_, src)| src.as_ref() == Some(&orig.name)) {
+            clauses.push(format!("DROP COLUMN {}", ident(&orig.name)?));
         }
     }
-    for (column, source) in &projected {
-        if let Some(original) = source {
-            if &column.name != original {
-                clauses.push(format!(
-                    "RENAME COLUMN {} TO {}",
-                    ident(original)?,
-                    ident(&column.name)?
-                ));
+    for (col, src) in &projected {
+        if let Some(orig) = src {
+            if &col.name != orig {
+                clauses.push(format!("RENAME COLUMN {} TO {}", ident(orig)?, ident(&col.name)?));
             }
         }
     }
-    for (column, source) in &projected {
-        if source.is_none() {
-            clauses.push(format!(
-                "ADD COLUMN {} VARCHAR(255) NULL",
-                ident(&column.name)?
-            ));
+    for (col, src) in &projected {
+        if src.is_none() {
+            clauses.push(format!("ADD COLUMN {} VARCHAR(255) NULL", ident(&col.name)?));
         }
     }
     let result = DatabaseTable {
@@ -991,71 +788,37 @@ fn schema_plan(
         table: table.table.clone(),
         columns: projected.into_iter().map(|(c, _)| c).collect(),
         key_columns: table.key_columns.clone(),
-        geometry_columns: table
-            .geometry_columns
-            .iter()
-            .map(|g| GeometryColumn {
-                name: g.name.clone(),
-                srid: g.srid,
-                kind: g.kind.clone(),
-            })
-            .collect(),
+        geometry_columns: table.geometry_columns.clone(),
     };
-    let sql = if clauses.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "ALTER TABLE {}.{} {}",
-            ident(&table.schema)?,
-            ident(&table.table)?,
-            clauses.join(",")
-        )
-    };
+    let sql = if clauses.is_empty() { String::new() } else { format!("ALTER TABLE {} {}", table_ident(table)?, clauses.join(",")) };
     Ok((result, sql))
 }
 fn remap_baseline(baseline: &RecordValues, changes: &[SchemaChange]) -> RecordValues {
     let mut mapped = baseline.clone();
     for change in changes {
         match change.kind.as_str() {
-            "add" => {
-                mapped.insert(change.name.clone(), None);
-            }
+            "add" => { mapped.insert(change.name.clone(), None); }
             "rename" => {
-                if let Some(value) = mapped.remove(&change.name) {
-                    if let Some(new) = &change.new_name {
-                        mapped.insert(new.clone(), value);
-                    }
+                if let (Some(value), Some(new)) = (mapped.remove(&change.name), &change.new_name) {
+                    mapped.insert(new.clone(), value);
                 }
             }
-            "delete" => {
-                mapped.remove(&change.name);
-            }
+            "delete" => { mapped.remove(&change.name); }
             _ => {}
         }
     }
     mapped
 }
-async fn check_schema_dependencies(
-    conn: &mut Conn,
-    table: &DatabaseTable,
-    changes: &[SchemaChange],
-) -> Result<(), String> {
-    let affected = changes
-        .iter()
-        .filter(|c| c.kind != "add")
-        .map(|c| c.name.as_str())
-        .collect::<HashSet<_>>();
+async fn check_schema_dependencies(conn: &mut Conn, table: &DatabaseTable, changes: &[SchemaChange]) -> Result<(), String> {
+    let affected: HashSet<&str> = changes.iter().filter(|c| c.kind != "add").map(|c| c.name.as_str()).collect();
     if affected.is_empty() {
         return Ok(());
     }
-    let rows:Vec<Row>=conn.exec("SELECT COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? UNION SELECT COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA=? AND TABLE_NAME=? UNION SELECT REFERENCED_COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE REFERENCED_TABLE_SCHEMA=? AND REFERENCED_TABLE_NAME=?",(&table.schema,&table.table,&table.schema,&table.table,&table.schema,&table.table)).await.map_err(|_|"字段索引/约束依赖检查失败")?;
-    if rows.iter().any(|row| {
-        row.get::<String, _>(0)
-            .is_some_and(|name| affected.contains(name.as_str()))
-    }) {
+    let rows: Vec<Row> = conn.exec("SELECT COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? UNION SELECT COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA=? AND TABLE_NAME=? UNION SELECT REFERENCED_COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE REFERENCED_TABLE_SCHEMA=? AND REFERENCED_TABLE_NAME=?", (&table.schema, &table.table, &table.schema, &table.table, &table.schema, &table.table)).await.map_err(|_| "字段索引/约束依赖检查失败")?;
+    if rows.iter().any(|row| row.get::<String, _>(0).is_some_and(|name| affected.contains(name.as_str()))) {
         return Err("字段参与索引或外键，不能直接删除/重命名".into());
     }
-    let dependency:Option<u64>=conn.exec_first("SELECT (SELECT COUNT(*) FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND CONSTRAINT_TYPE='CHECK')+(SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA=? AND EVENT_OBJECT_TABLE=?)+(SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND GENERATION_EXPRESSION<>'')+(SELECT COUNT(*) FROM information_schema.VIEW_TABLE_USAGE WHERE TABLE_SCHEMA=? AND TABLE_NAME=?)",(&table.schema,&table.table,&table.schema,&table.table,&table.schema,&table.table,&table.schema,&table.table)).await.map_err(|_|"字段表达式/触发器/视图依赖检查失败")?;
+    let dependency: Option<u64> = conn.exec_first("SELECT (SELECT COUNT(*) FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND CONSTRAINT_TYPE='CHECK')+(SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA=? AND EVENT_OBJECT_TABLE=?)+(SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND GENERATION_EXPRESSION<>'')+(SELECT COUNT(*) FROM information_schema.VIEW_TABLE_USAGE WHERE TABLE_SCHEMA=? AND TABLE_NAME=?)", (&table.schema, &table.table, &table.schema, &table.table, &table.schema, &table.table, &table.schema, &table.table)).await.map_err(|_| "字段表达式/触发器/视图依赖检查失败")?;
     if dependency.unwrap_or(0) > 0 {
         return Err("来源表存在CHECK、触发器、生成表达式或视图依赖，需先处理依赖再修改字段".into());
     }
@@ -1063,23 +826,32 @@ async fn check_schema_dependencies(
 }
 fn validate_commit_budget(changes: &[Change]) -> Result<(), String> {
     const MAX_COMMIT_BYTES: usize = 16 * 1024 * 1024;
+    let err = "单次提交最多10000条且不超过16 MiB";
     if changes.len() > 10000 {
-        return Err("单次提交最多10000条且不超过16 MiB".into());
+        return Err(err.into());
     }
     let mut remaining = MAX_COMMIT_BYTES;
     for change in changes {
         for value in [&change.properties, &change.baseline, &change.db_key] {
-            let size = super::bounded_json_size(value, remaining)
-                .map_err(|_| "单次提交最多10000条且不超过16 MiB")?;
-            remaining = remaining.saturating_sub(size);
+            remaining = remaining.saturating_sub(super::bounded_json_size(value, remaining).map_err(|_| err)?);
         }
         if let Some(geometry) = &change.geometry {
-            let size = super::bounded_json_size(geometry, remaining)
-                .map_err(|_| "单次提交最多10000条且不超过16 MiB")?;
-            remaining = remaining.saturating_sub(size);
+            remaining = remaining.saturating_sub(super::bounded_json_size(geometry, remaining).map_err(|_| err)?);
         }
     }
     Ok(())
+}
+
+async fn verify_fresh_transactional<Q: Queryable>(
+    client: &mut Q,
+    table: &DatabaseTable,
+    err_msg: &str,
+) -> Result<DatabaseTable, String> {
+    let fresh = selected_table(client, &table.schema, &table.table).await?;
+    if fresh != *table || !is_transactional(client, &fresh).await? {
+        return Err(err_msg.into());
+    }
+    Ok(fresh)
 }
 
 #[tauri::command]
@@ -1091,297 +863,173 @@ pub async fn commit_mysql_changes(
     schema_changes: Option<Vec<SchemaChange>>,
 ) -> Result<Value, String> {
     let schema_changes = schema_changes.unwrap_or_default();
-    let mut schema_applied = false;
     validate_commit_budget(&changes)?;
     let mut connection = state.clients.acquire(&connection_id).await?;
-    let conn = connection.as_mut().ok_or("连接已失效")?;
-    let result = tokio::time::timeout(Duration::from_secs(30), async {
-        let mut table = selected_table(conn, &layer.schema, &layer.table).await?;
-        geometry_expression(&table, &layer)?;
-        record_columns(&table)?;
-        snapshot_expressions(&table)?;
-        if !is_transactional(conn, &table).await? {
-            return Err("只支持事务型InnoDB图层写回".into());
-        }
-        conn.query_drop("SET SESSION innodb_lock_wait_timeout=5")
-            .await
-            .map_err(|_| "设置锁超时失败")?;
-        conn.query_drop("SET SESSION sql_mode=CONCAT(@@SESSION.sql_mode,',STRICT_ALL_TABLES')")
-            .await
-            .map_err(|_| "开启严格转换失败")?;
-        if !schema_changes.is_empty() {
-            let major = conn.server_version().0;
-            if !(8..10).contains(&major) {
-                return Err("Mysql字段同步仅支持MySQL8/9的原子InnoDB ALTER，请先升级".into());
+    let timeout_err = if schema_changes.is_empty() {
+        "图层提交超时，连接已断开；请重新读取核实结果"
+    } else {
+        "字段或数据提交结果待核对，连接已断开；请重新读取来源表，禁止直接重试原变更"
+    };
+    let result = {
+        let conn = connection.as_mut().ok_or("连接已失效")?;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut schema_applied = false;
+            let mut table = selected_table(conn, &layer.schema, &layer.table).await?;
+            geometry_expression(&table, &layer)?;
+            record_columns(&table)?;
+            snapshot_expressions(&table)?;
+            if !is_transactional(conn, &table).await? {
+                return Err("只支持事务型InnoDB图层写回".into());
             }
-            let (projected, sql) = schema_plan(&table, &layer, &schema_changes)?;
-            snapshot_expressions(&projected)?;
-            check_schema_dependencies(conn, &table, &schema_changes).await?;
-            let mut preflight = conn
-                .start_transaction(TxOpts::default())
-                .await
-                .map_err(|_| "字段变更预检事务失败")?;
-            let check = async {
+            conn.query_drop("SET SESSION innodb_lock_wait_timeout=5").await.map_err(|_| "设置锁超时失败")?;
+            conn.query_drop("SET SESSION sql_mode=CONCAT(@@SESSION.sql_mode,',STRICT_ALL_TABLES')").await.map_err(|_| "开启严格转换失败")?;
+            if !schema_changes.is_empty() {
+                if !(8..10).contains(&conn.server_version().0) {
+                    return Err("Mysql字段同步仅支持MySQL8/9的原子InnoDB ALTER，请先升级".into());
+                }
+                let (projected, sql) = schema_plan(&table, &layer, &schema_changes)?;
+                snapshot_expressions(&projected)?;
+                check_schema_dependencies(conn, &table, &schema_changes).await?;
+                let mut preflight = conn.start_transaction(TxOpts::default()).await.map_err(|_| "字段变更预检事务失败")?;
+                let check = async {
+                    for change in &changes {
+                        if !["insert", "update", "delete"].contains(&change.kind.as_str()) {
+                            return Err("未知变更类型".into());
+                        }
+                        let baseline = if change.kind == "insert" {
+                            RecordValues::new()
+                        } else {
+                            let (_, orig) = verify_locked_baseline(&mut preflight, &table, &change.db_key, &change.baseline, None, "记录已变化，字段变更尚未执行，请重新读图层").await?;
+                            remap_baseline(&orig, &schema_changes)
+                        };
+                        if change.kind != "delete" {
+                            let props = changed_properties(&projected, &layer, change, &baseline)?;
+                            if change.kind == "insert" {
+                                insert_required(&projected, &layer, &props, &change.geometry)?;
+                            }
+                            if change.kind == "insert" || change.geometry_changed.unwrap_or(true) {
+                                validate_mysql_geometry(&change.geometry)?;
+                            }
+                        }
+                    }
+                    Ok::<(), String>(())
+                }
+                .await;
+                preflight.rollback().await.map_err(|_| "字段变更预检结束失败")?;
+                check?;
+                conn.query_drop("SET SESSION lock_wait_timeout=5").await.map_err(|_| "设置字段锁超时失败")?;
+                conn.query_drop(format!("LOCK TABLES {} WRITE", table_ident(&table)?)).await.map_err(|_| "字段同步需要LOCK TABLES与ALTER权限，来源表锁定失败")?;
+                let ddl_result = async {
+                    let fresh = verify_fresh_transactional(conn, &table, "来源表结构或事务能力已变化，字段同步未执行，请重新读取图层").await?;
+                    check_schema_dependencies(conn, &fresh, &schema_changes).await?;
+                    for change in changes.iter().filter(|c| c.kind != "insert") {
+                        verify_locked_baseline(conn, &fresh, &change.db_key, &change.baseline, None, "记录在字段锁定前已变化，字段同步未执行，请重新读取图层").await?;
+                    }
+                    if !sql.is_empty() {
+                        conn.query_drop(sql).await.map_err(|_| "字段ALTER执行失败或结果待核对，请重新读取来源表；不要重复提交")?;
+                        schema_applied = true;
+                    }
+                    Ok::<(), String>(())
+                }
+                .await;
+                conn.query_drop("UNLOCK TABLES").await.map_err(|_| "来源表解锁结果待核对，请断开并重新连接")?;
+                ddl_result?;
+                table = projected;
+            }
+            let mut tx = conn.start_transaction(TxOpts::default()).await.map_err(|_| "开启编辑事务失败")?;
+            let operation = async {
+                tx.query_drop(format!("SELECT 1 FROM {} LIMIT 0 FOR UPDATE", table_ident(&table)?)).await.map_err(|_| "来源表事务锁定失败")?;
+                verify_fresh_transactional(&mut tx, &table, "来源表结构或事务能力已变化，请重新读取图层").await?;
                 for change in &changes {
                     if !["insert", "update", "delete"].contains(&change.kind.as_str()) {
                         return Err("未知变更类型".into());
                     }
-                    let baseline = if change.kind == "insert" {
-                        RecordValues::new()
+                    let (key, baseline) = if change.kind == "insert" {
+                        (RecordValues::new(), RecordValues::new())
                     } else {
-                        let key = values_from_json(&change.db_key)?;
-                        let original = values_from_json(&change.baseline)?;
-                        baseline_complete(&table, &original)?;
-                        if locked_snapshot(&mut preflight, &table, &key).await? != original {
-                            return Err("记录已变化，字段变更尚未执行，请重新读图层".into());
-                        }
-                        remap_baseline(&original, &schema_changes)
+                        verify_locked_baseline(&mut tx, &table, &change.db_key, &change.baseline, Some(&schema_changes), "记录已被其他操作修改或删除，整批提交已回滚").await?
                     };
-                    if change.kind != "delete" {
-                        let props = changed_properties(&projected, &layer, change, &baseline)?;
-                        if change.kind == "insert" {
-                            insert_required(&projected, &layer, &props, &change.geometry)?;
+                    if change.kind == "delete" {
+                        tx.exec_drop(commit_sql(&table, "delete", &[], &[])?, doubled_key_params(&table, &key)).await.map_err(|_| "删除记录失败，整批已回滚")?;
+                        if tx.affected_rows() != 1 || tx.get_warnings() > 0 {
+                            return Err("删除记录数量异常，整批已回滚".into());
                         }
-                        if change.kind == "insert" || change.geometry_changed.unwrap_or(true) {
-                            validate_mysql_geometry(&change.geometry)?;
+                        continue;
+                    }
+                    let props = changed_properties(&table, &layer, change, &baseline)?;
+                    if change.kind == "insert" {
+                        insert_required(&table, &layer, &props, &change.geometry)?;
+                    }
+                    let geom_col = table.columns.iter().find(|c| c.name == layer.geometry_column);
+                    let use_default = change.kind == "insert"
+                        && change.geometry.as_ref().is_none_or(Value::is_null)
+                        && geom_col.is_some_and(|c| c.has_default);
+                    let geometry_changed = !use_default && (change.kind == "insert" || change.geometry_changed.unwrap_or(true));
+                    let mut params = Vec::new();
+                    let mut columns = props.keys().map(|n| ident(n)).collect::<Result<Vec<_>, _>>()?;
+                    let mut expressions = props.values().map(|v| { params.push(mysql_async::Value::from(v.clone())); "?".to_string() }).collect::<Vec<_>>();
+                    if geometry_changed {
+                        if geom_col.is_some_and(|c| c.generated) {
+                            return Err("不能修改自动生成的几何/WKT字段".into());
                         }
+                        validate_mysql_geometry(&change.geometry)?;
+                        let geo = change.geometry.as_ref().filter(|g| !g.is_null()).map(Value::to_string);
+                        if geo.is_none() && geom_col.is_some_and(|c| !c.nullable) {
+                            return Err("几何字段不允许NULL".into());
+                        }
+                        let default_srid = geometry_srid(&table, &layer.geometry_column);
+                        let actual_srid = if layer.geometry_kind == "wkt" {
+                            0
+                        } else if change.kind == "update" {
+                            baseline.get(&layer.geometry_column).and_then(Option::as_deref).map(raw_geometry_srid).transpose()?.unwrap_or(default_srid)
+                        } else {
+                            default_srid
+                        };
+                        if ![0, 4326].contains(&actual_srid) {
+                            return Err("只支持SRID0/4326写回".into());
+                        }
+                        let valid: Option<u8> = tx.exec_first("SELECT ST_IsValid(ST_GeomFromGeoJSON(?,1,?))", (geo.clone(), actual_srid)).await.map_err(|_| "几何解析/拓扑检查失败，整批已回滚")?;
+                        if geo.is_some() && valid != Some(1) {
+                            return Err("几何拓扑无效，整批已回滚".into());
+                        }
+                        columns.push(ident(&layer.geometry_column)?);
+                        expressions.push(if layer.geometry_kind == "wkt" { "ST_AsText(ST_GeomFromGeoJSON(?,1,?))" } else { "ST_GeomFromGeoJSON(?,1,?)" }.into());
+                        params.extend([mysql_async::Value::from(geo), mysql_async::Value::from(actual_srid)]);
+                    }
+                    if columns.is_empty() {
+                        continue;
+                    }
+                    if change.kind != "insert" {
+                        params.extend(doubled_key_params(&table, &key));
+                    }
+                    tx.exec_drop(commit_sql(&table, &change.kind, &columns, &expressions)?, params).await.map_err(|_| "字段类型/约束/写入权限检查失败，整批已回滚")?;
+                    if tx.affected_rows() > 1 || (change.kind == "insert" && tx.affected_rows() != 1) || tx.get_warnings() > 0 {
+                        return Err("写入产生转换警告或范围异常，整批已回滚".into());
                     }
                 }
                 Ok::<(), String>(())
             }
             .await;
-            preflight
-                .rollback()
-                .await
-                .map_err(|_| "字段变更预检结束失败")?;
-            check?;
-            conn.query_drop("SET SESSION lock_wait_timeout=5")
-                .await
-                .map_err(|_| "设置字段锁超时失败")?;
-            conn.query_drop(format!(
-                "LOCK TABLES {}.{} WRITE",
-                ident(&table.schema)?,
-                ident(&table.table)?
-            ))
-            .await
-            .map_err(|_| "字段同步需要LOCK TABLES与ALTER权限，来源表锁定失败")?;
-            let ddl_result = async {
-                let fresh = selected_table(conn, &table.schema, &table.table).await?;
-                if fresh != table || !is_transactional(conn, &fresh).await? {
-                    return Err("来源表结构或事务能力已变化，字段同步未执行，请重新读取图层".into());
+            let final_res = match operation {
+                Ok(()) => {
+                    tx.commit().await.map_err(|_| "提交结果待核对，请重新读取数据库，不要直接重复提交")?;
+                    Ok(json!({"committed":changes.len(),"reloadRequired":true}))
                 }
-                check_schema_dependencies(conn, &fresh, &schema_changes).await?;
-                for change in changes.iter().filter(|c| c.kind != "insert") {
-                    let key = values_from_json(&change.db_key)?;
-                    let original = values_from_json(&change.baseline)?;
-                    baseline_complete(&fresh, &original)?;
-                    if locked_snapshot(conn, &fresh, &key).await? != original {
-                        return Err("记录在字段锁定前已变化，字段同步未执行，请重新读取图层".into());
-                    }
+                Err(error) => {
+                    tx.rollback().await.map_err(|_| "回滚结果待核对，请断开并重新连接")?;
+                    Err(error)
                 }
-                if !sql.is_empty() {
-                    conn.query_drop(sql).await.map_err(|_| {
-                        "字段ALTER执行失败或结果待核对，请重新读取来源表；不要重复提交"
-                    })?;
-                    schema_applied = true;
-                }
-                Ok::<(), String>(())
+            };
+            match final_res {
+                Err(error) if schema_applied => Err(format!("字段结构已提交；数据修改未完成或结果待核对。请重新读取图层，禁止直接重试原变更。{error}")),
+                other => other,
             }
-            .await;
-            conn.query_drop("UNLOCK TABLES")
-                .await
-                .map_err(|_| "来源表解锁结果待核对，请断开并重新连接")?;
-            ddl_result?;
-            table = projected;
-        }
-        let mut tx = conn
-            .start_transaction(TxOpts::default())
-            .await
-            .map_err(|_| "开启编辑事务失败")?;
-        let operation = async {
-            let target = format!("{}.{}", ident(&table.schema)?, ident(&table.table)?);
-            tx.query_drop(format!("SELECT 1 FROM {target} LIMIT 0 FOR UPDATE"))
-                .await
-                .map_err(|_| "来源表事务锁定失败")?;
-            let fresh = selected_table(&mut tx, &table.schema, &table.table).await?;
-            if fresh != table || !is_transactional(&mut tx, &fresh).await? {
-                return Err("来源表结构或事务能力已变化，请重新读取图层".into());
-            }
-            for change in &changes {
-                if !["insert", "update", "delete"].contains(&change.kind.as_str()) {
-                    return Err("未知变更类型".into());
-                }
-                let (key, baseline) = if change.kind == "insert" {
-                    (RecordValues::new(), RecordValues::new())
-                } else {
-                    let key = values_from_json(&change.db_key)?;
-                    let baseline =
-                        remap_baseline(&values_from_json(&change.baseline)?, &schema_changes);
-                    baseline_complete(&table, &baseline)?;
-                    let current = locked_snapshot(&mut tx, &table, &key).await?;
-                    if current != baseline {
-                        return Err("记录已被其他操作修改或删除，整批提交已回滚".into());
-                    }
-                    (key, baseline)
-                };
-                let mut params = vec![];
-                if change.kind == "delete" {
-                    params.extend(table.key_columns.iter().flat_map(|name| {
-                        [
-                            mysql_async::Value::from(key[name].clone()),
-                            mysql_async::Value::from(key[name].clone()),
-                        ]
-                    }));
-                    tx.exec_drop(commit_sql(&table, "delete", &[], &[])?, params)
-                        .await
-                        .map_err(|_| "删除记录失败，整批已回滚")?;
-                    if tx.affected_rows() != 1 || tx.get_warnings() > 0 {
-                        return Err("删除记录数量异常，整批已回滚".into());
-                    }
-                    continue;
-                }
-                let props = changed_properties(&table, &layer, change, &baseline)?;
-                if change.kind == "insert" {
-                    insert_required(&table, &layer, &props, &change.geometry)?;
-                }
-                let use_geometry_default = change.kind == "insert"
-                    && change.geometry.as_ref().is_none_or(Value::is_null)
-                    && table
-                        .columns
-                        .iter()
-                        .any(|c| c.name == layer.geometry_column && c.has_default);
-                let geometry_changed = !use_geometry_default
-                    && (change.kind == "insert" || change.geometry_changed.unwrap_or(true));
-                let mut columns = props
-                    .keys()
-                    .map(|name| ident(name))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let mut expressions = props
-                    .values()
-                    .map(|value| {
-                        params.push(mysql_async::Value::from(value.clone()));
-                        "?".to_string()
-                    })
-                    .collect::<Vec<_>>();
-                if geometry_changed {
-                    if table
-                        .columns
-                        .iter()
-                        .any(|c| c.name == layer.geometry_column && c.generated)
-                    {
-                        return Err("不能修改自动生成的几何/WKT字段".into());
-                    }
-                    validate_mysql_geometry(&change.geometry)?;
-                    let geo = change
-                        .geometry
-                        .as_ref()
-                        .filter(|g| !g.is_null())
-                        .map(Value::to_string);
-                    if geo.is_none()
-                        && table
-                            .columns
-                            .iter()
-                            .any(|c| c.name == layer.geometry_column && !c.nullable)
-                    {
-                        return Err("几何字段不允许NULL".into());
-                    }
-                    let actual_srid = if layer.geometry_kind == "wkt" {
-                        0
-                    } else if change.kind == "update" {
-                        baseline
-                            .get(&layer.geometry_column)
-                            .and_then(Option::as_deref)
-                            .map(raw_geometry_srid)
-                            .transpose()?
-                            .unwrap_or_else(|| {
-                                table
-                                    .geometry_columns
-                                    .iter()
-                                    .find(|g| g.name == layer.geometry_column)
-                                    .map(|g| g.srid)
-                                    .unwrap_or(0)
-                            })
-                    } else {
-                        table
-                            .geometry_columns
-                            .iter()
-                            .find(|g| g.name == layer.geometry_column)
-                            .map(|g| g.srid)
-                            .unwrap_or(0)
-                    };
-                    if ![0, 4326].contains(&actual_srid) {
-                        return Err("只支持SRID0/4326写回".into());
-                    }
-                    let valid: Option<u8> = tx
-                        .exec_first(
-                            "SELECT ST_IsValid(ST_GeomFromGeoJSON(?,1,?))",
-                            (geo.clone(), actual_srid),
-                        )
-                        .await
-                        .map_err(|_| "几何解析/拓扑检查失败，整批已回滚")?;
-                    if geo.is_some() && valid != Some(1) {
-                        return Err("几何拓扑无效，整批已回滚".into());
-                    }
-                    columns.push(ident(&layer.geometry_column)?);
-                    expressions.push(if layer.geometry_kind == "wkt" {
-                        "ST_AsText(ST_GeomFromGeoJSON(?,1,?))".into()
-                    } else {
-                        "ST_GeomFromGeoJSON(?,1,?)".into()
-                    });
-                    params.push(mysql_async::Value::from(geo));
-                    params.push(mysql_async::Value::from(actual_srid));
-                }
-                if columns.is_empty() {
-                    continue;
-                }
-                if change.kind != "insert" {
-                    params.extend(table.key_columns.iter().flat_map(|name| {
-                        [
-                            mysql_async::Value::from(key[name].clone()),
-                            mysql_async::Value::from(key[name].clone()),
-                        ]
-                    }));
-                }
-                let sql = commit_sql(&table, &change.kind, &columns, &expressions)?;
-                tx.exec_drop(sql, params)
-                    .await
-                    .map_err(|_| "字段类型/约束/写入权限检查失败，整批已回滚")?;
-                if tx.affected_rows() > 1
-                    || (change.kind == "insert" && tx.affected_rows() != 1)
-                    || tx.get_warnings() > 0
-                {
-                    return Err("写入产生转换警告或范围异常，整批已回滚".into());
-                }
-            }
-            Ok::<(), String>(())
-        }
-        .await;
-        match operation {
-            Ok(()) => {
-                tx.commit()
-                    .await
-                    .map_err(|_| "提交结果待核对，请重新读取数据库，不要直接重复提交")?;
-                Ok(json!({"committed":changes.len(),"reloadRequired":true}))
-            }
-            Err(error) => {
-                tx.rollback()
-                    .await
-                    .map_err(|_| "回滚结果待核对，请断开并重新连接")?;
-                Err(error)
-            }
-        }
-    })
-    .await;
-    match result {
-        Ok(Err(error)) if schema_applied=>Err(format!("字段结构已提交；数据修改未完成或结果待核对。请重新读取图层，禁止直接重试原变更。{error}")),
-        Ok(result) => result,
-        Err(_) => {
-            connection.take();
-            state.clients.remove(&connection_id).await;
-            Err(if schema_changes.is_empty(){"图层提交超时，连接已断开；请重新读取核实结果".into()}else{"字段或数据提交结果待核对，连接已断开；请重新读取来源表，禁止直接重试原变更".into()})
-        }
-    }
+        })
+        .await
+    };
+    finish_timed(&state.clients, &connection_id, connection, result, timeout_err).await
 }
+
 #[tauri::command]
 pub async fn preview_mysql_table(
     state: State<'_, MysqlBackend>,
@@ -1394,56 +1042,27 @@ pub async fn preview_mysql_table(
         return Err("预览条数仅支持 10 或 20".into());
     }
     let mut connection = state.clients.acquire(&connection_id).await?;
-    let conn = connection.as_mut().ok_or("连接已失效")?;
-    let result = tokio::time::timeout(Duration::from_secs(15), async {
-        let selected = selected_table(conn, &schema, &table).await?;
-        let records: Vec<Row> = conn
-            .query(preview_sql(&selected, limit)?)
-            .await
-            .map_err(|_| "Mysql 表预览失败，请检查 SELECT 权限")?;
-        let truncated = records.len() > limit as usize;
-        let rows = records
-            .into_iter()
-            .take(limit as usize)
-            .map(|row| {
-                (0..selected.columns.len())
-                    .map(|i| {
-                        row.get_opt::<Option<String>, _>(i)
-                            .ok_or("字段缺失".to_string())?
-                            .map_err(|_| "字段转换失败".to_string())
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let preview = Preview {
-            columns: selected.columns,
-            rows,
-            truncated,
-        };
-        if super::bounded_json_size(&preview, 1024 * 1024).is_err() {
-            return Err("预览数据超过 1 MiB".into());
-        }
-        Ok(preview)
-    })
-    .await;
-    match result {
-        Ok(result) => result,
-        Err(_) => {
-            connection.take();
-            state.clients.remove(&connection_id).await;
-            Err("表预览超时，连接已断开".into())
-        }
-    }
+    let result = {
+        let conn = connection.as_mut().ok_or("连接已失效")?;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let selected = selected_table(conn, &schema, &table).await?;
+            let records: Vec<Row> = conn.query(preview_sql(&selected, limit)?).await.map_err(|_| "Mysql 表预览失败，请检查 SELECT 权限")?;
+            let truncated = records.len() > limit as usize;
+            let rows = records
+                .into_iter()
+                .take(limit as usize)
+                .map(|row| (0..selected.columns.len()).map(|i| opt_text(&row, i, "字段缺失", "字段转换失败")).collect::<Result<Vec<_>, _>>())
+                .collect::<Result<Vec<_>, _>>()?;
+            finalize_preview(selected.columns, rows, truncated, "预览数据超过 1 MiB")
+        })
+        .await
+    };
+    finish_timed(&state.clients, &connection_id, connection, result, "表预览超时，连接已断开").await
 }
 
 fn query_select_expressions(selected: &DatabaseTable, writable: bool) -> Result<Vec<String>, String> {
     let load = load_expressions(selected)?;
-    if writable {
-        // 可写表的非几何列与 load_expressions 完全等价，复用单份 snapshot 列表避免双倍列传输。
-        snapshot_expressions(selected)
-    } else {
-        Ok(load)
-    }
+    if writable { snapshot_expressions(selected) } else { Ok(load) }
 }
 
 fn properties_from_baseline(
@@ -1453,9 +1072,7 @@ fn properties_from_baseline(
 ) -> Result<serde_json::Map<String, Value>, String> {
     let mut properties = serde_json::Map::new();
     for col in &selected.columns {
-        if col.name == geometry_column
-            || selected.geometry_columns.iter().any(|g| g.name == col.name)
-        {
+        if col.name == geometry_column || is_geometry_col(selected, &col.name) {
             continue;
         }
         let value = baseline.get(&col.name).cloned().ok_or("字段缺失")?;
@@ -1481,74 +1098,159 @@ pub async fn query_mysql_geometry(
     validate_load_limit(limit)?;
     let bbox = super::validate_bbox(bbox)?;
     let mut connection = state.clients.acquire(&connection_id).await?;
-    let conn = connection.as_mut().ok_or("连接已失效")?;
-    let result=tokio::time::timeout(Duration::from_secs(30),async {
-        let selected=selected_table(conn,&schema,&table).await?;
-        let layer=Layer {schema:schema.clone(),table:table.clone(),geometry_column:geometry_column.clone(),geometry_kind:geometry_kind.unwrap_or_else(||"geometry".into()),srid:srid.unwrap_or(0),key_columns:selected.key_columns.clone(),columns:selected.columns.clone()};
-        let geom=geometry_expression(&selected,&layer)?;
-        let snapshot_ready=snapshot_expressions(&selected).is_ok();
-        let writable=record_columns(&selected).is_ok()&&snapshot_ready&&!selected.key_columns.contains(&geometry_column)&&!selected.columns.iter().any(|c|c.name==geometry_column&&c.generated)&&is_transactional(conn,&selected).await?;
-        let expressions=query_select_expressions(&selected,writable)?;
-        let order=if selected.key_columns.is_empty() {String::new()}else{format!(" ORDER BY {}",selected.key_columns.iter().map(|name|ident(name)).collect::<Result<Vec<_>,_>>()?.join(","))};
-        let mut params=Vec::<mysql_async::Value>::new();
-        let filter=if let Some(b)=bbox {
-            let polygon=json!({"type":"Polygon","coordinates":[[[b[0],b[1]],[b[2],b[1]],[b[2],b[3]],[b[0],b[3]],[b[0],b[1]]]]});
-            params.push(mysql_async::Value::from(polygon.to_string()));
-            format!(" WHERE MBRIntersects({geom},ST_GeomFromGeoJSON(?,1,ST_SRID({geom})))")
-        }else{String::new()};
-        let sql=format!("SELECT CASE WHEN OCTET_LENGTH({geom})>1048576 THEN NULL ELSE ST_AsGeoJSON({geom},15,0) END,ST_SRID({geom}),{} FROM {}.{}{filter}{order} LIMIT {}",expressions.join(","),ident(&schema)?,ident(&table)?,limit+1);
-        let mut records=conn.exec_iter(sql,params).await.map_err(|_|"空间读取失败，请检查字段数据、Mysql版本与权限")?;
-        let mut features=vec![];
-        let mut total=super::bounded_json_size(&load_result(vec![],false,writable),100*1024*1024)?;
-        let mut truncated=false;
-        while let Some(row)=records.next().await.map_err(|_|"空间数据读取失败")? {
-            if features.len()>=limit as usize {truncated=true;break;}
-            let actual=row.get_opt::<Option<i32>,_>(1).ok_or("SRID字段缺失")?.map_err(|_|"SRID转换失败")?;
-            let raw=row.get_opt::<Option<String>,_>(0).ok_or("几何字段缺失")?.map_err(|_|"几何字段转换失败")?;
-            if layer.geometry_kind=="geometry" {if let Some(actual)=actual {validate_geometry_srid(actual,srid)?;}}
-            if actual.is_some()&&raw.is_none() {return Err("单个几何体超过1 MiB，未加载".into());}
-            let geometry=raw.map(|s|serde_json::from_str::<Value>(&s).map_err(|_|"几何转换失败")).transpose()?;
-            let (properties, baseline) = if writable {
-                let baseline = snapshot_values(&selected, &row, 2)?;
-                let properties = properties_from_baseline(&selected, &geometry_column, &baseline)?;
-                (properties, baseline)
-            } else {
-                let mut properties = serde_json::Map::new();
-                for (i, col) in selected.columns.iter().enumerate() {
-                    if col.name == geometry_column
-                        || selected.geometry_columns.iter().any(|g| g.name == col.name)
-                    {
-                        continue;
-                    }
-                    let value = row.get_opt::<Option<String>, _>(2 + i * 2).ok_or("字段缺失")?.map_err(|_| "属性转换失败")?;
-                    let oversized = row.get_opt::<u8, _>(3 + i * 2).ok_or("字段大小标志缺失")?.map_err(|_| "字段大小转换失败")? != 0;
-                    properties.insert(col.name.clone(), attribute_value(&col.name, value, oversized)?);
-                }
-                (properties, RecordValues::new())
+    let result = {
+        let conn = connection.as_mut().ok_or("连接已失效")?;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let selected = selected_table(conn, &schema, &table).await?;
+            let layer = Layer {
+                schema: schema.clone(),
+                table: table.clone(),
+                geometry_column: geometry_column.clone(),
+                geometry_kind: geometry_kind.unwrap_or_else(|| "geometry".into()),
+                srid: srid.unwrap_or(0),
+                key_columns: selected.key_columns.clone(),
+                columns: selected.columns.clone(),
             };
-            let key=if writable {selected.key_columns.iter().map(|name|(name.clone(),baseline[name].clone())).collect::<RecordValues>()}else{RecordValues::new()};
-            if writable {validate_key(&selected,&key)?;}
-            let id=if key.is_empty() {features.len().to_string()}else{serde_json::to_string(&key).map_err(|_|"主键序列化失败")?};
-            let feature=json!({"id":id,"geometry":geometry,"properties":properties,"dbKey":key,"baseline":baseline});
-            super::append_database_feature(&mut features,feature,&mut total)?;
-            if features.len()%256==0 {tokio::task::yield_now().await;}
-        }
-        records.drop_result().await.map_err(|_|"空间数据读取失败")?;
-        Ok(load_result(features,truncated,writable))
-    }).await;
-    match result {
-        Ok(result) => result,
-        Err(_) => {
-            connection.take();
-            state.clients.remove(&connection_id).await;
-            Err("空间加载超时，连接已断开".into())
-        }
-    }
+            let geom = geometry_expression(&selected, &layer)?;
+            let writable = record_columns(&selected).is_ok()
+                && snapshot_expressions(&selected).is_ok()
+                && !selected.key_columns.contains(&geometry_column)
+                && !selected.columns.iter().any(|c| c.name == geometry_column && c.generated)
+                && is_transactional(conn, &selected).await?;
+            let expressions = query_select_expressions(&selected, writable)?;
+            let order = build_order_by(&selected.key_columns, ident)?;
+            let mut params = Vec::<mysql_async::Value>::new();
+            let filter = if let Some(b) = bbox {
+                let polygon = json!({"type":"Polygon","coordinates":[[[b[0],b[1]],[b[2],b[1]],[b[2],b[3]],[b[0],b[3]],[b[0],b[1]]]]});
+                params.push(mysql_async::Value::from(polygon.to_string()));
+                format!(" WHERE MBRIntersects({geom},ST_GeomFromGeoJSON(?,1,ST_SRID({geom})))")
+            } else {
+                String::new()
+            };
+            let sql = format!(
+                "SELECT CASE WHEN OCTET_LENGTH({geom})>1048576 THEN NULL ELSE ST_AsGeoJSON({geom},15,0) END,ST_SRID({geom}),{} FROM {}{filter}{order} LIMIT {}",
+                expressions.join(","),
+                table_ident(&selected)?,
+                limit + 1
+            );
+            let mut records = conn.exec_iter(sql, params).await.map_err(|_| "空间读取失败，请检查字段数据、Mysql版本与权限")?;
+            let (mut features, mut truncated) = (vec![], false);
+            let mut total = super::bounded_json_size(&load_result(vec![], false, writable), 100 * 1024 * 1024)?;
+            while let Some(row) = records.next().await.map_err(|_| "空间数据读取失败")? {
+                if features.len() >= limit as usize {
+                    truncated = true;
+                    break;
+                }
+                let actual = row.get_opt::<Option<i32>, _>(1).ok_or("SRID字段缺失")?.map_err(|_| "SRID转换失败")?;
+                let raw = opt_text(&row, 0, "几何字段缺失", "几何字段转换失败")?;
+                if layer.geometry_kind == "geometry" {
+                    if let Some(actual) = actual {
+                        validate_geometry_srid(actual, srid)?;
+                    }
+                }
+                if actual.is_some() && raw.is_none() {
+                    return Err("单个几何体超过1 MiB，未加载".into());
+                }
+                let geometry = raw.map(|s| serde_json::from_str::<Value>(&s).map_err(|_| "几何转换失败")).transpose()?;
+                let (properties, baseline) = if writable {
+                    let baseline = snapshot_values(&selected, &row, 2)?;
+                    (properties_from_baseline(&selected, &geometry_column, &baseline)?, baseline)
+                } else {
+                    let mut properties = serde_json::Map::new();
+                    for (i, col) in selected.columns.iter().enumerate() {
+                        if col.name == geometry_column || is_geometry_col(&selected, &col.name) {
+                            continue;
+                        }
+                        let value = opt_text(&row, 2 + i * 2, "字段缺失", "属性转换失败")?;
+                        let oversized = row.get_opt::<u8, _>(3 + i * 2).ok_or("字段大小标志缺失")?.map_err(|_| "字段大小转换失败")? != 0;
+                        properties.insert(col.name.clone(), attribute_value(&col.name, value, oversized)?);
+                    }
+                    (properties, RecordValues::new())
+                };
+                let key = if writable {
+                    selected.key_columns.iter().map(|n| (n.clone(), baseline[n].clone())).collect::<RecordValues>()
+                } else {
+                    RecordValues::new()
+                };
+                if writable {
+                    validate_key(&selected, &key)?;
+                }
+                let id = if key.is_empty() { features.len().to_string() } else { serde_json::to_string(&key).map_err(|_| "主键序列化失败")? };
+                let feature = json!({"id":id,"geometry":geometry,"properties":properties,"dbKey":key,"baseline":baseline});
+                super::append_database_feature(&mut features, feature, &mut total)?;
+                if features.len() % 256 == 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            records.drop_result().await.map_err(|_| "空间数据读取失败")?;
+            Ok(load_result(features, truncated, writable))
+        })
+        .await
+    };
+    finish_timed(&state.clients, &connection_id, connection, result, "空间加载超时，连接已断开").await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn editable_columns(table: &DatabaseTable) -> Vec<String> {
+        table
+            .columns
+            .iter()
+            .filter(|c| scalar_column(c) && !c.generated && !table.key_columns.contains(&c.name))
+            .map(|c| c.name.clone())
+            .collect()
+    }
+    fn record_sql(table: &DatabaseTable, locked: bool) -> Result<String, String> {
+        let expressions = record_columns(table)?
+            .iter()
+            .flat_map(|c| match ident(&c.name) {
+                Ok(col) => vec![
+                    Ok(format!("CASE WHEN OCTET_LENGTH({col})>{MAX_ATTRIBUTE_BYTES} THEN NULL ELSE CAST({col} AS CHAR CHARACTER SET utf8mb4) END")),
+                    Ok(format!("COALESCE(OCTET_LENGTH({col})>{MAX_ATTRIBUTE_BYTES},0)")),
+                ],
+                Err(error) => vec![Err(error)],
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let predicate = table.key_columns.iter().map(|k| ident(k).map(|n| format!("{n} = ?"))).collect::<Result<Vec<_>, _>>()?.join(" AND ");
+        Ok(format!(
+            "SELECT {} FROM {} WHERE {} LIMIT 2{}",
+            expressions.join(","),
+            table_ident(table)?,
+            predicate,
+            if locked { " FOR UPDATE" } else { "" }
+        ))
+    }
+    fn validate_update(table: &DatabaseTable, baseline: &RecordValues, changes: &RecordValues) -> Result<RecordValues, String> {
+        checked_values(baseline)?;
+        checked_values(changes)?;
+        let columns = record_columns(table)?;
+        if baseline.len() != columns.len() || columns.iter().any(|c| !baseline.contains_key(&c.name)) {
+            return Err("原始记录基线不完整，请重新读取记录".into());
+        }
+        let editable = editable_columns(table);
+        if changes.is_empty()
+            || changes.iter().any(|(name, value)| !editable.contains(name) || (value.is_none() && table.columns.iter().any(|c| c.name == *name && !c.nullable)))
+        {
+            return Err("只能修改可编辑字段，非空字段不能设为 NULL".into());
+        }
+        for (name, value) in changes {
+            if table.columns.iter().any(|c| c.name == *name && c.data_type.eq_ignore_ascii_case("json")) {
+                if let Some(value) = value {
+                    serde_json::from_str::<Value>(value).map_err(|_| format!("字段“{name}”不是有效 JSON"))?;
+                }
+            }
+        }
+        let key = table.key_columns.iter().map(|name| (name.clone(), baseline[name].clone())).collect();
+        validate_key(table, &key)?;
+        Ok(key)
+    }
+    fn update_sql(table: &DatabaseTable, changes: &RecordValues) -> Result<String, String> {
+        let sets = changes.keys().map(|n| ident(n).map(|n| format!("{n} = ?"))).collect::<Result<Vec<_>, _>>()?.join(",");
+        let predicate = table.key_columns.iter().map(|n| ident(n).map(|n| format!("{n} = ?"))).collect::<Result<Vec<_>, _>>()?.join(" AND ");
+        Ok(format!("UPDATE {} SET {sets} WHERE {predicate} LIMIT 1", table_ident(table)?))
+    }
     #[test]
     fn targeted_catalog_reads_only_requested_table_with_bound_parameters() {
         let sql = catalog_query("SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE()", true, " ORDER BY ORDINAL_POSITION");
